@@ -129,6 +129,10 @@ export function jsonNulIssue(value: unknown): string | null {
   return null;
 }
 
+/** Whether `value` holds arrays and objects nested deeper than `levels`. */
+export const nestedDeeper = (value: unknown, levels: number): boolean =>
+  typeof value === "object" && value !== null && (levels === 0 || Object.values(value).some((inner) => nestedDeeper(inner, levels - 1)));
+
 /** The default validator of `text()`: any string without U+0000 (see `NUL_MESSAGE`). */
 export const stringSchema = (): StandardSchemaV1<unknown, string> => builtinChecked<string>(textIssue);
 

@@ -79,7 +79,7 @@ describe("dirty / field-level change tracking", () => {
     expect(secondCall.dirty).toEqual(["subscription"]);
   });
 
-  it("saving with no real change omits the dirty hint instead of an empty list", async () => {
+  it("saving with no real change writes nothing", async () => {
     const backend = new RecordingBackend();
     const users = userRepo(backend);
     const peter = users.createInstance({ firstName: "Peter", age: 35 });
@@ -89,8 +89,7 @@ describe("dirty / field-level change tracking", () => {
     users.save(peter); // identical fields — nothing actually changed
     await users.persist();
 
-    const secondCall = backend.calls.at(-1)!;
-    expect(secondCall.dirty).toBeUndefined();
+    expect(backend.calls).toHaveLength(1); // the first save's
   });
 
   it("timestamps:true always reports updatedAt as dirty alongside a real change", async () => {

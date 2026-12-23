@@ -233,7 +233,7 @@ describe("HTTP body size cap", () => {
   it("rejects an oversized body with 413 instead of buffering it", async () => {
     const { server, url } = await start(1000);
     try {
-      const res = await fetch(url, { method: "POST", body: "x".repeat(5000) });
+      const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: "x".repeat(5000) });
       expect(res.status).toBe(413);
       const json = (await res.json()) as { error: { code: string } };
       expect(json.error.code).toBe("PAYLOAD_TOO_LARGE");
@@ -247,6 +247,7 @@ describe("HTTP body size cap", () => {
     try {
       const res = await fetch(url, {
         method: "POST",
+        headers: { "content-type": "application/json" },
         body: JSON.stringify({ method: "query", params: { plan: { model: "X", where: { type: "all" }, order: [], paging: { start: 0 } } } })
       });
       expect(res.status).toBe(200);
@@ -293,6 +294,17 @@ describe("BackendAdapter model guard", () => {
     // a persist to a non-listed model is refused before any write lands
     const persist = await adapter.handle({ method: "persist", params: { saves: [{ model: "Secret", record: { uuid: "z", name: "x" } }], removes: [] } }, SYSTEM_CONTEXT);
     expect(persist.ok ? undefined : persist.error?.code).toBe("FORBIDDEN_MODEL");
+  });
+
+  it("looks at each change of a large persist once, not at all of them for each", async () => {
+    // 4 MB, as one frame of a socket: seconds in which nobody else would be answered, and four times as many for twice the frame.
+    const saves: object[] = Array.from({ length: 160_000 }, () => ({ model: "N", record: {} }));
+    const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null });
+    const started = performance.now();
+    saves.push({ model: "_outbox", record: {} });
+    const answer = await adapter.handle({ method: "persist", params: { saves, removes: [] } }, SYSTEM_CONTEXT);
+    expect(answer).toMatchObject({ ok: false, error: { code: "FORBIDDEN_MODEL" } });
+    expect(performance.now() - started).toBeLessThan(2_000);
   });
 
   it("maps an internal backend error to an opaque message (no schema/driver leak)", async () => {

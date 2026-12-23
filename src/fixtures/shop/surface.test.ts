@@ -159,6 +159,15 @@ describe("SUPPORTED · writes", () => {
     expect(await wishlist.countDocuments({ customerId: "u1" })).toBe(1); // idempotent
   });
 
+  it("stock upsert: $inc counts from 0 where it inserts", async () => {
+    const { models } = fresh();
+    const products = mongoCollection(models.products);
+    for (const stock of [5, 10]) {
+      await products.updateOne({ sku: "k1" }, { $inc: { stock: 5 }, $setOnInsert: { sku: "k1", createdAt: new Date() } }, { upsert: true });
+      expect((await products.findOne({ sku: "k1" }))!.stock).toBe(stock);
+    }
+  });
+
   it("orders: upsert-by-requestId ($setOnInsert + $set)", async () => {
     const { models } = fresh();
     const orders = mongoCollection(models.orders);
@@ -292,15 +301,6 @@ describe("SUPPORTED · writes (previously-GAP update operators)", () => {
 describe("GAP · writes (throw — not yet expressible)", () => {
   it("replaceCatalogCopy: a replacement (field-style) update → must use replaceOne()", () => {
     expect(() => parseMongoUpdate({ name: { fr: "x" } })).toThrow(/replaceOne|replaces the record/);
-  });
-
-  it("DIVERGENCE — stock upsert drops $inc on the *insert* path", async () => {
-    const { models } = fresh();
-    const products = mongoCollection(models.products);
-    // Mongo's { $inc: { stock: 5 }, $setOnInsert: {...} } upsert inserts stock=5; the facade seeds an
-    // insert only from equality + $set + $setOnInsert, so the $inc is lost on first insert.
-    await products.updateOne({ sku: "k1" }, { $inc: { stock: 5 }, $setOnInsert: { sku: "k1", createdAt: new Date() } }, { upsert: true });
-    expect((await products.findOne({ sku: "k1" }))!.stock ?? 0).not.toBe(5); // documents the gap
   });
 });
 

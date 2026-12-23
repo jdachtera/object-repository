@@ -741,3 +741,128 @@ describe("rollback refusals judge the migration being reverted, not its neighbou
   });
 });
 
+
+describe("a later migration on what an earlier one still owes", () => {
+  const drop: Migration = { name: "0001_drop_nick", schemaVersion: 2, up: (m) => m.dropField("User", "nick") };
+  const add: Migration = { name: "0002_nick", schemaVersion: 3, up: (m) => m.addField("User", "nick", "text", { fill: "new" }) };
+  const names = async (backend: Backend) => (await readUsers(backend)).map((user) => ({ name: user.name, nick: user.nick }));
+  /** Ann and Bo with a nick each, and `first` run but for its contract. */
+  async function owing(first: Migration): Promise<InMemoryBackend> {
+    const backend = await seeded();
+    for (const user of await readUsers(backend)) backend.save("User", { ...user, nick: `${String(user.uuid)}!` }, ctx, ["nick"]);
+    await backend.persist(ctx);
+    expect((await run(backend, [first], { schemaVersion: 2, minSupportedSchemaVersion: 1 })).deferred).toHaveLength(1);
+    return backend;
+  }
+  const refusal = async (attempt: Promise<unknown>): Promise<string> =>
+    attempt.then(
+      () => "",
+      (error: Error) => error.message
+    );
+
+  it("says what to release, and how to give it up", async () => {
+    const backend = await owing(drop);
+    const message = await refusal(run(backend, [drop, add], { schemaVersion: 3, minSupportedSchemaVersion: 1 }));
+    expect(message).toContain('"0001_drop_nick" still owes dropField(User.nick), and "0002_nick" comes after it with addField(User.nick)');
+    expect(message).toContain("applyContracts: true and minSupportedSchemaVersion 2 or higher");
+    expect(message).toContain('settleContracts: ["0001_drop_nick"]');
+
+    // Given up, the field stays as it is, and the migration that wants it goes ahead at once.
+    const report = await run(backend, [drop, add], { schemaVersion: 3, minSupportedSchemaVersion: 1, settleContracts: ["0001_drop_nick"] });
+    expect(report).toMatchObject({ expanded: ["0002_nick"], contracted: [], deferred: [], settled: [{ migration: "0001_drop_nick" }] });
+    expect(await names(backend)).toEqual([{ name: "Ann", nick: "u1!" }, { name: "Bo", nick: "u2!" }]);
+    // Its `down` would undo a drop that never ran.
+    const undoable = [{ ...drop, down: add.up }, { ...add, down: drop.up }];
+    await rollbackMigrations(backend, undoable, 1, { models, now });
+    await expect(rollbackMigrations(backend, undoable, 1, { models, now })).rejects.toThrow(/given up/);
+  });
+
+  it("gives up only what a run left owed: a store the migration is new to runs it as ever", async () => {
+    const backend = await owing({ ...drop, name: "0000_other", up: (m) => m.dropField("User", "other") });
+    const options = { schemaVersion: 2, minSupportedSchemaVersion: 1, settleContracts: ["0001_drop_nick", "no_such"] };
+    expect((await run(backend, [drop], options)).deferred.map((entry) => entry.migration)).toContain("0001_drop_nick");
+  });
+
+  it("holds an ungated migration back too, whose steps all run at once", async () => {
+    const rename: Migration = { name: "0001_full", schemaVersion: 2, up: (m) => m.renameField("User", "name", "fullName", "text") };
+    const backend = await owing(rename);
+    // The re-copy still owed would find the old field gone, and clear the new one with it.
+    const message = await refusal(run(backend, [rename, { name: "0002_drop", up: (m) => m.dropField("User", "name") }], { schemaVersion: 2, minSupportedSchemaVersion: 1 }));
+    expect(message).toContain("PHASE_REORDER");
+    expect(message).toContain("dropField(User.name)");
+  });
+
+  it("lets everything else through while the contract waits", async () => {
+    const waiting: Migration = {
+      name: "0001_window",
+      schemaVersion: 2,
+      transforms: { dedupe: (row) => row },
+      up: (m) => {
+        m.renameField("User", "name", "fullName", "text");
+        m.dropField("User", "nick");
+        m.transform("User", "dedupe", ["email"]);
+        m.addIndex("User", { name: "by_email", fields: ["email"], unique: true });
+      }
+    };
+    const backend = await owing(waiting);
+    const later: Migration = {
+      name: "0002_more",
+      schemaVersion: 3,
+      transforms: { slug: (row) => ({ ...row, slug: String(row.fullName).toLowerCase() }) },
+      up: (m) => {
+        m.addIndex("User", { name: "by_full", fields: ["fullName"] });
+        m.addField("User", "saved", "text");
+        m.copyField("User", "nick", "saved", "text"); // while it is still there
+        m.transform("User", "slug", ["slug"], undefined, { phase: "expand" });
+        m.dropField("User", "old");
+        m.addField("Other", "nick", "text");
+      }
+    };
+    const report = await run(backend, [waiting, later], { schemaVersion: 3, minSupportedSchemaVersion: 1 });
+    expect(report.expanded).toEqual(["0002_more"]);
+    await run(backend, [waiting, later], { schemaVersion: 3, minSupportedSchemaVersion: 3, applyContracts: true });
+    expect((await readUsers(backend))[0]).toEqual({ uuid: "u1", fullName: "Ann", saved: "u1!", slug: "ann" });
+  });
+
+  it("releases a deleted migration's contract before what was written after it", async () => {
+    const backend = await owing(drop);
+    const report = await run(backend, [add], { schemaVersion: 3, minSupportedSchemaVersion: 2, applyContracts: true });
+    expect(report.contracted).toEqual(["0001_drop_nick"]);
+    expect((await names(backend)).map((user) => user.nick)).toEqual(["new", "new"]);
+  });
+
+  it("can give up a deleted migration's transform, which nothing can release", async () => {
+    const backend = await owing({ name: "0001_prune", schemaVersion: 2, transforms: { prune: () => null }, up: (m) => m.transform("User", "prune", []) });
+    const options = { schemaVersion: 2, minSupportedSchemaVersion: 2, applyContracts: true };
+    expect(await refusal(run(backend, [], options))).toContain("UNRECOVERABLE_CONTRACT");
+    expect((await run(backend, [], { ...options, settleContracts: ["0001_prune"] })).settled).toMatchObject([{ migration: "0001_prune", orphaned: true }]);
+    expect(await run(backend, [], options)).toMatchObject({ contracted: [], releasable: [] });
+    expect(await readUsers(backend)).toHaveLength(2);
+  });
+
+  describe("on a new store", () => {
+    const history = (over: Partial<Migration> = {}): Migration[] => [drop, add, { name: "0003_drop", schemaVersion: 4, up: (m) => m.dropField("User", "nick") }, { ...add, name: "0004_nick", schemaVersion: 5, ...over }];
+    const options = { schemaVersion: 5, minSupportedSchemaVersion: 1 };
+
+    it("runs the whole history in order, also after a crash on the way", async () => {
+      const backend = new InMemoryBackend();
+      const stops = history({ up: (m) => { m.sql("SELECT 1"); m.addField("User", "nick", "text"); } });
+      await expect(run(backend, stops, options)).rejects.toThrow(/not supported/);
+      const log = await new BackendJournal(backend, ctx).load();
+      expect(log.filter((row) => row.status === "applied" && row.phase === "expand").map((row) => row.name).sort()).toEqual(["0001_drop_nick", "0002_nick", "0003_drop"]);
+      await new BackendJournal(backend, ctx).remove("0004_nick", "expand"); // the operator's, to run it as mended
+      expect((await run(backend, history(), options)).expanded).toEqual(["0004_nick"]);
+      expect(await run(backend, history(), { ...options, minSupportedSchemaVersion: 5, applyContracts: true })).toMatchObject({ contracted: [], releasable: [] });
+    });
+
+    it("isn't taken for one while any model holds a record, or beside raw SQL the gate holds back", async () => {
+      const backend = new InMemoryBackend();
+      backend.save("Other", { uuid: "o" }, ctx);
+      await backend.persist(ctx);
+      const other = { ...models, Other: { fields: [], indexes: [] } };
+      expect(await refusal(run(backend, history(), { ...options, models: other }))).toContain("PHASE_REORDER");
+      const wipes: Migration = { name: "0000_wipe", schemaVersion: 2, up: (m) => m.sql("DELETE FROM audit", [], { phase: "contract" }) };
+      expect(await refusal(run(new InMemoryBackend(), [wipes, ...history()], options))).toContain("PHASE_REORDER");
+    });
+  });
+});

@@ -28,9 +28,9 @@ const ownerPolicy: AccessPolicy = {
 };
 
 const VICTIMS: JsonObject[] = [
-  { uuid: "a1", owner: "alice", text: "alice's" },
-  { uuid: "a2", owner: "alice", text: "alice's too" },
-  { uuid: "b1", owner: "bob", text: "bob's" }
+  { uuid: "a1", owner: "alice", text: "alice's", embedding: "[1,0]" },
+  { uuid: "a2", owner: "alice", text: "alice's too", embedding: "[0,1]" },
+  { uuid: "b1", owner: "bob", text: "bob's", embedding: "[1,1]" }
 ];
 const VICTIM_UUIDS = VICTIMS.map((row) => String(row.uuid));
 
@@ -90,6 +90,10 @@ const node: fc.Arbitrary<unknown> = fc.letrec<{ node: unknown }>((tie) => ({
   )
 })).node;
 
+/** A removal, conditional or not, and the conditions a request holds for its removals. */
+const removal = fc.oneof(change, fc.record({ model: modelName, record, condition: fc.constantFrom<unknown>(0, 1, -1, 0.5, "0", "length", null) }));
+const conditions = fc.oneof(fc.array(fc.record({ where: node, unmet: fc.constantFrom("ignore", "fail", undefined, "x") }), { maxLength: 2 }), fc.anything({ maxDepth: 1 }));
+
 const plan = fc.record(
   {
     model: modelName,
@@ -101,8 +105,22 @@ const plan = fc.record(
   { requiredKeys: ["model"] }
 );
 
+const search = fc.record(
+  {
+    field: fc.constantFrom("embedding", "text", "owner", "__proto__", "_id"),
+    vector: fc.oneof(fc.constantFrom([1, 0], [0, 0], [1, null], "[1,0]"), fc.anything({ maxDepth: 1 })),
+    metric: fc.constantFrom("cosine", "dot", "euclidean", "$where"),
+    limit: fc.oneof(fc.integer({ min: -1, max: 5 }), fc.constantFrom(1e9, 0.5, "1", null)),
+    candidates: fc.option(fc.oneof(fc.integer({ min: -1, max: 500 }), fc.constantFrom(1e9, "1")), { nil: undefined }),
+    exact: fc.oneof(fc.boolean(), fc.constant("yes"))
+  },
+  { requiredKeys: ["field", "vector", "metric", "limit"] }
+);
+
 const request: fc.Arbitrary<WireRequest> = fc.oneof(
+  fc.record({ method: fc.constantFrom("vectorSearch", "textSearch"), params: fc.record({ plan, search, index: fc.constantFrom("words", "__proto__", 1), query: fc.string({ maxLength: 4 }) }) }),
   fc.record({ method: fc.constant("persist"), params: fc.record({ saves: fc.array(change, { maxLength: 3 }), removes: fc.array(change, { maxLength: 3 }) }) }),
+  fc.record({ method: fc.constant("persist"), params: fc.record({ saves: fc.array(change, { maxLength: 1 }), removes: fc.array(removal, { maxLength: 3 }), conditions }) }),
   fc.record({ method: fc.constantFrom("query", "queryUuids"), params: fc.record({ plan }) }),
   fc.record({ method: fc.constant("aggregate"), params: fc.record({ plan: fc.record({ model: modelName, where: node, groupBy: fc.constant([]), aggregates: fc.constant([{ kind: "count", as: "n" }]) }) }) }),
   fc.record({ method: fc.constantFrom("migrationState", "handshake", "command", "pull", "push", "drop", "__proto__"), params: fc.anything({ maxDepth: 2 }) }),
@@ -114,8 +132,11 @@ const request: fc.Arbitrary<WireRequest> = fc.oneof(
 /** Every row in a response that isn't the caller's to see: another tenant's, or a reserved model's. */
 function leaked(result: unknown, sent: WireRequest): unknown[] {
   const found: unknown[] = [];
-  // A persist reply echoes the records the caller sent, uuids it chose included: judge it by owner only.
+  // A persist reply echoes the records the caller sent, uuids it chose included: judge it by owner only, and
+  // not at all where it is, to the last field, a record of the request (a removal that found nothing).
   const echo = (sent as { method?: unknown } | null)?.method === "persist";
+  const { saves, removes } = ((echo && sent.params) || {}) as { saves?: { record: unknown }[]; removes?: { record: unknown }[] };
+  const own = new Set([...(saves ?? []), ...(removes ?? [])].map((change) => JSON.stringify(change.record)));
   const victim = (value: unknown) => !echo && typeof value === "string" && VICTIM_UUIDS.includes(value);
   const walk = (value: unknown): void => {
     if (Array.isArray(value)) {
@@ -125,7 +146,7 @@ function leaked(result: unknown, sent: WireRequest): unknown[] {
     }
     if (value === null || typeof value !== "object") return;
     const row = value as Record<string, unknown>;
-    if (victim(row.uuid) || row.owner === "alice" || row.owner === "bob") found.push(row);
+    if ((victim(row.uuid) || row.owner === "alice" || row.owner === "bob") && !own.has(JSON.stringify(row))) found.push(row);
     Object.values(row).forEach(walk);
   };
   walk(result);

@@ -23,12 +23,21 @@ import { PostgresBackend } from "../backends/sql/PostgresBackend.js";
 import { MySqlBackend } from "../backends/sql/MySqlBackend.js";
 import { MigrationLockedError } from "./journal.js";
 import { MigrationInterruptedError } from "./errors.js";
-import type { JsonObject } from "../core/types.js";
-import type { Backend, FieldSpec } from "../core/Backend.js";
+import { SYSTEM_CONTEXT, type JsonObject } from "../core/types.js";
+import { bigintKey } from "../core/bigint.js";
+import { decimalKey } from "../core/decimal.js";
+import type { Backend, FieldSpec, MultiPatchingBackend } from "../core/Backend.js";
+import { SqlBackend } from "../backends/sql/SqlBackend.js";
+import { eq } from "../expressions/builders.js";
+import { runMigrations, type RunnerOptions } from "./run.js";
+import type { Migration } from "./types.js";
 import {
   ALL_KINDS,
   MODEL,
   MODES,
+  onEachPage,
+  cutsArb,
+  describeSteps,
   exceeds15Digits,
   intentArb,
   layoutArb,
@@ -38,6 +47,7 @@ import {
   recordsOf,
   scriptOf,
   seed,
+  type Cuts,
   type Intent,
   type Mode,
   type Plan
@@ -147,7 +157,7 @@ function crashing(backend: Backend, crasher?: Crasher): Backend {
   if (backend instanceof NonAtomicStore) {
     // Crash between the models of one persist, not only around it.
     backend.between = crasher ? (write) => crasher.around(write) : (write) => write();
-    return backend;
+    return crashingFills(backend, crasher);
   }
   const own = backend as { persist: Backend["persist"] };
   delete (own as Partial<typeof own>).persist; // back to the prototype's
@@ -155,6 +165,15 @@ function crashing(backend: Backend, crasher?: Crasher): Backend {
     const persist = backend.persist.bind(backend);
     own.persist = (c) => crasher.around(() => persist(c));
   }
+  return crashingFills(backend, crasher);
+}
+
+/** What a portable index's fill writes with, a page at a time. */
+function crashingFills(backend: Backend, crasher?: Crasher): Backend {
+  const own = backend as Backend & Partial<MultiPatchingBackend>;
+  delete own.patchMany;
+  const patchMany = own.patchMany!.bind(backend);
+  if (crasher) own.patchMany = (...args) => crasher.around(() => patchMany(...args));
   return backend;
 }
 
@@ -220,6 +239,29 @@ const STORES: Store[] = [
           const backend = new SQLiteBackend(db);
           backends.push(backend);
           return crashing(backend, crasher);
+        },
+        close: async () => db.close()
+      };
+    }
+  },
+  {
+    // Between any two statements: a retype there is several (`alterColumnTypeSteps`), and a text index a table of its
+    // own, its triggers and what fills it (`provisionFts5`).
+    name: "SQLite, statement by statement",
+    open: async () => {
+      const db = new DatabaseSync(":memory:");
+      return {
+        backend(crasher) {
+          if (db.isTransaction) db.exec("ROLLBACK"); // the crashed process's, gone with its connection
+          if (!crasher) return new SQLiteBackend(db);
+          return new SQLiteBackend({
+            exec: (sql) => crasher.around(async () => db.exec(sql)),
+            prepare: (sql) => {
+              const statement = db.prepare(sql);
+              const calls = { all: (...params: never[]) => crasher.around(async () => statement.all(...params)), run: (...params: never[]) => crasher.around(async () => statement.run(...params)) };
+              return new Proxy(statement, { get: (_, key) => (key in calls ? calls[key as "all"] : (Reflect.get(statement, key) as () => unknown).bind(statement)) }) as never;
+            }
+          });
         },
         close: async () => db.close()
       };
@@ -308,18 +350,19 @@ const scenarioArb = layoutArb.chain((initial) =>
     intents: fc.array(intentArb(ALL_KINDS), { minLength: 1, maxLength: 5 }),
     mode: fc.constantFrom(...MODES),
     late: lateRowsOf(initial),
+    cuts: cutsArb,
     crashAt: fc.nat(),
     after: fc.boolean()
   })
 );
 
-type Scenario = { initial: FieldSpec[]; rows: JsonObject[]; intents: Intent[]; mode: Mode; late?: JsonObject[] };
+type Scenario = { initial: FieldSpec[]; rows: JsonObject[]; intents: Intent[]; mode: Mode; late?: JsonObject[]; cuts?: Cuts };
 
-/** What the scenario's deploys leave on the in-memory reference, or `null` if one is refused. */
-async function reference({ initial, rows, mode, late }: Scenario, planned: Plan): Promise<JsonObject[] | null> {
+/** What the scenario's deploys, one for each migration, leave on the in-memory reference, or `null` if one is refused. */
+async function reference({ initial, rows, mode, late, cuts }: Scenario, planned: Plan): Promise<JsonObject[] | null> {
   const backend = new InMemoryBackend();
   await seed(backend, initial, rows);
-  const script = scriptOf(planned, mode, late);
+  const script = scriptOf(planned, mode, late, cuts, true);
   try {
     for (const deploy of script.deploys) await deploy(backend, { skipLock: true, batchSize: BATCH });
   } catch {
@@ -329,12 +372,12 @@ async function reference({ initial, rows, mode, late }: Scenario, planned: Plan)
 }
 
 /** How many writes the uninterrupted deploys make on `store`. */
-async function writesOf(store: Store, { initial, rows, mode, late }: Scenario, planned: Plan): Promise<number> {
+async function writesOf(store: Store, { initial, rows, mode, late, cuts }: Scenario, planned: Plan): Promise<number> {
   const dry = (await store.open())!;
   const counter = new Crasher(Number.POSITIVE_INFINITY, false);
   try {
     await seed(dry.backend(), initial, rows);
-    for (const deploy of scriptOf(planned, mode, late).deploys) await deploy(dry.backend(counter), { skipLock: true, batchSize: BATCH });
+    for (const deploy of scriptOf(planned, mode, late, cuts).deploys) await deploy(dry.backend(counter), { skipLock: true, batchSize: BATCH });
   } finally {
     await dry.close();
   }
@@ -345,9 +388,9 @@ async function writesOf(store: Store, { initial, rows, mode, late }: Scenario, p
  * Crash at write `at` (before or after it lands), wherever in the deploys it falls; restart the deploy
  * it fell in, then run the rest; return what they left.
  */
-async function crashThenRestart(store: Store, { initial, rows, mode, late }: Scenario, planned: Plan, at: number, after: boolean): Promise<JsonObject[]> {
+async function crashThenRestart(store: Store, { initial, rows, mode, late, cuts }: Scenario, planned: Plan, at: number, after: boolean): Promise<JsonObject[]> {
   const storage = (await store.open())!;
-  const script = scriptOf(planned, mode, late);
+  const script = scriptOf(planned, mode, late, cuts);
   try {
     await seed(storage.backend(), initial, rows);
     const crasher = new Crasher(at, after, storage.inspect);
@@ -356,7 +399,8 @@ async function crashThenRestart(store: Store, { initial, rows, mode, late }: Sce
       try {
         await script.deploys[next]!(storage.backend(crasher), { skipLock: true, batchSize: BATCH });
       } catch (error) {
-        if (!(error instanceof Crash)) throw error;
+        // (A provisioning step names what failed, and carries the crash as its cause.)
+        if (!(error instanceof Crash || (error as Error).cause instanceof Crash)) throw error;
         break;
       }
     }
@@ -411,6 +455,55 @@ const REGRESSIONS: Scenario[] = [
     intents: [I("index", 0), I("rename", 30281), I("transform", 0), I("unindex", 0), { ...I("add", 0), fill: true }],
     mode: "plain",
     late: [{ uuid: "w00" }]
+  },
+  // A portable index beside a step that must not run twice (a word more): its fill is a run of pages after the
+  // migration's own steps (their transaction, where there is one), and starts over on none of them
+  {
+    initial: [{ name: "a", type: "text" }, { name: "b", type: "text" }],
+    rows: [{ uuid: "r00", a: "one", b: "uno" }, { uuid: "r01", b: "dos" }, { uuid: "r02", a: "three" }],
+    intents: [I("portable", 0), I("copy", 1, 0), I("transform", 0)],
+    mode: "plain"
+  },
+  // Retypes that change the column and then its values: on SQLite the new column stayed beside the old one, and
+  // the rerun couldn't add it
+  {
+    initial: [{ name: "a", type: "float" }, { name: "b", type: "decimal(12,2)" }, { name: "c", type: "vector(3)" }, { name: "d", type: "bigint" }],
+    rows: [{ uuid: "r00", a: 1e15, b: decimalKey(-150n, 12, 2), c: "[0.1,0,1e-7]", d: bigintKey(-7n) }, { uuid: "r01", a: 0.1 }, { uuid: "r02", d: bigintKey(5n) }],
+    intents: [I("retype", 0), I("retype", 1), I("retype", 2), { ...I("retype", 3), type: "decimal(30,6)" }],
+    mode: "plain"
+  },
+  // A portable index filled beside the old half of a renamed amount, which nothing declares any more: read as a number, the
+  // largest there is was rounded past its column, and Postgres refused the write though it leaves that column alone
+  {
+    initial: [{ name: "f", type: "text" }, { name: "g", type: "decimal(30,6)" }],
+    rows: [{ uuid: "r00", f: "one", g: decimalKey(-(10n ** 30n - 1n), 30, 6) }],
+    intents: [I("rename", 1), I("portable", 0)],
+    mode: "gated"
+  },
+  // Two migrations in one run, stopped anywhere: the retry sees the field in the type it has by then
+  {
+    initial: [{ name: "a", type: "integer" }, { name: "b", type: "array" }],
+    rows: [{ uuid: "r00", a: 5, b: ["x"] }],
+    intents: [I("transform", 0), { ...I("retype", 0), type: "float" }],
+    mode: "plain",
+    cuts: [true]
+  }
+];
+/** The same with more migrations: a run and its retry for each write is too many round trips to a server. */
+const LONGER: Scenario[] = [
+  {
+    initial: [{ name: "a", type: "integer" }, { name: "b", type: "array" }],
+    rows: [{ uuid: "r00", a: 5, b: ["x"] }, { uuid: "r01", b: [] }, { uuid: "r02", a: -1 }],
+    intents: [I("transform", 0), { ...I("retype", 0), type: "float" }, I("rename", 1), I("rename", 0)],
+    mode: "plain",
+    cuts: [true, false, true]
+  },
+  {
+    initial: [{ name: "a", type: "integer" }, { name: "b", type: "array" }],
+    rows: [{ uuid: "r00", a: 5, b: ["x"] }, { uuid: "r01", b: [] }, { uuid: "r02", a: -1 }],
+    intents: [I("rename", 0), I("transform", 0), I("rename", 0)],
+    mode: "rollback",
+    cuts: [true, true]
   }
 ];
 
@@ -444,7 +537,7 @@ describe("a migration interrupted anywhere, then run again", () => {
             const count = await writesOf(store, scenario, planned);
             fc.pre(count > 0);
             const actual = await crashThenRestart(store, scenario, planned, 1 + (crashAt % count), after);
-            const steps = [`(${mode})`, ...planned.describe];
+            const steps = [`(${mode})`, ...describeSteps(planned, scenario.cuts)];
             expect({ steps, crashAt, after, rows: actual }).toEqual({ steps, crashAt, after, rows: expected });
           }),
           { numRuns: RUNS, ...(SEED === undefined ? {} : { seed: SEED }) }
@@ -457,17 +550,84 @@ describe("a migration interrupted anywhere, then run again", () => {
         const probe = await store.open();
         if (!probe) return context.skip() as never;
         await probe.close();
-        for (const scenario of REGRESSIONS) {
+        for (const scenario of [...REGRESSIONS, ...(store.name.includes("real") ? [] : LONGER)]) {
           const planned = plan(scenario.initial, scenario.intents);
           const expected = await reference(scenario, planned);
           const count = await writesOf(store, scenario, planned);
           for (let at = 1; at <= count; at++) {
             for (const after of [false, true]) {
               const actual = await crashThenRestart(store, scenario, planned, at, after);
-              expect({ steps: planned.describe, at, after, rows: actual }).toEqual({ steps: planned.describe, at, after, rows: expected });
+              const steps = describeSteps(planned, scenario.cuts);
+              expect({ steps, at, after, rows: actual }).toEqual({ steps, at, after, rows: expected });
             }
           }
         }
+      });
+    }, 900_000);
+  }
+});
+
+/**
+ * The same with an application at work: another process writes to each record of a page between the migration's read
+ * of the page and its write, and removes one. Its writes stay, whatever crashes, and the ×10 runs once.
+ */
+describe("a migration interrupted anywhere while the application writes", () => {
+  const layout: FieldSpec[] = [{ name: "n", type: "integer" }, { name: "edits", type: "integer" }];
+  const raise: Migration = { name: "0001_raise", up: (m) => m.transform(MODEL, "raise", ["n"]), transforms: { raise: (row) => ({ ...row, n: Number(row.n) * 10 }) } };
+
+  /** Crash at write `at`, start again, and hold what is left to what the application wrote; how many writes there were. */
+  const run = async (store: Store, at: number, after: boolean): Promise<number> => {
+    const storage = (await store.open())!;
+    const crasher = new Crasher(at, after, storage.inspect);
+    const edits = new Map<string, number>();
+    let started = 0;
+    const start = async (through?: Crasher, options?: RunnerOptions) => {
+      const backend = storage.backend(through);
+      const run = ++started;
+      // The other process writes past the crasher: through a backend of its own where the storage takes several.
+      const other = backend instanceof SqlBackend ? (storage.backend() as SqlBackend) : (backend as InMemoryBackend);
+      const { patchMany, persist } = other instanceof InMemoryBackend ? InMemoryBackend.prototype : (Object.getPrototypeOf(other) as InMemoryBackend);
+      if (other instanceof SqlBackend) await other.registerModel(MODEL, [], layout);
+      onEachPage(backend, MODEL, async (page) => {
+        if (run !== started) return; // an earlier start's, on the one instance an in-memory store has
+        for (const uuid of page.map((row) => String(row.uuid))) {
+          const patched = await patchMany.call(other, MODEL, eq("uuid", uuid).serialize(), { edits: { kind: "inc", by: 1 } }, SYSTEM_CONTEXT);
+          if (patched) edits.set(uuid, (edits.get(uuid) ?? 0) + 1);
+        }
+        if (!page.some((row) => row.uuid === "r2")) return;
+        other.remove(MODEL, { uuid: "r2" }, SYSTEM_CONTEXT);
+        await persist.call(other, SYSTEM_CONTEXT);
+      });
+      await runMigrations(backend, [raise], { models: { [MODEL]: { fields: layout, indexes: [] } }, skipLock: true, batchSize: BATCH, ...options });
+    };
+    try {
+      await seed(storage.backend(), layout, [1, 2, 3, 4, 5].map((n, i) => ({ uuid: `r${i}`, n, edits: 0 })));
+      try {
+        await start(crasher);
+      } catch (error) {
+        if (!(error instanceof Crash || (error as Error).cause instanceof Crash)) throw error;
+        await start().catch((interrupted: unknown) => {
+          if (!(interrupted instanceof MigrationInterruptedError) || !store.answer) throw interrupted;
+          return start(undefined, { interruptedPage: store.answer(crasher) });
+        });
+      }
+      const want = [0, 1, 3, 4].map((i) => ({ uuid: `r${i}`, n: (i + 1) * 10, edits: edits.get(`r${i}`) }));
+      expect({ at, after, rows: await readBack(storage.backend(), layout) }).toEqual({ at, after, rows: want });
+      return crasher.count;
+    } finally {
+      await storage.close();
+    }
+  };
+
+  for (const store of STORES) {
+    it.concurrent(`${store.name} keeps what it wrote, and applies the migration once`, async (context) => {
+      await exclusive(store.name, async () => {
+        const probe = await store.open();
+        if (!probe) return context.skip() as never;
+        await probe.close();
+        const count = await run(store, Number.POSITIVE_INFINITY, false);
+        expect(count).toBeGreaterThan(0);
+        for (let at = 1; at <= count; at++) for (const after of [false, true]) await run(store, at, after);
       });
     }, 900_000);
   }
@@ -481,18 +641,18 @@ describe("two runners started together", () => {
         if (!probe) return context.skip() as never;
         await probe.close();
         await fc.assert(
-          fc.asyncProperty(scenarioArb, async ({ initial, rows, intents }) => {
+          fc.asyncProperty(scenarioArb, async ({ initial, rows, intents, cuts }) => {
             const planned = plan(initial, intents);
             if (!planned.steps.length) return;
             fc.pre(!(store.name === "MySQL (real)" && mariaDb && exceeds15Digits(rows)));
-            const expected = await reference({ initial, rows, intents, mode: "plain" }, planned);
+            const expected = await reference({ initial, rows, intents, mode: "plain", cuts }, planned);
             fc.pre(expected !== null);
 
             const storage = (await store.open())!;
             try {
               await seed(storage.backend(), initial, rows);
               // Both hold the lease protocol; one runs, the other is turned away or finds it done.
-              const [deploy] = scriptOf(planned, "plain").deploys;
+              const [deploy] = scriptOf(planned, "plain", [], cuts).deploys;
               const both = await Promise.allSettled([deploy!(storage.backend(), { batchSize: BATCH }), deploy!(storage.backend(), { batchSize: BATCH })]);
               for (const result of both) {
                 if (result.status === "rejected") expect(result.reason).toBeInstanceOf(MigrationLockedError);

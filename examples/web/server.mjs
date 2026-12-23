@@ -218,14 +218,17 @@ const server = createServer(async (req, res) => {
     return send(res, 200, body, TYPES[extname(file)] ?? "application/octet-stream");
   } catch (err) {
     if (err.code === "ENOENT") return send(res, 404, "Not found", "text/plain");
-    return json(res, 500, { error: String(err?.message ?? err) });
+    console.error(err);
+    return json(res, 500, { error: "Internal error" });
   }
 });
 
 // Realtime chat over WebSocket, sharing the HTTP server's port.
 attachWebSocketServer(new WebSocketServer({ server, path: "/ws/chat" }), new BackendAdapter({ backend: chatStore, models: chatModels }));
 
-server.listen(PORT, () => {
+// For this machine alone: nobody signs in, and whoever reaches the port may write. A server for others needs a
+// `context` and a `PolicyBackend` (docs/deployment.md).
+server.listen(PORT, "localhost", () => {
   console.log(`\n  ORM web demos →  http://localhost:${PORT}   (server store: ${DB})\n`);
   console.log("    /            three-demo hub");
   console.log("    /sync.html   offline sync (open in two tabs)");

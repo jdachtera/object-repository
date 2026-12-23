@@ -15,7 +15,8 @@
  *  - `reference` (default): store uuid(s) and resolve the shared entity by lookup/join/stitch.
  *  - `embed`: store the owned child/children inline as nested documents (composition); reads need
  *    no lookup and the child's lifecycle is tied to the parent. Use only for owned data, never for
- *    shared entities (which would create update anomalies).
+ *    shared entities (which would create update anomalies). The child is an instance of its own, never the one that
+ *    its model's repository has for that uuid: it says what whoever wrote the parent says.
  */
 export type RelationStorage = "embed" | "reference";
 

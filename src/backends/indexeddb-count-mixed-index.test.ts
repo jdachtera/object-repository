@@ -7,8 +7,8 @@
 import { describe, it, expect } from "vitest";
 import "fake-indexeddb/auto";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
-import { scalar } from "../properties/factories.js";
-import { gt, lt } from "../expressions/builders.js";
+import { integer, scalar, text } from "../properties/factories.js";
+import { gt, gte, lt, lte } from "../expressions/builders.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import type { Backend } from "../core/Backend.js";
@@ -37,5 +37,17 @@ describe("L7: IndexedDB count() over an index whose values mix types", () => {
     const expected = await scenario(new InMemoryBackend());
     expect(expected).toEqual({ gtCount: 1, gtList: 1, ltCount: 1, ltList: 1 });
     expect(await scenario(new IndexedDBBackend({ name: "zlv7_0" }))).toEqual(expected);
+  });
+
+  it("counts nothing below the lowest key, nor above the highest [IndexedDB]", async () => {
+    for (const backend of [new InMemoryBackend(), new IndexedDBBackend({ name: "zlv7_1" })]) {
+      const orm = new RepositoryManager({ backend });
+      const repo = orm.define({ name: "zlv7_text", properties: { v: text({ index: true }), n: integer({ index: true }) } });
+      await orm.ready();
+      await repo.create({ uuid: "a", v: "", n: 1 });
+      const none = [lt("v", ""), lt("uuid", ""), gt("n", Infinity), lt("n", -Infinity)];
+      expect(await Promise.all(none.map((filter) => repo.all().filter(filter).count()))).toEqual([0, 0, 0, 0]);
+      expect(await Promise.all([lte("v", ""), gte("v", ""), lt("n", Infinity)].map((filter) => repo.all().filter(filter).count()))).toEqual([1, 1, 1]);
+    }
   });
 });

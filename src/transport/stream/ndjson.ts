@@ -4,12 +4,18 @@
  * `object-repository/transport` remains Workers-safe with zero `node:` runtime imports.
  */
 
+import { TextGatherer } from "../bytes.ts";
+
 export const DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024;
 
 export interface DuplexLike {
-  write(chunk: string | Uint8Array): boolean;
+  write(chunk: string | Uint8Array, sent?: () => void): boolean;
   end?(cb?: () => void): void;
   destroy?(error?: Error): void;
+  pause?(): unknown;
+  resume?(): unknown;
+  /** What was written and not yet read at the other end, or by the system (every Node stream has it). */
+  readonly writableLength?: number;
   on(event: "data", listener: (chunk: Uint8Array | string) => void): unknown;
   on(event: "close", listener: () => void): unknown;
   on(event: "end", listener: () => void): unknown;
@@ -25,23 +31,9 @@ export interface LineReaderHandlers {
 }
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
-
-function joinChunks(chunks: Uint8Array[], total: number): Uint8Array {
-  if (chunks.length === 1) return chunks[0]!;
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const c of chunks) {
-    out.set(c, offset);
-    offset += c.byteLength;
-  }
-  return out;
-}
 
 export function attachLineReader(stream: DuplexLike, handlers: LineReaderHandlers): void {
-  const maxFrameBytes = handlers.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES;
-  let chunks: Uint8Array[] = [];
-  let bufferedBytes = 0;
+  const line = new TextGatherer(handlers.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES);
   let aborted = false;
   let closed = false;
 
@@ -49,46 +41,25 @@ export function attachLineReader(stream: DuplexLike, handlers: LineReaderHandler
     if (closed) return;
     closed = true;
     // Any incomplete trailing line at EOF is discarded rather than parsed as a partial frame.
-    chunks = [];
-    bufferedBytes = 0;
+    line.clear();
     handlers.onClose();
   };
 
   stream.on("data", (raw) => {
     if (aborted) return;
     const chunk = typeof raw === "string" ? encoder.encode(raw) : raw;
-    let start = 0;
-    while (start < chunk.byteLength) {
-      const nl = chunk.indexOf(0x0a, start);
-      if (nl < 0) break;
-      const part = chunk.subarray(start, nl);
-      if (bufferedBytes + part.byteLength > maxFrameBytes) {
+    for (let start = 0; start < chunk.byteLength; ) {
+      const newline = chunk.indexOf(0x0a, start);
+      if (!line.add(chunk.subarray(start, newline < 0 ? undefined : newline))) {
         aborted = true;
-        chunks = [];
-        bufferedBytes = 0;
+        line.clear();
         handlers.onOversize();
         return;
       }
-      chunks.push(part);
-      const full = joinChunks(chunks, bufferedBytes + part.byteLength);
-      chunks = [];
-      bufferedBytes = 0;
-      start = nl + 1;
-      const trimmed = full.byteLength > 0 && full[full.byteLength - 1] === 0x0d ? full.subarray(0, -1) : full;
-      const line = decoder.decode(trimmed);
-      if (line.length > 0) handlers.onLine(line);
-    }
-    if (start < chunk.byteLength) {
-      const rest = chunk.subarray(start);
-      if (bufferedBytes + rest.byteLength > maxFrameBytes) {
-        aborted = true;
-        chunks = [];
-        bufferedBytes = 0;
-        handlers.onOversize();
-        return;
-      }
-      chunks.push(rest.slice());
-      bufferedBytes += rest.byteLength;
+      if (newline < 0) return;
+      start = newline + 1;
+      const text = line.take().replace(/\r$/, "");
+      if (text.length > 0) handlers.onLine(text);
     }
   });
 

@@ -3,6 +3,9 @@
  * the reference executor are both held to, so every case is pinned explicitly.
  */
 import { describe, it, expect } from "vitest";
+import { Decimal128, Long, ObjectId } from "mongodb";
+import { bigintKey } from "../core/bigint.js";
+import { decimalKey } from "../core/decimal.js";
 import { cloneValue, coerce, CoercionError } from "./coerce.js";
 import type { JsonValue } from "../core/types.js";
 import type { StoredType } from "./types.js";
@@ -129,6 +132,38 @@ describe("coerce", () => {
       expect(coerce("1e+15", "json", "text")).toBe('"1e+15"');
       expect(coerce(1.5, "json", "float")).toBe("1.5");
     });
+  });
+});
+
+describe("a value of a type JSON has none for", () => {
+  const [big, amount] = [bigintKey(9007199254740995n), decimalKey(-5n, 12, 2)];
+
+  it("becomes text, and a number where that is exact, by its digits", () => {
+    expect([coerce(big, "text"), coerce(amount, "text"), coerce(bigintKey(5n), "integer"), coerce(bigintKey(5n), "decimal(20,2)")]).toEqual([
+      "9007199254740995",
+      "-0.05",
+      5,
+      decimalKey(500n, 20, 2)
+    ]);
+    expect(() => coerce(big, "float")).toThrow("Cannot convert 9007199254740995 to float");
+  });
+
+  it("is refused for json and array fields, which would hold the key it is kept as", () => {
+    expect(() => coerce(big, "json")).toThrow("Cannot convert 9007199254740995 to json");
+    expect(() => coerce(amount, "array")).toThrow("Cannot convert -0.05 to array");
+  });
+
+  it("in a driver's own type is the same value", () => {
+    const [long, decimal, id] = [Long.fromString("9007199254740995"), Decimal128.fromString("1E+3"), new ObjectId("64b000000000000000000001")] as never[];
+    expect([coerce(long!, "bigint"), coerce(long!, "text"), coerce(decimal!, "decimal(12,2)"), coerce(decimal!, "text"), coerce(id!, "text")]).toEqual([
+      big,
+      "9007199254740995",
+      decimalKey(100000n, 12, 2),
+      "1000",
+      "64b000000000000000000001"
+    ]);
+    expect(coerce(5, "text", "decimal(12,2)")).toBe("5.00"); // an amount kept as the number it was before a retype
+    expect(coerce(id!, "scalar")).toBe(id);
   });
 });
 

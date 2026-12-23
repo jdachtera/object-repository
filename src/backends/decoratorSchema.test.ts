@@ -9,10 +9,12 @@
 import { describe, it, expect } from "vitest";
 import { HooksBackend } from "./decorators/HooksBackend.js";
 import { PolicyBackend } from "./decorators/PolicyBackend.js";
+import { multiWriteBackend } from "./decorators/MultiWriteBackend.js";
 import { SyncBackend } from "../sync/SyncBackend.js";
 import { InMemoryBackend } from "./memory/InMemoryBackend.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 import { all } from "../expressions/index.js";
+import { ProvisionWarning, isProvisionWarning } from "../core/Backend.js";
 import type { Backend, FieldSpec, IndexSpec, SchemaAwareBackend } from "../core/Backend.js";
 import type { SyncTarget } from "../core/SyncTarget.js";
 
@@ -56,6 +58,36 @@ describe("decorators forward the schema contract", () => {
     sync.registerModel("User", INDEXES, FIELDS);
 
     expect(inner.registrations).toEqual([{ model: "User", indexes: INDEXES, fields: FIELDS }]);
+  });
+});
+
+describe("a multi-write backend reports what each store has to say about a model", () => {
+  /** A store whose registration ends with `error`, a while after the others'. */
+  class Reporting extends InMemoryBackend implements SchemaAwareBackend {
+    constructor(private readonly error?: Error, private readonly after = 0) {
+      super();
+    }
+    async registerModel(): Promise<void> {
+      await new Promise((resolve) => setTimeout(resolve, this.after));
+      if (this.error) throw this.error;
+    }
+  }
+  const register = (...[primary, ...secondaries]: Reporting[]) =>
+    (multiWriteBackend({ primary: primary!, secondaries }) as unknown as SchemaAwareBackend).registerModel("User", INDEXES, FIELDS);
+
+  it("fails with the store that couldn't provision it, whatever another warns of", async () => {
+    const warning = new Reporting(new ProvisionWarning("User", "an old index"));
+    const failing = new Reporting(new Error("no connection"), 5);
+    await expect(register(warning, failing)).rejects.toThrow("no connection");
+    await expect(register(failing, warning)).rejects.toThrow("no connection");
+  });
+
+  it("passes on every store's warning", async () => {
+    const first = new Reporting(new ProvisionWarning("User", "an old index here"));
+    const second = new Reporting(new ProvisionWarning("User", "an old index there"), 5);
+    const error: unknown = await Promise.resolve(register(first, new Reporting(), second)).catch((e: unknown) => e);
+    expect(isProvisionWarning(error)).toBe(true);
+    expect((error as Error).message).toBe("an old index here\nan old index there");
   });
 });
 

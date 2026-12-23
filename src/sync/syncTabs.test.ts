@@ -1,0 +1,138 @@
+/**
+ * Two tabs of an application over one IndexedDB, each with a `SyncBackend` of its own. Neither hears of the other's
+ * edits: what is stored tells it of them.
+ */
+import "fake-indexeddb/auto";
+import { describe, expect, it } from "vitest";
+import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
+import type { SyncTarget } from "../core/SyncTarget.js";
+import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
+import type { SyncMerge } from "./BackendSyncTarget.js";
+import { MODES, open, serve, settle, type Mode } from "./replicas.testutil.js";
+
+let databases = 0;
+
+/** By field, the pushed change's where both changed one. */
+const merge: SyncMerge = ({ uuid, base, ours, theirs }) => ({
+  uuid,
+  ...Object.fromEntries(["title", "body", "tag"].flatMap((field) => {
+    const value = ours.record?.[field] === base?.[field] ? theirs.record?.[field] : ours.record?.[field];
+    return value == null ? [] : [[field, value]];
+  }))
+});
+
+/** A device with two tabs and another device, which all have a note. `during`: what happens while a request of the first tab is answered. */
+async function devices(mode: Mode, merging = false) {
+  const { remote } = serve(mode, merging ? { target: { merge } } : {});
+  const during: { pull?: () => Promise<unknown>; push?: () => Promise<unknown> } = {};
+  const meanwhile = async (kind: "pull" | "push") => {
+    const happens = during[kind];
+    delete during[kind];
+    await happens?.();
+  };
+  const slow: SyncTarget = {
+    pull: async (cursor, c, options) => {
+      const answer = await remote.pull(cursor, c, options);
+      await meanwhile("pull");
+      return answer;
+    },
+    push: async (changes, c, options) => {
+      const answer = await remote.push(changes, c, options);
+      await meanwhile("push");
+      return answer;
+    }
+  };
+  const name = `tabs ${databases++}`;
+  const tab = open(slow, "A", mode, { local: new IndexedDBBackend({ name }) });
+  await tab.notes.create({ uuid: "n1", title: "0", body: "0" });
+  await tab.sync();
+  const other = open(remote, "A", mode, { local: new IndexedDBBackend({ name }) });
+  const b = open(remote, "B", mode);
+  await settle([other, b, tab], 1);
+  return { tab, other, b, during };
+}
+
+describe.each(MODES)("two tabs over one local store [%s]", (mode) => {
+  it("an edit made in one while the other pulls isn't taken for one made from what that brings", async () => {
+    const { tab, other, b, during } = await devices(mode);
+    await b.edit("n1", { title: "B's" });
+    await b.sync();
+    during.pull = () => other.edit("n1", { body: "A's" });
+    await settle([tab, other, b]);
+    const heard = [...tab.heard, ...other.heard];
+    if (mode === "based") {
+      // Neither edit knew of the other: the server has B's, and this device its own and the question.
+      expect(heard[0]).toBe("conflict n1");
+      expect(await tab.rows()).toEqual([{ uuid: "n1", title: "0", body: "A's" }]);
+      expect(await b.rows()).toEqual([{ uuid: "n1", title: "B's", body: "0" }]);
+      await other.edit("n1", { title: "B's" });
+      await settle([other, tab, b]);
+    }
+    const last = [{ uuid: "n1", title: mode === "plain" ? "0" : "B's", body: "A's" }]; // plain: the later record as a whole
+    expect([await tab.rows(), await other.rows(), await b.rows()]).toEqual([last, last, last]);
+    expect(await tab.outbox()).toEqual([]);
+  });
+
+  it("nor is one made while the other's push is merged replaced by the merge", async () => {
+    const { tab, other, b, during } = await devices(mode, true);
+    await b.edit("n1", { title: "B's" });
+    await tab.edit("n1", { body: "A's" });
+    during.pull = () => b.sync(); // after this tab's pull, before its push
+    during.push = () => other.edit("n1", { tag: "A's, later" });
+    await settle([tab, other, b]);
+    const last = [{ uuid: "n1", title: mode === "plain" ? "0" : "B's", body: "A's", tag: "A's, later" }];
+    expect([await tab.rows(), await other.rows(), await b.rows()]).toEqual([last, last, last]);
+    expect([...tab.heard, ...other.heard]).toEqual([]);
+    expect(await tab.outbox()).toEqual([]);
+  });
+
+  it("a record on the screen of one follows what the other pulled, and a save of it undoes nothing of that", async () => {
+    const { tab, other, b } = await devices(mode);
+    await b.notes.create({ uuid: "n2", title: "0" });
+    await b.sync();
+    await settle([tab, other], 1);
+    const [shown, gone] = [(await other.notes.get("n1"))!, (await other.notes.get("n2"))!];
+    const events: string[] = [];
+    other.backend.changes(({ model, uuid, kind }) => void (model === "Note" && events.push(`${kind} ${uuid}`)), ctx);
+    await b.edit("n1", { body: "B's" });
+    await b.remove("n2");
+    await b.sync();
+    await settle([tab, other], 1); // the other finds them in the store
+    expect([shown.body, events.sort(), await other.notes.get(gone.uuid)]).toEqual(["B's", ["removed n2", "saved n1"], null]);
+    shown.title = "A's";
+    other.notes.save(shown);
+    await other.notes.persist();
+    await settle([other, tab, b]);
+    expect(await b.rows()).toEqual([{ uuid: "n1", title: "A's", body: "B's" }]);
+    expect(events).toHaveLength(3); // its own edit told once, not again when the server names it
+  });
+
+  it("a record whose push one of them got no answer to is gone once another device has removed it", async () => {
+    const { tab, other, b, during } = await devices(mode);
+    await tab.notes.create({ uuid: "n2", title: "new" });
+    during.push = () => Promise.reject(new Error("answer lost"));
+    await expect(tab.sync()).rejects.toThrow("answer lost");
+    await b.sync();
+    await b.remove("n2");
+    await b.sync();
+    await settle([other, tab, b]); // the other tab knows of the push from the store alone
+    for (const device of [other, tab, b]) expect((await device.rows()).map(({ uuid }) => uuid)).toEqual(["n1"]);
+  });
+
+  it("an answer that comes after the other tab has synced on undoes nothing of that", async () => {
+    const { tab, other, b, during } = await devices(mode, true);
+    await tab.edit("n1", { title: "A's" });
+    during.push = async () => {
+      await other.sync(); // pushes the same edit, and is answered first
+      await b.sync();
+      await b.edit("n1", { title: "B's" });
+      await b.sync();
+      await other.sync();
+      await other.edit("n1", { title: "A's" }); // knowing B's
+    };
+    await settle([tab, other, b]);
+    const last = [{ uuid: "n1", title: "A's", body: "0" }];
+    expect([await tab.rows(), await other.rows(), await b.rows()]).toEqual([last, last, last]);
+    expect([...tab.heard, ...other.heard]).toEqual([]);
+  });
+});

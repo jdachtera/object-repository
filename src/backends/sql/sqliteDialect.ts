@@ -14,9 +14,9 @@
  * - A column can't change type in place: `alterColumnTypeSteps` rebuilds it (a new column, the values
  *   copied through its affinity, the old one dropped, the new one renamed).
  */
-import type { FieldSpec } from "../../core/Backend.ts";
-import { OVERFLOW_COLUMN, isFoldKey, type IndexKey, type SqlDialect } from "./dialect.ts";
+import { columnDefs, isFoldKey, jsonText, type IndexKey, type SqlDialect } from "./dialect.ts";
 import { decimalSpec } from "../../core/decimal.ts";
+import { vectorDimensions } from "../../core/vector.ts";
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -48,8 +48,8 @@ const SQLITE_TYPES: Record<string, string> = {
 
 const q = (name: string) => `"${ident(name)}"`;
 
-/** A JSON path into `column` at identifier segments: `$.a.b`. */
-const jsonPath = (path: readonly string[]) => `'$.${path.map((segment) => ident(segment)).join(".")}'`;
+/** A JSON path into `column` at identifier segments: `$.a.b`, or `$`, the whole value, for none. */
+const jsonPath = (path: readonly string[]) => `'${["$", ...path.map((segment) => ident(segment))].join(".")}'`;
 
 /** The JSON key part of an index: the value's JSON text, NULL where it is a JSON `null` or missing. */
 function jsonKeyPart(key: { column: string; path: readonly string[] }): string {
@@ -59,14 +59,7 @@ function jsonKeyPart(key: { column: string; path: readonly string[] }): string {
 
 /** A stored type's column type: a `decimal(p,s)` is TEXT holding its key's sortable digits (SQLite has no exact decimal). */
 function sqliteType(type: string): string {
-  return decimalSpec(type) ? "TEXT" : (SQLITE_TYPES[type] ?? SQLITE_TYPES.scalar!);
-}
-
-function columnDefs(fields: FieldSpec[]): string {
-  const cols = [`${q("uuid")} ${SQLITE_TYPES.uuid} PRIMARY KEY`];
-  for (const field of fields) cols.push(`${q(field.name)} ${sqliteType(field.type)}`);
-  cols.push(`${q(OVERFLOW_COLUMN)} ${SQLITE_TYPES.json}`);
-  return cols.join(", ");
+  return decimalSpec(type) || vectorDimensions(type) !== null ? "TEXT" : (SQLITE_TYPES[type] ?? SQLITE_TYPES.scalar!);
 }
 
 const placeholders = (count: number) => Array.from({ length: count }, () => "?").join(", ");
@@ -81,15 +74,19 @@ export const sqliteDialect: SqlDialect = {
   jsonKey: (column, path) => jsonKeyPart({ column, path }),
   // One JSON parameter for a whole list, whatever its length. For a JSON path the values come encoded
   // (`compileIn`), and `->` yields the same JSON text, so the comparison stays type-exact.
-  anyOf: (expr, values) => ({ sql: `${expr} IN (SELECT value FROM json_each(?))`, params: [JSON.stringify(values)] }),
+  anyOf: (expr, values) => ({ sql: `${expr} IN (SELECT value FROM json_each(?))`, params: [jsonText([...values], sqliteDialect)] }),
   inlineListMax: 0,
   columnType: (type) => sqliteType(type),
   concat: (parts) => `(${parts.join(" || ")})`,
   bigintHole: "CAST(? AS INTEGER)",
   // A decimal is TEXT here: the key's fixed-width digits, compared as text.
   decimalHole: () => "?",
-  // Stock `lower`/`upper` fold ASCII only; `typeof` makes anything but text NULL (lower(5) would be '5').
-  caseFold: (operand, upper) => `CASE typeof(${operand}) WHEN 'text' THEN ${upper ? "upper" : "lower"}(${operand}) END`,
+  // Stock `lower`/`upper` fold ASCII only; `typeof` makes anything but text NULL (lower(5) would be '5'). Not where the
+  // operand is known to be text: named twice there, it would double at each function around it.
+  caseFold: (operand, upper, text) => {
+    const call = `${upper ? "upper" : "lower"}(${operand})`;
+    return text ? call : `CASE typeof(${operand}) WHEN 'text' THEN ${call} END`;
+  },
   json: {
     // `json_type` is 'null' for a JSON null and SQL NULL only where the path is missing.
     has: (column, path) => `json_type(${column}, '$.${path.join(".")}') IS NOT NULL`,
@@ -105,18 +102,17 @@ export const sqliteDialect: SqlDialect = {
               ? { sql: "type IN ('integer', 'real') AND value = ?", params: [value] }
               : { sql: "type = 'text' AND value = ?", params: [value] };
       return { sql: `(json_type(${column}) = 'array' AND EXISTS (SELECT 1 FROM json_each(${column}) WHERE ${match.sql}))`, params: match.params };
-    }
+    },
+    containsAny: (column, texts) => ({
+      sql: `(json_type(${column}) = 'array' AND EXISTS (SELECT 1 FROM json_each(${column}) WHERE type = 'text' AND value IN (SELECT value FROM json_each(?))))`,
+      params: [jsonText([...texts], sqliteDialect)]
+    })
   },
-  // `typeof` again: SQLite's `length(5)` is 1, and `substr`/`replace` take a number as its text.
   stringFn: (fn, operand, args) => {
     if (fn === "md5") return null; // no md5 in SQLite: computed in memory
-    const call =
-      fn === "length"
-        ? { sql: `length(${operand})`, params: [] }
-        : fn === "substr"
-          ? { sql: `substr(${operand}, ${Number(args[0]) + 1}${args[1] === undefined ? "" : `, ${Number(args[1])}`})`, params: [] }
-          : { sql: `replace(${operand}, ?, ?)`, params: [args[0]!, args[1]!] };
-    return { sql: `CASE typeof(${operand}) WHEN 'text' THEN ${call.sql} END`, params: call.params };
+    if (fn === "length") return { sql: `length(${operand})`, params: [] };
+    if (fn === "replaceAll") return { sql: `replace(${operand}, ?, ?)`, params: [args[0]!, args[1]!] };
+    return { sql: `substr(${operand}, ${Number(args[0]) + 1}${args[1] === undefined ? "" : `, ${Number(args[1])}`})`, params: [] };
   },
   // Not used: `textMatch` below takes text matching over. Kept exact all the same (GLOB is case-sensitive).
   likeMatch: (column) => `${column} LIKE ?`,
@@ -126,6 +122,7 @@ export const sqliteDialect: SqlDialect = {
       case "prefix":
         return { sql: `instr(${target}, ?) = 1`, params: [value] };
       case "suffix":
+        if (value === "") return { sql: "TRUE", params: [] }; // substr(…, -0) is the whole text
         return { sql: `substr(${target}, -length(?)) = ?`, params: [value, value] };
       case "substring":
         return { sql: `instr(${target}, ?) > 0`, params: [value] };
@@ -133,7 +130,7 @@ export const sqliteDialect: SqlDialect = {
   },
   finalize: (sql) => sql, // positional `?`
   ref: q,
-  createTable: (model, fields) => `CREATE TABLE IF NOT EXISTS ${q(model)} (${columnDefs(fields)})`,
+  createTable: (model, fields) => `CREATE TABLE IF NOT EXISTS ${q(model)} (${columnDefs(fields, sqliteType, q)})`,
   createIndex: (model, name, keys: IndexKey[], unique, _columnTypes, where, keyed) => {
     const parts = keys.map((key) => {
       const part = typeof key === "string" ? q(key) : isFoldKey(key) ? `lower(${q(key.column)})` : jsonKeyPart(key);
@@ -143,7 +140,7 @@ export const sqliteDialect: SqlDialect = {
     return `CREATE ${unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${q(name)} ON ${q(model)} (${parts.join(", ")})${partial}`;
   },
   dropIndex: (_model, name) => `DROP INDEX IF EXISTS ${q(name)}`,
-  columnsQuery: (model) => ({ sql: `SELECT name AS column_name FROM pragma_table_info(?)`, params: [ident(model)] }),
+  columnsQuery: (model) => sqliteDialect.columnTypesQuery(model),
   indexesQuery: (model) => ({
     sql: `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL`,
     params: [ident(model)]

@@ -6,7 +6,7 @@
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";
 import { text, integer } from "../properties/factories.js";
-import { field, lower, toNumber, add } from "../expressions/values.js";
+import { field, lit, lower, toNumber, add } from "../expressions/values.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import type { Backend } from "../core/Backend.js";
@@ -106,6 +106,15 @@ describe("sorting by an expression and placing nulls", () => {
     });
     expect(result.ranks).toEqual([["a", 5], ["b", 2], ["c", 2], ["d", 6], ["e", 4], ["f", 1]]);
   });
+});
+
+// `ORDER BY 2` is the second column to a database.
+onEveryEngine(engines, "a constant orders nothing, whatever its number", async (backend) => {
+  const rows = await seed(backend);
+  const orders = await Promise.all([1, 2, 3, 4, 5, 99].map((n) => rows.all().sort(lit(n), true).sort(toNumber(lit(n))).sort("uuid").list()));
+  const ranks = await rows.all().sort("uuid").groupByMany([lit(2), field("m")], (a) => ({ n: a.count() }));
+  expect(orders.map(uuids)).toEqual(orders.map(() => ["a", "b", "c", "d", "e", "f"]));
+  return ranks.map(({ key, n }) => [key, n]).sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1));
 });
 
 describe("push-down on SQLite", () => {

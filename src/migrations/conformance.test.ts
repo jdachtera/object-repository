@@ -16,7 +16,7 @@ import { exclusiveLiveDbs, requireLiveDb } from "../testing/liveDb.testutil.js";
 import { newDb } from "pg-mem";
 import pg from "pg";
 import { createPool, type Pool as MySqlPool } from "mysql2/promise";
-import { MongoClient, type Db } from "mongodb";
+import { Decimal128, MongoClient, type Db } from "mongodb";
 import { MongoMemoryServer } from "mongodb-memory-server";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
@@ -30,7 +30,9 @@ import { SYSTEM_CONTEXT } from "../core/types.js";
 import { migrationTarget, type Backend, type FieldSpec, type IndexSpec } from "../core/Backend.js";
 import type { JsonObject, JsonValue } from "../core/types.js";
 import { PolicyBackend } from "../backends/decorators/PolicyBackend.js";
-import type { Migration } from "./types.js";
+import type { Migration, StoredType } from "./types.js";
+import { bigintKey } from "../core/bigint.js";
+import { decimalKey } from "../core/decimal.js";
 import "fake-indexeddb/auto";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
@@ -51,7 +53,10 @@ const SEED: JsonObject[] = [
   { uuid: "f", n: 6, keep: false, ratio: 1e-7 },
   // Stored nulls: unset, as a NULL column is — a null target is filled, a null source copies nothing.
   { uuid: "g", n: 7, keep: true, legacy: null, canonical: "C-g", note: null },
-  { uuid: "h", n: 8, keep: true, legacy: "L-h", canonical: null }
+  { uuid: "h", n: 8, keep: true, legacy: "L-h", canonical: null },
+  // Numbers JSON has no form for, held as keys (core/bigint.ts, core/decimal.ts), and an embedding, held as text.
+  { uuid: "i", n: 9, keep: false, big: bigintKey(3_000_000_000n), price: decimalKey(150n, 12, 2), vec: "[0.5,-1,1e-7]" },
+  { uuid: "j", n: 10, keep: false, big: bigintKey(-7n), price: decimalKey(-5n, 12, 2), vec: null }
 ];
 
 /**
@@ -69,7 +74,10 @@ const BEFORE: FieldSpec[] = [
   { name: "ratio", type: "float" },
   { name: "tags", type: "array" },
   { name: "note", type: "text" },
-  { name: "code", type: "text" }
+  { name: "code", type: "text" },
+  { name: "big", type: "bigint" },
+  { name: "price", type: "decimal(12,2)" },
+  { name: "vec", type: "vector(3)" }
 ];
 
 /** `BEFORE` with one field's type changed — the layout after a retype. */
@@ -169,7 +177,14 @@ const CASES: Case[] = [
       ["note", "text", "json"],
       ["note", "text", "scalar"],
       ["tags", "array", "json"],
-      ["tags", "array", "scalar"]
+      ["tags", "array", "scalar"],
+      ["qty", "integer", "bigint"],
+      ["qty", "integer", "decimal(20,4)"],
+      ["big", "bigint", "decimal(24,2)"],
+      ["big", "bigint", "text"],
+      ["price", "decimal(12,2)", "decimal(16,4)"],
+      ["price", "decimal(12,2)", "text"],
+      ["vec", "vector(3)", "text"]
     ] as const
   ).map(
     ([field, from, to]): Case => ({
@@ -178,7 +193,9 @@ const CASES: Case[] = [
       after: retyped(field, to),
       ...(from === "text"
         ? { skip: { "Postgres (pg-mem)": "pg-mem has no to_json(); real Postgres runs this case" } }
-        : {})
+        : from === "decimal(12,2)" && to === "text"
+          ? { skip: { "Postgres (pg-mem)": "pg-mem holds a numeric as a double, which prints 1.50 as 1.5; real Postgres runs this case" } }
+          : {})
     })
   ),
   // --- what a record pass sees and writes -------------------------------------------------------
@@ -213,6 +230,23 @@ const CASES: Case[] = [
     label: "copyField from text into an integer field converts each value",
     migration: { name: "m", up: (m) => m.copyField(MODEL, "code", "qty", "integer", { overwrite: true }) }
   },
+  {
+    label: "copyField from an amount into a text field writes its digits",
+    migration: { name: "m", up: (m) => m.copyField(MODEL, "price", "note", "text", { overwrite: true }) }
+  },
+  {
+    label: "copyField from a bigint into a decimal field converts each value",
+    migration: { name: "m", up: (m) => (m.addField(MODEL, "total", "decimal(24,2)"), m.copyField(MODEL, "big", "total", "decimal(24,2)")) },
+    after: [...BEFORE, { name: "total", type: "decimal(24,2)" }]
+  },
+  ...(["big:bigint", "price:decimal(12,2)", "vec:vector(3)"] as const).map((field): Case => {
+    const [name, type] = field.split(":") as [string, StoredType];
+    return {
+      label: `renameField of a ${type}`,
+      migration: { name: "m", up: (m) => m.renameField(MODEL, name, "renamed", type) },
+      after: [{ name: "renamed", type }, ...BEFORE.filter((spec) => spec.name !== name)]
+    };
+  }),
   {
     label: "copyField into a text field converts the value",
     migration: { name: "m", up: (m) => m.copyField(MODEL, "qty", "note", "text", { overwrite: true }) }
@@ -440,7 +474,7 @@ const BACKENDS: Array<[string, () => Promise<Backend | null>]> = [
     async () => {
       if (!mongoDb) return null;
       await mongoDb.dropDatabase();
-      return new MongoBackend(mongoDb as never);
+      return new MongoBackend(mongoDb as never, undefined, { decimal128: Decimal128 });
     }
   ]
 ];
@@ -479,7 +513,7 @@ describe("the trap each backend used to fall into", () => {
   it("Mongo: a dropField genuinely removes the field", async (context) => {
     if (!mongoDb) return context.skip();
     await mongoDb.dropDatabase();
-    const backend = new MongoBackend(mongoDb as never);
+    const backend = new MongoBackend(mongoDb as never, undefined, { decimal128: Decimal128 });
 
     const rows = await outcome(backend, { label: "drop", migration: { name: "m", up: (m) => m.dropField(MODEL, "legacy") } });
     expect(rows.every((row) => !("legacy" in row))).toBe(true);

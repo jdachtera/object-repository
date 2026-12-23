@@ -1,14 +1,15 @@
 import type { QueryPlan, AggregatePlan, WindowPlan, WindowFn, WindowFnKind, ExpressionNode, ValueNode } from "../core/QueryPlan.ts";
 import type { JsonObject, JsonValue, Paging, SortKey, Uuid } from "../core/types.ts";
 import type { Expression } from "../expressions/Expression.ts";
-import { all, and, contains, or, not, eq, gt, lt, isNull, inList, type Comparand } from "../expressions/builders.ts";
-import type { IndexSpec } from "../core/Backend.ts";
-import { parseTextQuery, textScore, textSearch, textWords, wordScore, type TextFields } from "../expressions/textSearch.ts";
-import { derivedFieldName } from "./derived.ts";
+import { all, and, or, not, eq, gt, gte, lt, lte, isNull, inList, type Comparand } from "../expressions/builders.ts";
+import type { IndexSpec, TextSearchOptions } from "../core/Backend.ts";
+import { holdWords, parseTextQuery, scoreRecords, textSearch, typedTextQuery, type TextFields } from "../expressions/textSearch.ts";
+import type { WordSearch } from "./wordSearch.ts";
 import type { NearestOptions } from "./nearest.ts";
 import { field, parseValue, type ValueExpr } from "../expressions/values.ts";
-import { nullsFirst } from "../expressions/order.ts";
+import { nullsFirst, orderKind, ORDER_KINDS, sortKeyReader, type OrderKind } from "../expressions/order.ts";
 import { computeWindow } from "../expressions/windowReduce.ts";
+import { TextKeys, TextMap } from "../expressions/textKeys.ts";
 import { parseMongoFilter, type MongoFilter } from "../expressions/mongoFilter.ts";
 import { liveQuery } from "./liveQuery.ts";
 import { AGGREGATORS, type AggregateExpr, type Aggregators } from "./aggregate.ts";
@@ -93,14 +94,31 @@ export interface Queryable<T> {
     step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number },
     options?: ReadOptions
   ): Promise<Array<{ record: T; depth: number }> | null>;
+  /** Whether one of these fields is being renamed: what an index keeps of it may be out of date (`mirror.ts`). */
+  renaming?(paths: readonly string[]): Promise<boolean>;
   /** The engine's own full-text search of a declared `text` index, or `null` where it has none. */
-  runTextSearch?(plan: QueryPlan, index: string, query: string, options?: ReadOptions): Promise<Array<{ record: T; score: number }> | null>;
+  runTextSearch?(plan: QueryPlan, index: string, query: string, options?: ReadOptions, search?: TextSearchOptions): Promise<Array<{ record: T; score: number }> | null>;
+  /** The portable search by the word lists of a `portable` text index. */
+  runWordSearch?(plan: QueryPlan, search: WordSearch, options?: ReadOptions): Promise<Array<{ record: T; score: number }>>;
   /** The records whose vector is nearest to a given one (`nearest`), best first. */
   runNearest?(plan: QueryPlan, property: string, vector: readonly number[], options: NearestOptions, read?: ReadOptions): Promise<Array<{ record: T; score: number }>>;
   /** The model's indexes, for what a `portable` one keeps. */
   readonly indexes?: readonly IndexSpec[];
-  /** Encode a scalar property's runtime value to its stored (comparable) form — for keyset cursors. */
+  /** A sort key's value as every engine and the reference compute it alike. */
+  foldSortValue?(value: ValueNode): ValueNode;
+  /** Encode a scalar property's runtime value to its stored (comparable) form. */
   encodeKey(property: string, value: unknown): JsonValue;
+  /**
+   * The record of an instance that has just been read, as it is stored: for keyset cursors. The instance can show less (a
+   * relation whose record is gone, a field the model doesn't declare), or an edit.
+   */
+  readForm?(instance: T): Readonly<JsonObject> | undefined;
+  /** The one kind of value a sort key has in every record, where there is one. */
+  keyKind?(key: SortKey): OrderKind | undefined;
+  /** Whether the model has a field of that name. */
+  declares?(property: string): boolean;
+  /** Whether a cursor can go on from a value of a sort key: not from an array or object, nor from one its field doesn't take. */
+  isCursorValue?(key: SortKey, value: JsonValue): boolean;
   /**
    * Register a listener fired after a committed change to this model. `options.where` scopes it: the
    * listener fires only when the changed record matches that filter before or after the write (omit to
@@ -187,10 +205,11 @@ export class QueryCollection<T> {
   sort(expr: ValueExpr, options?: boolean | SortOptions): QueryCollection<T>;
   sort(key: (keyof T & string) | ValueExpr, options: boolean | SortOptions = false): QueryCollection<T> {
     const { descending = false, nulls } = typeof options === "boolean" ? { descending: options } : options;
+    const folded = (expr: ValueNode): ValueNode => this.source.foldSortValue?.(expr) ?? expr;
     const sortKey: SortKey =
       typeof key === "string"
         ? { property: key, descending, ...(nulls ? { nulls } : {}) }
-        : { property: "", descending, ...(nulls ? { nulls } : {}), expr: key.serialize() };
+        : { property: "", descending, ...(nulls ? { nulls } : {}), expr: folded(key.serialize()) };
     return new QueryCollection(this.source, this.expression, [...this.order, sortKey], this.paging, this.includeDeletedFlag);
   }
 
@@ -234,11 +253,14 @@ export class QueryCollection<T> {
       .map((k) => `${k.expr ? JSON.stringify(k.expr) : k.property}:${k.descending ? "desc" : "asc"}${k.nulls ? `:nulls-${k.nulls}` : ""}`)
       .join(",");
 
+    // After the record whose keys are `v` (the first there is, without), and `s` more that no cursor can name.
+    const cursor = options.after ? (JSON.parse(options.after) as { o: string; v: JsonValue[] | null; s?: number }) : null;
+    const start = cursor?.s ?? 0;
     let where = this.expression;
-    if (options.after) {
-      const cursor = JSON.parse(options.after) as { o: string; v: JsonValue[] };
-      if (cursor.o !== signature) throw new Error("page(): cursor does not match this query's ordering");
-      const seek = keysetAfter(keys, cursor.v);
+    if (cursor && (cursor.o !== signature || !Number.isSafeInteger(start) || start < 0)) throw new Error("page(): cursor does not match this query's ordering");
+    if (cursor?.v) {
+      const kinds = keys.map((key) => (key.property === "uuid" && !key.expr ? "string" : this.source.keyKind?.(key)));
+      const seek = keysetAfter(keys, cursor.v, kinds, (property) => property === "uuid" || (this.source.declares?.(property) ?? true));
       where = where.serialize().type === "all" ? seek : and(where, seek);
     }
 
@@ -247,16 +269,18 @@ export class QueryCollection<T> {
       model: this.source.modelName,
       where: where.serialize(),
       order: keys,
-      paging: { start: 0, end: limit + 1 }
+      paging: { start, end: start + limit + 1 }
     }, this.opts());
     const hasMore = fetched.length > limit;
     const items = hasMore ? fetched.slice(0, limit) : fetched;
     const last = items[items.length - 1];
-    const nextCursor =
-      hasMore && last !== undefined
-        ? JSON.stringify({ o: signature, v: keys.map((k) => this.keyValue(last, k)) })
-        : null;
-    return { items, nextCursor, hasMore };
+    if (!hasMore || last === undefined) return { items, nextCursor: null, hasMore };
+    const values = keys.map((key) => this.keyValue(last, key));
+    // One record can hold anything under a name that its model didn't declare when it was stored. Where a store sorts that, no
+    // filter could tell, and everybody's pages would go round, or end there: they go on by counting instead.
+    const isNamed = keys.every((key, i) => values[i] === null || (this.source.isCursorValue?.(key, values[i]!) ?? true));
+    const next = isNamed ? { o: signature, v: values } : { o: signature, v: cursor?.v ?? null, s: start + items.length };
+    return { items, nextCursor: JSON.stringify(next), hasMore };
   }
 
   /**
@@ -264,6 +288,8 @@ export class QueryCollection<T> {
    * computed key's evaluated over the stored values of the fields it reads. `null` for no value.
    */
   private keyValue(row: T, key: SortKey): JsonValue {
+    const read = this.source.readForm?.(row);
+    if (read) return sortKeyReader(key)(read) ?? null;
     const fields = row as Record<string, unknown>;
     const stored = (property: string): JsonValue => {
       const value = fields[property];
@@ -272,11 +298,28 @@ export class QueryCollection<T> {
     };
     if (!key.expr) return stored(key.property);
     const record: JsonObject = {};
-    for (const head of new Set(valueNodePaths(key.expr).map((path) => path.split(".")[0]!))) {
+    for (const head of storedHeads([key.expr])) {
       const value = stored(head);
       if (value !== null) record[head] = value;
     }
     return parseValue(key.expr).evaluate(record) ?? null;
+  }
+
+  /** The fields `heads` of `row` as the store holds them, without those that have no value. */
+  private storedPart(row: T, heads: ReadonlySet<string>): JsonObject {
+    const read = this.source.readForm?.(row);
+    if (read) return Object.fromEntries(Object.entries(read).filter(([name]) => heads.has(name)));
+    const part: JsonObject = {};
+    for (const head of heads) {
+      const value = (row as Record<string, unknown>)[head];
+      if (value === null || value === undefined) continue;
+      try {
+        part[head] = head === "uuid" ? String(value) : this.source.encodeKey(head, value);
+      } catch {
+        part[head] = value as JsonValue; // stored before its schema refused it
+      }
+    }
+    return part;
   }
 
   toPlan(): QueryPlan {
@@ -358,11 +401,14 @@ export class QueryCollection<T> {
   /** Distinct values of a field, in first-seen order. */
   async distinct<K extends keyof T>(key: K): Promise<T[K][]> {
     const seen = new Set<unknown>();
+    const keys = new TextKeys();
     const values: T[K][] = [];
     for (const row of await this.fetchAll()) {
       const value = row[key];
-      if (!seen.has(value)) {
-        seen.add(value);
+      // A Date, an array or an object is an instance of its own in each record: told apart by what it holds.
+      const same = isValueObject(value) ? `\0${keys.of(JSON.stringify(value))}` : typeof value === "string" ? keys.of(value) : value;
+      if (!seen.has(same)) {
+        seen.add(same);
         values.push(value);
       }
     }
@@ -468,7 +514,19 @@ export class QueryCollection<T> {
 
     const rows = await this.fetchAll();
     warnIfUnbounded(this.source.modelName, rows.length);
-    return computeWindow(plan, rows as unknown as JsonObject[]) as unknown as Array<T & { [N in keyof W]: number }>;
+    return this.ranked(plan, rows) as Array<T & { [N in keyof W]: number }>;
+  }
+
+  /**
+   * `rows` with the plan's window columns, computed here. Over the values as stored, as every store ranks and tells
+   * them apart: the text of a `decimal()` doesn't sort as its amount, and a relation is the related record's uuid.
+   */
+  private ranked(plan: WindowPlan, rows: readonly T[]): T[] {
+    const heads = storedHeads([...plan.partitionBy, ...plan.order.map((key) => key.expr ?? field(key.property).serialize())]);
+    const ranks = computeWindow({ ...plan, keep: undefined }, rows.map((row) => this.storedPart(row, heads)));
+    const out = rows.map((row, i) => ({ ...row, ...Object.fromEntries(plan.functions.map(({ name }) => [name, ranks[i]![name]])) }));
+    const { keep } = plan;
+    return keep ? out.filter((row) => ((row as Record<string, unknown>)[keep.name] as number) <= keep.max) : out;
   }
 
   /**
@@ -493,7 +551,7 @@ export class QueryCollection<T> {
       keep: { name, max: count }
     };
     const pushed = await this.source.runWindow(plan, this.opts());
-    const rows = pushed ?? (computeWindow(plan, (await this.fetchAll()) as unknown as JsonObject[]) as unknown as T[]);
+    const rows = pushed ?? this.ranked(plan, await this.fetchAll());
     for (const row of rows) delete (row as Record<string, unknown>)[name];
     return rows as T[];
   }
@@ -538,7 +596,7 @@ export class QueryCollection<T> {
 
   /**
    * A tree or thread walked from this collection's records: each record with its depth (0 for the
-   * collection's own), breadth first, each level in the collection's order (per
+   * collection's own), breadth first, each level in the collection's order, then by uuid (per
    * 1000 keys of the level before). `on` names the step, as in
    * `join`: `{ uuid: "parent" }` goes down to the children (records whose `parent` is a record of the
    * level before), `{ parent: "uuid" }` up to the ancestors. A record is visited once, so a cycle ends
@@ -556,16 +614,17 @@ export class QueryCollection<T> {
       const walked = await this.source.runRecurse(this.toPlan(), step, this.opts());
       if (walked) return walked;
     }
-    const step = new QueryCollection(this.source, options.where ?? all(), this.order, { start: 0 }, this.includeDeletedFlag);
+    const order = [...this.order, { property: "uuid", descending: false }]; // as the store's own walk has it
+    const start = new QueryCollection(this.source, this.expression, order, this.paging, this.includeDeletedFlag);
+    const step = new QueryCollection(this.source, options.where ?? all(), order, { start: 0 }, this.includeDeletedFlag);
     const out: Array<{ record: T; depth: number }> = [];
     const visited = new Set<string>();
     const uuidOf = (row: T) => String((row as { uuid?: unknown }).uuid);
-    let frontier = (await this.list()).filter((row) => !visited.has(uuidOf(row)) && visited.add(uuidOf(row)));
+    let frontier = (await start.list()).filter((row) => !visited.has(uuidOf(row)) && visited.add(uuidOf(row)));
     for (let depth = 0; frontier.length > 0; depth++) {
       for (const record of frontier) out.push({ record, depth });
       if (depth >= maxDepth) break;
-      const keys = new Map(frontier.flatMap((row) => joinKeys(this.source, row, local)).map((key) => [key.id, key.value]));
-      const values = [...keys.values()];
+      const { values } = byId<T>(frontier.flatMap((row) => joinKeys(this.source, row, local)));
       const next: T[] = [];
       for (let at = 0; at < values.length; at += JOIN_BATCH) {
         for (const row of await step.filter(inList(remote, values.slice(at, at + JOIN_BATCH) as Comparand[])).list()) {
@@ -582,46 +641,57 @@ export class QueryCollection<T> {
   /**
    * The records matching a search-box `query` over `fields` (`textSearch`), best first by `textScore`,
    * ties in this collection's order; `limit` keeps the best ones. Every match is read and scored in
-   * memory: narrow the collection first where the set is large.
+   * memory: narrow the collection first where the set is large. (By a `portable` index only its text is, and
+   * whole records for the hits.)
+   *
+   * Every word and phrase of the query is required. With `match: "any"` one is enough, for a question typed
+   * in full or for one half of a retrieval (`mergeRanked`): records are then ranked by the words they hold,
+   * a rare one weighing more than a common one.
    *
    * With `index`, the name of a declared `text` index over those fields, an engine with full-text search
-   * (Postgres, Mongo) runs it instead, through the index, under this collection's filter: then matching
+   * (Postgres, Mongo, SQLite) runs it instead, through the index, under this collection's filter: then matching
    * and ranking are the engine's (stemming and stop words by the index's `language`, its own score), not
-   * the portable ones. Elsewhere it is the portable search, over the records holding every word of the
-   * query where the index is `portable`: that one matches whole words, and `fields` must be the index's.
+   * the portable ones. The engine searches the index as a whole, so with only some of its fields in
+   * `fields` it isn't asked. Elsewhere it is the portable search, over the records holding the words of
+   * the query where the index is `portable`: that one matches whole words, and takes only its fields. While
+   * one of the fields is being renamed (its window is open), the index is left out, and all is read.
+   *
+   * An empty query matches every record, in this collection's order. One of punctuation alone matches none through
+   * an index, which holds words.
+   *
+   * The query is parsed here (`parseTextQuery`), whatever searches: `or`, `&`, `*` or a hyphen by itself are no
+   * operators on any engine, and a word reaches the engine as it was typed, accents and all.
    */
-  async search(query: string, options: { fields: TextFields; index?: string; limit?: number }): Promise<Array<{ record: T; score: number }>> {
-    if (options.index !== undefined && this.source.runTextSearch) {
-      const paging: Paging = options.limit === undefined ? { start: 0 } : { start: 0, end: options.limit };
-      const native = await this.source.runTextSearch({ ...this.toPlan(), order: [], paging }, options.index, query, this.opts());
+  async search(query: string, options: { fields: TextFields; index?: string; limit?: number; match?: "all" | "any" }): Promise<Array<{ record: T; score: number }>> {
+    const { fields, limit, match } = options;
+    const names: readonly string[] = Array.isArray(fields) ? fields : Object.keys(fields);
+    const typed = typedTextQuery(query);
+    const indexName = options.index !== undefined && !(await this.source.renaming?.(names)) ? options.index : undefined;
+    const index = indexName === undefined ? undefined : this.source.indexes?.find((spec) => spec.name === indexName && spec.text);
+    if (index && typed.include.length > 0 && !holdWords(typed.include)) return [];
+    const askable = typed.include.length > 0 || holdWords(typed.exclude);
+    if (indexName !== undefined && askable && this.source.runTextSearch && (index?.fields.every((field) => names.includes(field.path)) ?? true)) {
+      const paging: Paging = limit === undefined ? { start: 0 } : { start: 0, end: limit };
+      const native = await this.source.runTextSearch({ ...this.toPlan(), order: [], paging }, indexName, query, this.opts(), { match });
       if (native) return native;
     }
-    const parsed = parseTextQuery(query);
-    const byWords = await this.searchWords(parsed, options);
-    if (byWords) return byWords;
-    const rows = await this.filter(textSearch(options.fields, query)).list();
-    const scored = rows.map((record, index) => ({ record, score: textScore(record as object, options.fields, parsed), index }));
-    scored.sort((a, b) => b.score - a.score || a.index - b.index);
-    const kept = options.limit === undefined ? scored : scored.slice(0, options.limit);
-    return kept.map(({ record, score }) => ({ record, score }));
-  }
-
-  /**
-   * `search` through the word lists a `portable` text index keeps: the store finds the records holding every
-   * word of the query (and those without a list yet), which are matched by whole word and scored here.
-   */
-  private async searchWords(parsed: ReturnType<typeof parseTextQuery>, options: { fields: TextFields; index?: string; limit?: number }): Promise<Array<{ record: T; score: number }> | null> {
-    const index = options.index === undefined ? undefined : this.source.indexes?.find((spec) => spec.name === options.index && spec.text);
-    const kept = index && derivedFieldName(index);
-    const words = [...new Set(parsed.include.flatMap(textWords))];
-    if (!index || !kept || words.length === 0) return null;
-    const names: readonly string[] = Array.isArray(options.fields) ? options.fields : Object.keys(options.fields);
-    const outside = names.find((name) => !index.fields.some((field) => field.path === name));
-    if (outside !== undefined) throw new Error(`search(): "${outside}" is not covered by the index "${index.name}".`);
-    const rows = await this.filter(or(isNull(kept), and(...words.map((word) => contains(kept, word))))).list();
-    const scored = rows.map((record, at) => ({ record, score: wordScore(record as object, options.fields, parsed), at })).filter(({ score }) => score > 0);
-    scored.sort((a, b) => b.score - a.score || a.at - b.at);
-    return (options.limit === undefined ? scored : scored.slice(0, options.limit)).map(({ record, score }) => ({ record, score }));
+    if (index?.portable && this.source.runWordSearch && typed.include.length + typed.exclude.length > 0) {
+      const outside = names.find((name) => !index.fields.some((field) => field.path === name));
+      if (outside !== undefined) throw new Error(`search(): "${outside}" is not covered by the index "${index.name}".`);
+      return this.source.runWordSearch(this.toPlan(), { fields, query: typed, match, limit }, this.opts());
+    }
+    const parsed = parseTextQuery(query, { match });
+    let matching = this.filter(textSearch(fields, query, { match }));
+    if (parsed.include.length === 0 && limit !== undefined && Number.isInteger(limit) && limit >= 0) {
+      // Nothing to rank them by: the first ones are the best, which the store can cut to.
+      const { start, end = Infinity } = this.paging;
+      matching = matching.slice(start, Math.min(end, start + limit));
+    }
+    const records = await matching.list();
+    const scores = scoreRecords(records as object[], fields, parsed, { match, matching: "parts" });
+    const hits = records.map((record, at) => ({ record, score: scores[at] ?? 0, at }));
+    hits.sort((a, b) => b.score - a.score || a.at - b.at);
+    return (limit === undefined ? hits : hits.slice(0, limit)).map(({ record, score }) => ({ record, score }));
   }
 
   /**
@@ -643,22 +713,18 @@ export class QueryCollection<T> {
   }
 
   /** This collection's records whose `property` is one of `keys` (deduplicated), by key id, in batches. */
-  private async matching(property: string, keys: readonly JoinKey[]): Promise<Map<string, T[]>> {
-    const unique = new Map(keys.map((key) => [key.id, key.value]));
-    const byKey = new Map<string, T[]>();
-    const values = [...unique.values()];
+  private async matching(property: string, keys: readonly JoinKey[]): Promise<TextMap<string, T[]>> {
+    const { found, values } = byId<T>(keys);
     for (let at = 0; at < values.length; at += JOIN_BATCH) {
       const rows = await this.filter(inList(property, values.slice(at, at + JOIN_BATCH) as Comparand[])).list();
       for (const row of rows) {
         for (const key of joinKeys(this.source, row, property)) {
-          if (!unique.has(key.id)) continue;
-          const list = byKey.get(key.id) ?? [];
-          if (list[list.length - 1] !== row) list.push(row);
-          byKey.set(key.id, list);
+          const list = found.get(key.id);
+          if (list && list[list.length - 1] !== row) list.push(row);
         }
       }
     }
-    return byKey;
+    return found;
   }
 
   /** Shared engine for all the group-by variants (the repository pushes down or reduces stored rows). */
@@ -697,6 +763,41 @@ export class QueryCollection<T> {
   }
 }
 
+/** A `Date`, or a plain array or object that isn't a record: one with a uuid is the same instance wherever it is. */
+function isValueObject(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  if (value instanceof Date) return true;
+  if (Array.isArray(value)) return !value.some((item) => isRecordLike(item));
+  const proto: unknown = Object.getPrototypeOf(value);
+  return (proto === Object.prototype || proto === null) && !isRecordLike(value);
+}
+
+const isRecordLike = (value: unknown): boolean => typeof (value as { uuid?: unknown } | null)?.uuid === "string";
+
+/** The fields that these values read. */
+const storedHeads = (nodes: readonly ValueNode[]): Set<string> => new Set(nodes.flatMap(valueNodePaths).map((path) => path.split(".")[0]!));
+
+/** The kinds of values that come after `kind` in a sort (`compareForOrder`). */
+function afterKind(kind: OrderKind, descending: boolean): readonly OrderKind[] {
+  const at = ORDER_KINDS.indexOf(kind);
+  return descending ? ORDER_KINDS.slice(0, at) : ORDER_KINDS.slice(at + 1);
+}
+
+/** Whether a sort key's value is of a kind; `isNullKey`: whether it has none. */
+function isOfKind(subject: string | ValueExpr, isNullKey: Expression, kind: OrderKind): Expression {
+  const of = subject as string;
+  switch (kind) {
+    case "number":
+      return or(lt(of, 0), gte(of, 0));
+    case "string":
+      return gte(of, "");
+    case "boolean":
+      return or(lt(of, true), gte(of, true));
+    default:
+      return not(or(isNullKey, ...ORDER_KINDS.filter((other) => other !== kind).map((other) => isOfKind(subject, isNullKey, other))));
+  }
+}
+
 /**
  * The strict "row is after the cursor" predicate for a lexicographic keyset order — expands
  * `(k1, k2, …) > (v1, v2, …)` to `k1 ▷ v1 OR (k1 = v1 AND (k2 ▷ v2 OR …))`, where `▷` is `>` for an
@@ -704,15 +805,25 @@ export class QueryCollection<T> {
  *
  * A key's nulls sit together at one end (`nullsFirst`). After a null bound come the key's non-null values
  * when nulls are first, and nothing when they are last; after a value come the further values, and the
- * nulls too when they are last. A comparison never matches a null, so `▷` alone leaves them out.
+ * nulls too when they are last. A comparison never matches a null, so `▷` alone leaves them out. Nor does it match a
+ * value of another kind: a key that isn't of one kind (`kinds`) in every record names those that follow, or a single
+ * record with a text among the numbers would end everybody's list.
  */
-function keysetAfter(keys: readonly SortKey[], bounds: readonly JsonValue[]): Expression {
+function keysetAfter(
+  keys: readonly SortKey[],
+  bounds: readonly JsonValue[],
+  kinds: ReadonlyArray<OrderKind | undefined>,
+  isDeclared: (property: string) => boolean
+): Expression {
   const build = (i: number): Expression => {
     const key = keys[i]!;
     const bound = bounds[i] ?? null;
-    const subject = key.expr ? parseValue(key.expr) : key.property;
-    // "No value": `isNull` on a field (null or absent, whatever its type); a computed value compared with null.
-    const isNullKey = key.expr ? eq(subject as string, null) : isNull(key.property);
+    const path = key.expr?.type === "field" ? key.expr.path : key.expr ? undefined : key.property;
+    const subject = path ?? parseValue(key.expr!);
+    // "No value": `isNull` on a field (null or absent, whatever its type); a computed value compared with null, and so one
+    // the model doesn't declare, where `isNull` looks into an array on Mongo.
+    const isAsked = path !== undefined && (isDeclared(path) || path.includes("."));
+    const isNullKey = isAsked ? isNull(path) : eq((path === undefined ? subject : field(path)) as string, null);
     const first = nullsFirst(key);
     let strict: Expression;
     let tie: Expression;
@@ -720,9 +831,13 @@ function keysetAfter(keys: readonly SortKey[], bounds: readonly JsonValue[]): Ex
       strict = first ? not(isNullKey) : or(); // `or()` matches nothing
       tie = isNullKey;
     } else {
-      const beyond = key.descending ? lt(subject as string, bound) : gt(subject as string, bound);
-      strict = first ? beyond : or(beyond, isNullKey);
-      tie = eq(subject as string, bound);
+      const further: Expression[] = [key.descending ? lt(subject as string, bound) : gt(subject as string, bound)];
+      // A comparison holds between two values of one kind. Where the records may have others, those that come after it follow.
+      if (!kinds[i]) further.push(...afterKind(orderKind(bound), key.descending).map((other) => isOfKind(subject, isNullKey, other)));
+      if (!first) further.push(isNullKey);
+      strict = or(...further);
+      // (Of a field that can hold a list, `eq` would ask for an element.)
+      tie = kinds[i] ? eq(subject as string, bound) : and(gte(subject as string, bound), lte(subject as string, bound));
     }
     if (i === keys.length - 1) return strict;
     return or(strict, and(tie, build(i + 1)));
@@ -818,6 +933,18 @@ const JOIN_BATCH = 1000;
 interface JoinKey {
   value: unknown;
   id: string;
+}
+
+/** The values of `keys`, each once, and a list for what is found of each, by its id. */
+function byId<T>(keys: readonly JoinKey[]): { values: unknown[]; found: TextMap<string, T[]> } {
+  const values: unknown[] = [];
+  const found = new TextMap<string, T[]>();
+  for (const { id, value } of keys) {
+    if (found.has(id)) continue;
+    found.set(id, []);
+    values.push(value);
+  }
+  return { values, found };
 }
 
 /**

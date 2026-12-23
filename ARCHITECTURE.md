@@ -148,6 +148,10 @@ disallowed operations, so the same rules apply over HTTP, WS and in-process.
 - The **adapter** does authentication (who you are, from the token).
 - The **`PolicyBackend`** does authorization (what you may see or do) by AST rewriting.
 
+A plan from outside is rebuilt from the keys its types have before either looks at it
+(`src/expressions/canonical.ts`), and the rebuilt plan is what the store runs. So a check and a store can't
+read one node in two ways, and whatever a node type adds has to be named there first.
+
 ### Context threading
 
 Every backend op takes a `Context` (identity, permissions, request id). The adapter establishes it
@@ -159,13 +163,13 @@ Sync is a stateful decorator implementing `Backend` (`SyncBackend`, `src/sync`).
 
 ```ts
 class SyncBackend implements Backend {
-  constructor(options: SyncBackendOptions) {}   // { local, remote, conflict?, nodeId?, fieldLevel?, onRejected? }
+  constructor(options: SyncBackendOptions) {}   // { local, remote, conflict?, nodeId?, fieldLevel?, onRejected?, onUniqueConflict?, … }
   get capabilities() { return this.local.capabilities; }   // reads come from local
 
-  query(plan, ctx) { return this.local.query(plan, ctx); }            // offline-first: read local
-  save(x, ctx)     { this.local.save(x, ctx); this.outbox.enqueue(x); } // optimistic + queue
-  remove(x, ctx)   { this.local.tombstone(x, ctx); this.outbox.enqueue(x); }
-  persist(ctx)     { return this.local.persist(ctx); }                // durable locally + queued
+  query(plan, ctx) { return this.local.query(live(plan), ctx); }      // offline-first: read local, but no tombstones
+  save(x, ctx)     { this.waiting.push(x); }                          // held until persist
+  remove(x, ctx)   { this.waiting.push(tombstone(x)); }
+  persist(ctx)     { return this.storeStamped(this.waiting, ctx); }   // each record and its outbox entry, in one flush
 
   async reconcile(ctx) {                                              // background, not req/resp
     const incoming = await this.remote.pull(this.cursor, ctx);
@@ -179,8 +183,10 @@ class SyncBackend implements Backend {
 - The composite resolves conflicts because it holds both handles.
 - The remote is usually a `SyncTarget` (`pull(since)` / `push(changes)` / `checkpoint`), not a full
   `Backend`.
-- The outbox is kept in the local backend under the reserved `_outbox` model. The pull cursor and the
-  HLC are held in memory by the `SyncBackend`.
+- Writes wait in the `SyncBackend` until `persist`, which stamps each past what is stored and stores it
+  with its outbox entry. The outbox is kept in the local backend under the reserved `_outbox` model, the
+  versions based edits are made from under `_sync_base`, and how far the replica last pulled, with the
+  changes that wait because a unique index of the replica refuses them, under `_sync_state`. The pull cursor and the HLC are held in memory.
 
 ### Storage primitives sync needs
 
@@ -241,8 +247,8 @@ Geo indexes and advisory planner hints are not built.
 Invariants and limits:
 
 - A fallback aggregation or sort over an unbounded set fetches everything. In-memory aggregation warns
-  above 50,000 rows, and `BackendAdapter` refuses a result over `maxRows` (default 10,000) with
-  `TOO_MANY_ROWS`. Stages don't stream: an in-memory fallback materializes the whole set.
+  above 50,000 rows, and `BackendAdapter` refuses a result over `maxRows` (default 10,000) or `maxResultBytes`
+  (64 MiB) with `TOO_MANY_ROWS`. Stages don't stream: an in-memory fallback materializes the whole set.
 - The reference pins down ordering, null-ordering and collation, and every backend matches it
   exactly. Strings order by code point (`compareText`, the UTF-8 byte order): SQLite's BINARY, MySQL's
   `utf8mb4_0900_bin`, Mongo, and Postgres through column-level `COLLATE "C"`. IndexedDB orders keys by
@@ -264,21 +270,24 @@ typed codecs, version-gated migrations (§13), transactions (atomic `transaction
 check, and opt-in field-level sync (§9). A partial unique index holds its key only on the rows its
 `where` matches, on every engine. `save()` diffs an instance against a per-uuid write baseline and
 passes the changed field names through `Backend.save()`, so the SQL and Mongo backends write only those
-columns.
+columns. An instance in which nothing changed isn't written at all (`Backend.resave` tells the backends
+that want to know). A repository keeps the baseline of every record it has read. Of those it only hears of on the change
+feed (on a server, every record that anybody writes) it keeps the last two million characters, so that a server's memory
+doesn't grow with what its clients store.
 
 Open, tracked in [docs/PRODUCTION_ROADMAP.md](docs/PRODUCTION_ROADMAP.md):
 
-- `exists`/`size`/`any`, nested comparators and `json()` columns still evaluate in memory on
-  Postgres/MySQL, where a present-null value would otherwise diverge from the reference. The
-  compilable part of the filter still narrows the rows read (`compileSuperset` in
-  `src/backends/sql/compile.ts`). They push down on SQLite and Mongo.
+- `any` over arrays of objects, ordering comparisons on a path into a JSON value and `contains` of an object
+  evaluate in memory on the SQL engines. The compilable part of the filter still narrows the rows read
+  (`supersetOf` in `src/backends/sql/compile.ts`).
 - A to-one relation filter's stitch sub-query is not collapsed into one correlated `EXISTS`/`JOIN`.
 
 ## 13. Schema migrations: portable operations, gated destruction
 
 **A migration is a list of classified, serializable operations, not DDL.** As in §11, one reference
 executor written against `query`/`save`/`persist` defines what each operation means on every store
-(`src/migrations/execute.ts`). A backend implementing `MigrationLoweringBackend` may realize an
+(`src/migrations/execute.ts`). Where the backend has `queueRewrite`, as every built-in one does, a record is
+written from what the store holds at that moment, so the application can go on writing meanwhile. A backend implementing `MigrationLoweringBackend` may realize an
 operation natively: SQL turns a rename into `ALTER TABLE … RENAME COLUMN` instead of rewriting every
 row. A backend changes a migration's cost, never its effect on the record set;
 `src/migrations/conformance.test.ts` holds every backend to the in-memory reference's records.
@@ -289,10 +298,12 @@ hashed to detect a later edit, and journalled so a deferred contract survives th
 **Destruction waits for an explicit decision.** Every operation classifies as `expand` (nothing
 existing is disturbed) or `contract` (destroys the old shape). Expands apply immediately. A contract
 declared at schema version N applies only once `minSupportedSchemaVersion` reaches N and the caller
-passes `applyContracts`, so a bare `migrate()` never destroys what a versioned migration declares.
+passes `applyContracts`, so a bare `migrate()` never destroys what a versioned migration declares (on a
+new store that holds nothing yet, a history that would otherwise be refused runs whole).
 Deferred contracts are always reported. Every refusal (drift, a narrowing retype, a bad version, an
-unpayable debt) is decided in a pre-flight pass before any operation runs, and `plan()` runs the same
-pass (`src/migrations/evaluate.ts`, `src/migrations/gate.test.ts`).
+unpayable debt, a step that would pass a contract an earlier migration still owes) is decided in a
+pre-flight pass before any operation runs, and `plan()` runs the same pass
+(`src/migrations/evaluate.ts`, `src/migrations/gate.test.ts`).
 
 The two version numbers move independently: a developer bumps `schemaVersion` with a migration; an
 operator bumps `minSupportedSchemaVersion` once no running build or returning offline client depends on

@@ -137,6 +137,7 @@ describe("SQLite keeps the atomic native patch where the result is sure to fit",
     const lines = await boot(backend);
     const patch = vi.spyOn(backend, "patch");
     const patchMany = vi.spyOn(backend, "patchMany");
+    const computedHere = vi.spyOn(backend, "queueRewrite");
     // Into an integer(), float() or date() the native update carries a range guard, so `patch` goes
     // through `patchMany` (`uuid = ? AND <result within its field's range>`): still one atomic UPDATE.
     await lines.patch("1", { n: inc(1), f: div(field("a"), field("b")), label: concat(field("label"), "!") });
@@ -144,14 +145,13 @@ describe("SQLite keeps the atomic native patch where the result is sure to fit",
     await lines.patchWhere(eq("a", 2), { n: sub(field("n"), 1) });
     // No ranged target: the plain native patch, which on the columnar backend is `patchMany` by uuid.
     await lines.patch("1", { label: concat(field("label"), "!") });
-    expect([patch.mock.calls.length, patchMany.mock.calls.length]).toEqual([1, 4]);
+    expect([patch.mock.calls.length, patchMany.mock.calls.length, computedHere.mock.calls.length]).toEqual([1, 4, 0]);
 
     await lines.patch("1", { n: div(field("n"), 3) }); // 39 / 3: not sure to be an integer → read, check, write
     await lines.patch("1", { stock: inc(1) }); // a schema of its own: only a check in JS can apply it
     await lines.patch("1", { flag: cmp(field("a"), ">", 1) }); // SQLite would store 1, not true
-    // Each checked value is then written as a compare-and-set: a `set` of it, guarded by what was read.
-    expect([patch.mock.calls.length, patchMany.mock.calls.length]).toEqual([1, 7]);
-    expect(patchMany.mock.calls.slice(4).map(([, , ops]) => Object.values(ops).map((op) => op.kind))).toEqual([["set"], ["set"], ["set"]]);
+    // Each is computed and checked here, on the row as it stands in the transaction that writes it.
+    expect([patch.mock.calls.length, patchMany.mock.calls.length, computedHere.mock.calls.length]).toEqual([1, 4, 3]);
     expect(await stored(backend)).toEqual([{ uuid: "1", n: 13, f: 2 / 3, label: "x!!", flag: true, stock: 4, meta: null }]);
   });
 });

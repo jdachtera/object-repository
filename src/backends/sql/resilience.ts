@@ -8,7 +8,8 @@
  *    double-apply a statement that already executed before the connection dropped).
  *  - **transactions** are atomic → a failed one rolls back, leaving no partial state, so the *whole*
  *    unit is retried. Statements the callback issues on the tx-scoped executor are not re-wrapped
- *    (they're covered by retrying the transaction as a whole).
+ *    (they're covered by retrying the transaction as a whole). One that is part of a transaction the
+ *    application has open (`sharedConnection.ts`) isn't retried: the application's may have failed with it.
  */
 import type { SqlExecutor } from "./SqlBackend.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
@@ -53,6 +54,9 @@ function defaultIsRetryable(error: unknown): boolean {
   return typeof code === "string" && RETRYABLE_CODES.has(code);
 }
 
+/** Errors of a transaction that was part of another one: that one may be gone with it, so it isn't run again alone. */
+export const partOfAnother = new WeakSet<object>();
+
 const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 const isRead = (sql: string): boolean => /^\s*select\b/i.test(sql);
@@ -91,7 +95,7 @@ export function resilientExecutor(inner: SqlExecutor, options: ResilienceOptions
         return await operation();
       } catch (error) {
         attempt++;
-        if (attempt > retries || !isRetryable(error)) throw error;
+        if (attempt > retries || partOfAnother.has(error as object) || !isRetryable(error)) throw error;
         const delayMs = Math.min(backoffMs * backoffFactor ** (attempt - 1), maxBackoffMs);
         options.onRetry?.({ attempt, error, delayMs });
         await sleep(delayMs);
@@ -105,10 +109,14 @@ export function resilientExecutor(inner: SqlExecutor, options: ResilienceOptions
       return isRead(sql) ? withRetry(operation) : operation(); // reads retry; writes only time out
     }
   };
+  const { runWith } = inner;
+  if (runWith) wrapped.runWith = (settings, sql, params) => withRetry(() => withTimeout(runWith.call(inner, settings, sql, params), options.timeoutMs));
+  const { transactionOpen } = inner;
+  if (transactionOpen) wrapped.transactionOpen = () => withRetry(() => withTimeout(transactionOpen.call(inner), options.timeoutMs));
   // A transaction is atomic — a failure rolls it back, so retrying the whole unit is safe.
   if (inner.transaction) {
     const innerTx = inner.transaction.bind(inner);
-    wrapped.transaction = (fn) => withRetry(() => innerTx(fn));
+    wrapped.transaction = (fn, options) => withRetry(() => innerTx(fn, options));
   }
   return wrapped;
 }

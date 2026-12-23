@@ -343,7 +343,8 @@ export interface VectorOptions extends Pick<ScalarOptions<number[]>, "required" 
 
 /**
  * An embedding: `number[]` of exactly `dimensions` finite numbers, searched with `nearest()`. Kept at 32-bit
- * precision, stored as text (`[0.1,0.2,…]`, pgvector's format) on every engine (docs/VECTOR_SEARCH.md).
+ * precision, stored as text (`[0.1,0.2,…]`) on every engine but Postgres with pgvector, where the column is of
+ * the extension's type, and reads as that text (docs/VECTOR_SEARCH.md).
  */
 export function vector(options: VectorOptions): ScalarProperty<number[], string> {
   const { dimensions } = options;

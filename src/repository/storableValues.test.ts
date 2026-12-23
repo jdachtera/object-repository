@@ -10,17 +10,22 @@
  *   the whole persist. A string inside an `array()`/`embedded()` value can't either (Postgres's `jsonb`
  *   extraction refuses it, so a nested filter fails on every row; Mongo refuses NUL in a key). `json()`
  *   is opaque JSON text, where NUL is escaped: it round-trips everywhere and stays allowed.
+ * - Half of a surrogate pair, what is left of a text cut inside an emoji, isn't text to a database: the SQL drivers
+ *   and Mongo's write U+FFFD for it. So does the JSON of an `array()`, `embedded()` or undeclared field on SQL, where
+ *   it would be an escape that Postgres and MySQL refuse to read, and with it every query that looks into the field.
+ *   Nor is JSON nested deeper than MySQL (100 levels) or SQLite (1,000) read it stored there.
  * - A filter whose comparand holds NUL answers like the reference everywhere: Postgres can't even bind it,
  *   so the answer can't come from the store there.
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";
-import { text, integer, array, embedded, json } from "../properties/factories.js";
+import { text, integer, array, embedded, json, relationToOne } from "../properties/factories.js";
 import { ScalarProperty } from "../properties/ScalarProperty.js";
 import { ValidationError } from "../properties/schema.js";
-import { eq, neq, gt, gte, lt, lte, between, inList, notInList, contains, startsWith, includesText, not } from "../expressions/builders.js";
+import { eq, neq, gt, gte, lt, lte, between, inList, notInList, contains, exists, size, startsWith, includesText, not } from "../expressions/builders.js";
 import type { Expression } from "../expressions/Expression.js";
-import { useEngines, type Engine } from "../testing/engines.testutil.js";
+import { onEveryEngine, useEngines, type Engine } from "../testing/engines.testutil.js";
+import { SYSTEM_CONTEXT, type JsonObject } from "../core/types.js";
 import type { Backend } from "../core/Backend.js";
 import type { StandardSchemaV1 } from "../core/standardSchema.js";
 import { inc, mul as mulBy, set } from "./patch.js";
@@ -218,6 +223,57 @@ describe("text with U+0000 is refused on every engine", () => {
       } finally {
         (backend as Partial<{ close(): void }>).close?.();
       }
+    });
+  }
+});
+
+describe("JSON a database can't read isn't stored, and leaves every other record findable", () => {
+  const seed = async (backend: Backend) => {
+    const orm = new RepositoryManager({ backend });
+    orm.define({ name: "stv_owner", properties: { name: text() } });
+    const notes = orm.define({
+      name: "stv_note",
+      properties: { title: text(), tags: array<string>(), meta: embedded<JsonObject>(), owner: relationToOne({ model: "stv_owner" }) }
+    });
+    await orm.ready();
+    notes.save(notes.createInstance({ uuid: "n1", title: "one", tags: ["a"], meta: { city: "oslo" }, owner: { uuid: "o1" } } as never));
+    await notes.persist();
+    /** What a filter on each of the fields kept as JSON finds. */
+    const found = async () => {
+      const filters = [contains("tags", "a"), size("tags", 1), eq("meta.city", "oslo"), eq("owner", "o1"), exists("owner")];
+      return Promise.all(filters.map(async (filter) => (await backend.queryUuids({ model: "stv_note", where: filter.serialize(), order: [], paging: { start: 0 } }, SYSTEM_CONTEXT)).sort()));
+    };
+    return { notes, found };
+  };
+  const nested = (levels: number): JsonObject => (levels > 1 ? { in: nested(levels - 1) } : { in: 1 });
+
+  onEveryEngine(engines, "a text cut inside an emoji", async (backend) => {
+    const { notes, found } = await seed(backend);
+    const cut = "party 🎉".slice(0, -1);
+    notes.save(notes.createInstance({ uuid: "n2", title: cut, tags: ["a", cut], meta: { city: cut, [cut]: 1 }, owner: { uuid: cut } } as never));
+    await notes.persist();
+    const of = async (filter: Expression) => (await notes.all().filter(filter).list()).map((note) => note.uuid);
+    return { found: await found(), cut: [await of(contains("tags", cut)), await of(eq("title", cut)), await of(inList("title", [cut])), await of(eq("meta.city", cut))] };
+  }, 120_000, { "Postgres (pg-mem)": "it holds texts as JavaScript has them, half pairs and all" });
+
+  // Mongo refuses it by itself, from some 180 levels.
+  for (const [name, levels] of [["MySQL", 100], ["SQLite", 1000]] as const) {
+    it(`nested deeper than ${name} reads`, async (context) => {
+      await engines.exclusive(name, async () => {
+        const backend = await engines.list.find((engine) => engine.name === name)!.open();
+        if (!backend) return context.skip();
+        const { notes, found } = await seed(backend);
+        const save = async (uuid: string, fields: object) => {
+          backend.save("stv_note", { uuid, ...fields }, SYSTEM_CONTEXT);
+          return backend.persist(SYSTEM_CONTEXT);
+        };
+        await save("n2", { meta: nested(levels) });
+        for (const fields of [{ meta: nested(levels + 1) }, { tags: [nested(levels)] }, { undeclared: nested(levels) }]) {
+          await expect(save("n3", fields)).rejects.toThrow(ValidationError);
+        }
+        expect(await found()).toEqual([["n1"], ["n1"], ["n1"], ["n1"], ["n1"]]);
+        expect((await notes.all().list()).map((note) => note.uuid).sort()).toEqual(["n1", "n2"]);
+      });
     });
   }
 });

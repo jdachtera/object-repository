@@ -44,17 +44,18 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 - [ ] **Change-feed resume across processes (S–M).** A dropped feed resumes from the adapter's
       in-process sessions (`feedResume`); a reconnect that lands on another process starts over. A
       shared session store (or sticky sessions) would close that.
-- [ ] **Tombstone retention (S).** `compact()` keeps every removal's tombstone, since a client that
-      hasn't pulled it would keep the record; dropping old ones needs a cursor floor below which a
-      client resyncs from scratch.
 - [ ] **Nested field-level merges (M).** `fieldLevel` merges per top-level field: two devices editing
       different keys of one `embedded()` value concurrently keep one device's value. Per-path versions
-      change what a change carries, so every client has to understand them before any sends them.
+      change what a change carries, which the handshake's `features` can now announce.
+- [ ] **Send only an edit's changed fields (L).** Every pushed edit carries the whole record, a vector
+      included. The server would have to complete the record before it is judged, and announce that as a
+      feature. Until then, a large value that rarely changes can live in a model of its own.
 
 ### Migrations
 
-- [ ] **Outbox transforms (S).** A client migration's `transform` doesn't reach the changes queued
-      in the outbox (renames, copies and drops do): the server converts what it receives instead.
+- [ ] **Migrating the sync log (M).** A server's migration doesn't reach the records in its sync log, which keeps
+      them as they were pushed. A device that starts empty after a rename reads them through the old field, as long
+      as the clients declare it with `mirrors` ([OPEN_BUGS.md](OPEN_BUGS.md)).
 
 ### Queries and storage
 
@@ -95,9 +96,9 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 - [ ] **Broader CI (M).** A Node version matrix, lint and running the examples,
       IndexedDB in a real browser (not only fake-indexeddb), D1 under workerd, Bun and Deno smoke
       tests, and the Mongo replica-set suite (TTL expiry and multi-document transactions run locally
-      only). Pin actions by SHA.
+      only).
 - [ ] **Benchmarks (M, in part).** `pnpm bench` times inserts, reads, paging, counts, aggregates,
-      patches, joins and sync (push, pull, a round trip of edits, with each engine as the server's store)
+      patches, joins, nearest-vector and text searches and sync (push, pull, a round trip of edits, with each engine as the server's store)
       on every engine it can reach (run locally, not in CI; [backends.md](backends.md#measuring)). Left:
       tracking the numbers across releases on one machine. Sync push is the slowest step on the server
       engines (2–3k changes/s) and worth a look.

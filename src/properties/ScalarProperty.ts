@@ -1,5 +1,6 @@
 import type { StandardSchemaV1 } from "../core/standardSchema.ts";
 import type { JsonValue } from "../core/types.ts";
+import { copyLiteral, copyStored } from "../core/copy.ts";
 import type { Codec } from "./types.ts";
 import { validateSync, validateAsync, ValidationError, jsonNulIssue, NUL_MESSAGE, UNSAFE_INTEGER_MESSAGE } from "./schema.ts";
 
@@ -18,6 +19,12 @@ const STORED_CHECKS: ReadonlyMap<string, (stored: unknown) => string | null> = n
   ["embedded", jsonNulIssue]
 ]);
 
+/**
+ * The types whose stored form can be the runtime value itself, or hold part of it: what is stored natively,
+ * and a custom `scalar()`, whose codec may pass its value through. Every other codec makes a new value.
+ */
+const SHARING: ReadonlySet<string> = new Set(["array", "embedded", "scalar"]);
+
 export interface ScalarPropertyConfig<Runtime, Stored extends JsonValue> {
   schema: StandardSchemaV1<unknown, Runtime>;
   codec: Codec<Runtime, Stored>;
@@ -25,7 +32,10 @@ export interface ScalarPropertyConfig<Runtime, Stored extends JsonValue> {
   index?: boolean;
   /** Reject a write when absent/null (after any `default`). */
   required?: boolean;
-  /** Value or per-instance factory used to fill an absent (`undefined`) field. */
+  /**
+   * Value or per-instance factory used to fill an absent (`undefined`) field. Each record gets a copy of an array or
+   * plain object; an instance of a class (a `Set` too) is shared by all: one edited in place needs a factory.
+   */
   default?: Runtime | (() => Runtime);
   /** Advisory max length for text-like columns; surfaced to DDL generation. */
   length?: number;
@@ -89,10 +99,10 @@ export class ScalarProperty<Runtime, Stored extends JsonValue = JsonValue> {
     this.dimensions = config.dimensions;
   }
 
-  /** Produce this property's default (calling the factory if it is one) and validate it. */
+  /** Produce this property's default (calling the factory if it is one, copying a literal) and validate it. */
   makeDefault(): Runtime {
     const spec = this.defaultSpec;
-    const value = typeof spec === "function" ? (spec as () => Runtime)() : (spec as Runtime);
+    const value = typeof spec === "function" ? (spec as () => Runtime)() : copyLiteral(spec as Runtime);
     return this.validate(value);
   }
 
@@ -123,15 +133,22 @@ export class ScalarProperty<Runtime, Stored extends JsonValue = JsonValue> {
     return value;
   }
 
-  /** Encode a runtime value to its stored JSON form (for writing to a backend). */
+  /**
+   * Encode a runtime value to its stored JSON form (for writing to a backend). The two share nothing: a
+   * value edited in place later doesn't change the record as it was saved.
+   */
   encode(value: Runtime): Stored {
     if (value === null && this.nullable) return null as Stored;
-    return this.codec.encode(value);
+    const stored = this.codec.encode(value);
+    return SHARING.has(this.type) ? copyStored(stored) : stored;
   }
 
-  /** Decode a stored JSON value back to its runtime form (for reading from a backend). */
+  /**
+   * Decode a stored JSON value back to its runtime form (for reading from a backend), sharing nothing with
+   * it: an instance edited in place differs from the stored record it is compared with on `save`.
+   */
   decode(stored: Stored): Runtime {
     if (stored === null && this.nullable) return null as Runtime;
-    return this.codec.decode(stored);
+    return this.codec.decode(SHARING.has(this.type) ? copyStored(stored) : stored);
   }
 }

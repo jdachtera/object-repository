@@ -6,7 +6,7 @@
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";
-import { integer, text } from "../properties/factories.js";
+import { integer, relationToOne, text } from "../properties/factories.js";
 import { eq, inList } from "../expressions/builders.js";
 import { inc } from "./patch.js";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
@@ -69,4 +69,173 @@ describe("native writes inside orm.transaction", () => {
       ]
     });
   });
+});
+
+describe("a record removed in a transaction and made again in it", () => {
+  const skip = { "Postgres (pg-mem)": "pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation)" };
+
+  onEveryEngine(engines, "is stored as it was made last", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const tags = orm.define({ name: "btx_tags", properties: { post: text(), label: text(), n: integer() } });
+    await orm.ready();
+    const stored = async () => {
+      const properties = { post: text(), label: text(), n: integer() };
+      const theirs = new RepositoryManager({ backend }).define({ name: "btx_tags", properties });
+      return (await theirs.all().sort("uuid").list()).map((tag) => [tag.uuid, tag.post, tag.label ?? null, tag.n]);
+    };
+    type Row = { uuid: string; post: string; label?: string; n: number };
+    /** A post's tags replaced by others, each with a uuid of its own that is made from the two. */
+    const replace = (labels: string[], make: (repo: typeof tags, row: Row) => unknown, after?: (repo: typeof tags) => unknown) =>
+      orm.transaction(async (tx) => {
+        const repo = tx.repository<typeof tags>("btx_tags");
+        const removed = await repo.removeWhere(eq("post", "p"));
+        for (const [n, label] of labels.entries()) {
+          await make(repo, { uuid: `p:${label}`, post: "p", n, ...(label === "b" ? {} : { label }) });
+        }
+        await after?.(repo);
+        return removed;
+      });
+    const out: unknown[] = [];
+    out.push(await replace(["a", "b"], (repo, row) => repo.create(row)), await stored());
+    out.push(await replace(["b", "c"], async (repo, row) => (await repo.create(row)).inserted), await stored());
+    out.push(await replace(["c", "a"], async (repo, row) => (await repo.create(row, { onConflict: "ignore" })).inserted), await stored());
+    out.push(await replace(["a", "c"], (repo, row) => repo.save(repo.createInstance(row))), await stored());
+    const upsert = (repo: typeof tags, row: Row) => repo.upsert(eq("uuid", row.uuid), { set: row });
+    out.push(await replace(["b", "a"], upsert, (repo) => repo.patch("p:a", { n: inc(5) })), await stored());
+    // Removed once more, it is gone; and nothing of it is left to turn up later.
+    out.push(await replace(["a", "b"], (repo, row) => repo.create(row), (repo) => repo.removeWhere(eq("uuid", "p:a"))), await stored());
+    await tags.persist();
+    out.push(await stored(), (await tags.get("p:b"))?.n);
+    return out;
+  }, undefined, skip);
+
+  onEveryEngine(engines, "so is what hung on it, and one that can't be removed refuses the call", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const albums = orm.define({ name: "btx_albums", properties: { title: text() } });
+    type Ref = { uuid: string };
+    const cascading = relationToOne<Ref>({ model: "btx_albums", onDelete: "cascade" });
+    const songs = orm.define({ name: "btx_songs", properties: { title: text(), album: cascading } });
+    const restricting = relationToOne<Ref>({ model: "btx_albums", onDelete: "restrict" });
+    const loans = orm.define({ name: "btx_loans", properties: { album: restricting } });
+    await orm.ready();
+    const [first, lent] = ["first", "lent"].map((uuid) => albums.createInstance({ uuid, title: "one" }));
+    albums.save(first!).save(lent!);
+    for (const uuid of ["s1", "s2"]) songs.save(songs.createInstance({ uuid, title: "one", album: first }));
+    loans.save(loans.createInstance({ uuid: "l", album: lent }));
+    await albums.persist();
+    const outcome: unknown[] = [];
+    await orm.transaction(async (tx) => {
+      const [mine, its] = [tx.repository<typeof albums>("btx_albums"), tx.repository<typeof songs>("btx_songs")];
+      outcome.push(await mine.removeWhere(eq("uuid", "first")));
+      const { instance } = await mine.create({ uuid: "first", title: "two" });
+      await its.create({ uuid: "s2", title: "two", album: instance });
+      outcome.push(await mine.removeWhere(eq("uuid", "lent")).catch((error: Error) => error.name));
+    });
+    const titles = (records: Array<{ uuid: string; title: string }>) => records.map((one) => [one.uuid, one.title]);
+    const out = { outcome, albums: titles(await albums.all().sort("uuid").list()), songs: titles(await songs.all().sort("uuid").list()) };
+    expect(out).toEqual({ outcome: [1, "ReferenceRestrictError"], albums: [["first", "two"], ["lent", "one"]], songs: [["s2", "two"]] });
+    return out;
+  }, undefined, skip);
+});
+
+describe("a write that is made at once in a transaction", () => {
+  onEveryEngine(engines, "stays when a later persist() is refused and the callback goes on", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const users = orm.define({ name: "btx_users", properties: { name: text(), n: integer() } });
+    const user = relationToOne<{ uuid: string }>({ model: "btx_users", onDelete: "restrict" });
+    const orders = orm.define({ name: "btx_orders", properties: { user } });
+    await orm.ready();
+    const [ann, bob, cid] = ["ann", "bob", "cid"].map((uuid) => users.createInstance({ uuid, name: uuid, n: 0 }));
+    users.save(ann!).save(bob!).save(cid!);
+    await orders.save(orders.createInstance({ uuid: "o", user: ann })).persist();
+    const outcome: unknown[] = [];
+    await orm.transaction(async (tx) => {
+      const repo = tx.repository<typeof users>("btx_users");
+      outcome.push((await repo.create({ uuid: "new", name: "new", n: 0 })).inserted);
+      outcome.push((await repo.patch("bob", { n: inc(1) }))?.n);
+      outcome.push(await repo.removeWhere(eq("name", "cid")));
+      await repo.upsert(eq("uuid", "up"), { set: { name: "up", n: 0 } });
+      repo.save(repo.createInstance({ uuid: "with", name: "goes down with it", n: 0 }));
+      repo.remove((await repo.get("ann"))!);
+      outcome.push(await repo.persist().then(() => "removed", (error: Error) => error.name));
+      outcome.push((await repo.patch("bob", { n: inc(1) }))?.n);
+    });
+    const out = { outcome, users: (await users.all().sort("uuid").list()).map((user) => [user.uuid, user.n]) };
+    expect(out).toEqual({ outcome: [true, 1, 1, "ReferenceRestrictError", 2], users: [["ann", 0], ["bob", 2], ["new", 0], ["up", 0]] });
+    return out;
+  }, undefined, { "Postgres (pg-mem)": "pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation)" });
+});
+
+describe("a record read in a transaction after a patch of it", () => {
+  onEveryEngine(engines, "is read as patched, and saving it keeps that", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const stocks = orm.define({ name: "btx_stocks", properties: { label: text(), n: integer(), m: integer() } });
+    await orm.ready();
+    for (const uuid of ["a", "b", "c", "d"]) stocks.save(stocks.createInstance({ uuid, label: "", n: 1, m: 1 }));
+    await stocks.persist();
+    const change = async (repo: typeof stocks) => {
+      const seen: unknown[] = [];
+      await repo.patchWhere(eq("uuid", "a"), { n: inc(1) });
+      const a = (await repo.get("a"))!;
+      a.label = "read by its uuid";
+      await repo.save(a).persist();
+      await repo.patch("b", { n: inc(1) }, { returning: true });
+      const [b] = await repo.all().filter(eq("uuid", "b")).list();
+      b!.label = "found by a query";
+      repo.save(b!);
+      await repo.patchWhere(eq("uuid", "c"), { n: inc(1) });
+      await repo.patch("c", { m: inc(1) }, { returning: true });
+      seen.push([a.n, b!.n, (await repo.getMany(["c"])).map((c) => [c.n, c.m])]);
+      await repo.removeWhere(eq("uuid", "d"));
+      seen.push(await repo.get("d"));
+      return seen;
+    };
+    const stored = async () => {
+      const properties = { label: text(), n: integer(), m: integer() };
+      const theirs = new RepositoryManager({ backend }).define({ name: "btx_stocks", properties });
+      return (await theirs.all().sort("uuid").list()).map((stock) => [stock.uuid, stock.label, stock.n, stock.m]);
+    };
+    // Rolled back, nothing of it is left on what the manager holds.
+    const held = (await stocks.get("a"))!;
+    await orm.transaction(async (tx) => {
+      await change(tx.repository("btx_stocks"));
+      throw new Error("back");
+    }).catch(() => {});
+    held.label = "mine";
+    await stocks.save(held).persist();
+    const before = await stored();
+    const seen = await orm.transaction((tx) => change(tx.repository("btx_stocks")));
+    const out = { before, seen, after: await stored(), held: [(await stocks.get("a"))?.n, (await stocks.get("c"))?.m] };
+    expect(out).toEqual({
+      before: [["a", "mine", 1, 1], ["b", "", 1, 1], ["c", "", 1, 1], ["d", "", 1, 1]],
+      seen: [[2, 2, [[2, 2]]], null],
+      after: [["a", "read by its uuid", 2, 1], ["b", "found by a query", 2, 1], ["c", "", 2, 2]],
+      held: [2, 2]
+    });
+    return out;
+  }, undefined, { "Postgres (pg-mem)": "pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation)" });
+});
+
+describe("a create() in a transaction of a record that is there", () => {
+  onEveryEngine(engines, "leaves the record to be read, changed and saved", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const visits = orm.define({ name: "btx_visits", properties: { page: text(), n: integer() } });
+    await orm.ready();
+    for (const uuid of ["a", "b"]) visits.save(visits.createInstance({ uuid, page: "home", n: 5 }));
+    await visits.persist();
+    const seen: unknown[] = [];
+    await orm.transaction(async (tx) => {
+      const mine = tx.repository<typeof visits>("btx_visits");
+      seen.push(await mine.create({ uuid: "a", n: 1 }).then(() => "inserted", (error: Error) => error.name));
+      seen.push((await mine.create({ uuid: "b", n: 1 }, { onConflict: "ignore" })).inserted);
+      for (const uuid of ["a", "b"]) {
+        const visit = (await mine.get(uuid))!;
+        visit.n! += 1;
+        mine.save(visit);
+      }
+    });
+    const out = [...seen, ...(await visits.all().sort("uuid").list()).map((visit) => [visit.page, visit.n])];
+    expect(out).toEqual(["UniqueConstraintError", false, ["home", 6], ["home", 6]]);
+    return out;
+  }, undefined, { "Postgres (pg-mem)": "pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation)" });
 });

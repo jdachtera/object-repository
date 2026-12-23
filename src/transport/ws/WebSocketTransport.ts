@@ -1,5 +1,6 @@
 import type { Context } from "../../core/types.ts";
 import type { Transport, WireRequest, WireResponse, WireUnsubscribe } from "../../core/Transport.ts";
+import { deliverEvent } from "../deliverEvent.ts";
 
 /** Minimal browser-style WebSocket surface, so the transport works with the global or `ws`. */
 export interface WebSocketLike {
@@ -21,8 +22,8 @@ export interface WebSocketTransportOptions {
   onClose?: () => void;
   /**
    * Reopen the change feed when the connection drops (default on): after `initialDelayMs` (default
-   * 500), doubling up to `maxDelayMs` (default 30,000), until it is back or the feed is closed. `false`
-   * leaves a dropped feed closed until the next request opens a new connection.
+   * 500), doubling up to `maxDelayMs` (default 30,000), until a connection has stayed open for ten seconds
+   * or the feed is closed. `false` leaves a dropped feed closed until the next request opens a new connection.
    */
   reconnect?: false | { initialDelayMs?: number; maxDelayMs?: number };
   /**
@@ -68,6 +69,8 @@ export class WebSocketTransport implements Transport {
 
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectDelay = 0;
+  /** When the connection in use opened. */
+  private openedAt = 0;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   private lastHeard = 0;
   /** The server on this connection answers pings. */
@@ -151,15 +154,18 @@ export class WebSocketTransport implements Transport {
   private readonly dropped = new WeakSet<WebSocketLike>();
 
   /** A connection is gone: forget it, fail what waited on it, and reconnect an open feed. */
-  private lost(socket: WebSocketLike): void {
+  private lost(socket: WebSocketLike, reason?: unknown): void {
     if (this.dropped.has(socket)) return;
     this.dropped.add(socket);
+    // One that stayed up a while starts the backoff over. One closed at once (by a server that refuses this
+    // client only then) keeps backing off, or it would be reopened twice a second for good.
+    if (this.socket === socket && Date.now() - this.openedAt > 10_000) this.reconnectDelay = 0;
     if (this.socket === socket || this.socket === null) {
       this.socket = null;
       this.connecting = null;
     }
     this.stopHeartbeat();
-    this.failAllPending("WebSocket connection closed");
+    this.failAllPending(closedFor(reason));
     try {
       this.options.onClose?.();
     } catch {
@@ -177,7 +183,7 @@ export class WebSocketTransport implements Transport {
     this.reconnectDelay = 0;
   }
 
-  /** After a drop, while a feed is open: try again after a growing delay, until a connection opens. */
+  /** After a drop, while a feed is open: try again, after a delay that grows until a connection has stayed up. */
   private scheduleReconnect(): void {
     const options = this.options.reconnect;
     if (options === false || this.closed || this.listeners.size === 0 || this.reconnectTimer) return;
@@ -262,7 +268,7 @@ export class WebSocketTransport implements Transport {
       if (settled) return;
       settled = true;
       this.socket = socket;
-      this.reconnectDelay = 0;
+      this.openedAt = Date.now();
       this.startHeartbeat(socket);
       const resuming = !!this.lastEventId;
       if (this.listeners.size > 0) this.sendSubscribe(socket);
@@ -291,12 +297,13 @@ export class WebSocketTransport implements Transport {
       this.failAllPending("WebSocket connection error");
     });
     socket.addEventListener("message", (event) => this.handleMessage(String(event.data ?? "")));
-    socket.addEventListener("close", () => {
+    socket.addEventListener("close", (event) => {
+      const reason = (event as { reason?: unknown } | undefined)?.reason; // (a socket of the application's own may tell nothing)
       if (!settled) {
         settled = true;
-        reject(new Error("WebSocket connection closed"));
+        reject(new Error(closedFor(reason)));
       }
-      this.lost(socket);
+      this.lost(socket, reason);
     });
     if (socket.readyState === OPEN) opened();
   }
@@ -309,6 +316,7 @@ export class WebSocketTransport implements Transport {
     } catch {
       return; // a malformed server frame must not throw out of the socket's message handler
     }
+    if (typeof message !== "object" || message === null) return;
     if ((message as { type?: string }).type === "pong") {
       this.pongSeen = true;
       return;
@@ -320,8 +328,8 @@ export class WebSocketTransport implements Transport {
         entry.resolve(message.response);
       }
     } else if (message.type === "event") {
-      for (const listener of this.listeners) listener(message.event);
-      if (message.id) this.lastEventId = message.id;
+      deliverEvent(message.event, this.listeners);
+      if (message.id && typeof message.id === "string") this.lastEventId = message.id;
     } else if ((message as { type?: string }).type === "subscribed" && this.awaitingResume) {
       clearTimeout(this.awaitingResume);
       this.awaitingResume = null;
@@ -329,3 +337,6 @@ export class WebSocketTransport implements Transport {
     }
   }
 }
+
+/** What the requests under way fail with. A server that sends its client away says why, and nobody else hears that. */
+const closedFor = (reason: unknown): string => `WebSocket connection closed${typeof reason === "string" && reason ? `: ${reason}` : ""}`;

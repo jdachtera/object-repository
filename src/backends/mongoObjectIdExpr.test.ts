@@ -59,6 +59,8 @@ async function scenario(backend: Backend) {
   await items.patchWhere(eq(field("uuid"), I2), { label: set(concat(field("uuid"), "!")) } as never);
   // A computed copy of an id into a reference field is found by an equality on it, as on the reference.
   await items.patchWhere(eq("uuid", I1), { owner2: set(field("owner")) } as never);
+  // So is an id a patch sets as it is.
+  await items.patch(I2, { owner2: O1 } as never);
   return {
     byOwner: await items.all().filter(eq(field("owner"), O1)).count(),
     byUuid: await items.all().filter(eq(field("uuid"), I1)).count(),
@@ -75,7 +77,7 @@ describe("objectIdIdentity and value expressions", () => {
     if (!client) return context.skip();
     const expected = await scenario(new InMemoryBackend());
     expect(expected.byOwner).toBe(1);
-    expect(expected.byOwner2).toBe(1);
+    expect(expected.byOwner2).toBe(2);
     expect(await scenario(await mongo())).toEqual(expected);
   });
 });

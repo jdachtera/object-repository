@@ -30,6 +30,27 @@ export function isSchemaRefusal(code: unknown): code is SchemaRefusalCode {
 }
 
 /**
+ * Why `advertisement` isn't one, or null. A client's is whatever JSON it sent: its parts are looked at before
+ * anything is computed from them, and an object is never put into words, which can fail (one nested too deep).
+ */
+function malformed(side: "client" | "server", advertisement: unknown): string | null {
+  if (typeof advertisement !== "object" || advertisement === null || Array.isArray(advertisement)) {
+    return `The ${side}'s schema advertisement is not an object.`;
+  }
+  const said = advertisement as Record<string, unknown>;
+  // A version that isn't a whole number — an unset environment variable read through `Number()` is
+  // NaN — would compare false against everything and so pass every range check. Refuse it instead.
+  for (const key of ["schemaVersion", "minSupportedSchemaVersion"]) {
+    const value = said[key];
+    if (value === undefined || (Number.isInteger(value) && (value as number) >= 0)) continue;
+    const shown = typeof value === "object" && value !== null ? "an object" : String(value).slice(0, 64);
+    return `The ${side} advertises ${key} ${shown}, which is not a non-negative integer.`;
+  }
+  // `null` is what a JSON client may write for none; it is compared as any other.
+  return typeof (said.fingerprint ?? "") === "string" ? null : `The ${side} advertises a fingerprint that is not text.`;
+}
+
+/**
  * Can a client running `client` talk to a server running `server`?
  *
  * The version rule is the mirror of the local gate: the server serves any client from its declared
@@ -38,19 +59,9 @@ export function isSchemaRefusal(code: unknown): code is SchemaRefusalCode {
  * rollout ran in the wrong order, since the server must lead.
  */
 export function checkSchemaCompatibility(client: SchemaAdvertisement, server: SchemaAdvertisement): SchemaCompatibility {
-  // A version that isn't a whole number — an unset environment variable read through `Number()` is
-  // NaN — would compare false against everything and so pass every range check. Refuse it instead.
   for (const [side, advertisement] of [["server", server], ["client", client]] as const) {
-    for (const key of ["schemaVersion", "minSupportedSchemaVersion"] as const) {
-      const value = advertisement[key];
-      if (value !== undefined && !(Number.isInteger(value) && value >= 0)) {
-        return {
-          compatible: false,
-          code: "SCHEMA_INVALID",
-          message: `The ${side} advertises ${key} ${JSON.stringify(value)}, which is not a non-negative integer.`
-        };
-      }
-    }
+    const message = malformed(side, advertisement);
+    if (message) return { compatible: false, code: "SCHEMA_INVALID", message };
   }
 
   const serverVersion = server.schemaVersion;

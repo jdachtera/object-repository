@@ -7,6 +7,7 @@ export { BackendAdapter } from "./BackendAdapter.ts";
 export type { BackendAdapterOptions, ModelSource } from "./BackendAdapter.ts";
 export { SyncTargetAdapter } from "./SyncTargetAdapter.ts";
 export type { SyncTargetAdapterOptions } from "./SyncTargetAdapter.ts";
+export type { AllowedOrigins } from "./crossSite.ts";
 export { createRequestListener } from "./http/createRequestListener.ts";
 export type { HttpServerOptions } from "./http/createRequestListener.ts";
 export { createFetchHandler } from "./http/createFetchHandler.ts";

@@ -27,6 +27,7 @@
     ],
     "exclude": [
       "src/**/*.test.ts",
+      "src/**/*.testutil.ts",
       "src/fixtures",
       "src/testing"
     ]

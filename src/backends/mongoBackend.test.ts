@@ -291,7 +291,7 @@ class FakeCollection implements MongoCollection {
     }
     if (options.skip) result = result.slice(options.skip);
     if (options.limit !== undefined) result = result.slice(0, options.limit);
-    return { toArray: async () => result.map((doc) => ({ ...doc })) };
+    return { toArray: async () => structuredClone(result) };
   }
 
   async countDocuments(filter: MongoFilter): Promise<number> {
@@ -327,10 +327,13 @@ class FakeCollection implements MongoCollection {
   }
 
   async bulkWrite(operations: object[]): Promise<unknown> {
-    for (const op of operations as Array<Record<string, { filter: { uuid: unknown }; update?: object }>>) {
+    for (const op of operations as Array<Record<string, { filter: { uuid?: unknown; $expr?: unknown }; update?: object; replacement?: Record<string, unknown>; upsert?: boolean }>>) {
       if (op.updateOne) {
-        const { filter, update } = op.updateOne;
-        const idx = this.docs.findIndex((d) => d.uuid === filter.uuid);
+        const { filter, update, upsert } = op.updateOne;
+        // By its key, or (a rewrite) as it was read: `$$ROOT` equal to the document in the filter.
+        const asRead = /"\$literal":(.*?)\]\},true,/.exec(JSON.stringify(filter.$expr ?? null))?.[1];
+        const idx = this.docs.findIndex((d) => (asRead ? JSON.stringify(d) === asRead.replace(/\}$/, "") : d.uuid === filter.uuid));
+        if (idx < 0 && !upsert) continue;
         // Merge in place (like real Mongo's $set/$unset) rather than replacing the doc — a
         // dirty-field-scoped $set must leave untouched fields alone, not erase them.
         if (idx >= 0) applyUpdate(this.docs[idx]!, update!);
@@ -339,6 +342,9 @@ class FakeCollection implements MongoCollection {
           applyUpdate(inserted, update!);
           this.docs.push(inserted);
         }
+      } else if (op.replaceOne) {
+        const { filter, replacement } = op.replaceOne;
+        this.docs = [...this.docs.filter((d) => d.uuid !== filter.uuid), structuredClone(replacement!)];
       } else if (op.deleteOne) {
         const target = op.deleteOne.filter.uuid;
         this.docs = this.docs.filter((d) => d.uuid !== target);

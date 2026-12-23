@@ -1,5 +1,6 @@
 import type { Context } from "../../core/types.ts";
 import type { TransportAdapter, WireError, WireRequest } from "../../core/Transport.ts";
+import { answer } from "../answer.ts";
 
 /**
  * The server half of the WebSocket wire format, shared by every socket host (`ws` server, Durable
@@ -35,13 +36,18 @@ export function subscribeMessage(data: string): { schema: WireRequest["schema"];
   }
 }
 
+/** Whether a frame is the client's heartbeat, which has to be answered however busy the connection is. */
+export function isPing(data: string): boolean {
+  return /^\s*\{\s*"type"\s*:\s*"ping"\s*\}\s*$/.test(data);
+}
+
 /**
  * Decode one client frame and, for a `request`, dispatch it to the adapter and return the encoded
  * `response` frame to send back. Returns `null` for anything that needs no reply (garbage, unknown
- * types): a malformed frame from one client must never take the host down.
+ * types): a malformed frame from one client must never take the host down. A request always has an answer.
  */
 export async function replyToFrame(adapter: TransportAdapter, data: string, ctx: Context): Promise<string | null> {
-  let message: { type?: string; id?: number; op?: WireRequest };
+  let message: { type?: string; id?: unknown; op?: WireRequest };
   try {
     message = JSON.parse(data) as typeof message;
   } catch {
@@ -51,8 +57,7 @@ export async function replyToFrame(adapter: TransportAdapter, data: string, ctx:
   // live connection from one a proxy or a sleeping laptop has silently dropped.
   if (message?.type === "ping") return JSON.stringify({ type: "pong" });
   if (message?.type !== "request" || !message.op) return null;
-  // `adapter.handle` turns backend errors into error responses, so this only throws for a
-  // structurally invalid `op`; callers contain that.
-  const response = await adapter.handle(message.op, ctx);
-  return JSON.stringify({ type: "response", id: message.id, response });
+  // Any client of the library numbers its requests. An id that is an object is nothing to send back.
+  const id = typeof message.id === "object" ? undefined : message.id;
+  return (await answer(adapter, message.op, ctx, (response) => ({ type: "response", id, response }))).text;
 }

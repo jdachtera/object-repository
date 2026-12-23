@@ -11,7 +11,8 @@ import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { BackendAdapter } from "../transport/BackendAdapter.js";
 import { InProcessTransport } from "../transport/InProcessTransport.js";
 import { RemoteBackend } from "../transport/RemoteBackend.js";
-import { text, relationToOne } from "../properties/factories.js";
+import { embedded, text, relationToOne } from "../properties/factories.js";
+import { inc, set } from "../repository/patch.js";
 import { all, eq, startsWith } from "../expressions/index.js";
 import { field, concat } from "../expressions/values.js";
 import type { Backend, ChangeEvent } from "../core/Backend.js";
@@ -96,6 +97,29 @@ describe.each(STORES)("AccessPolicy.hide on %s", (_name, makeStore) => {
     expect(saved.length).toBeGreaterThan(0);
     for (const event of saved) expect(Object.keys(event.record as JsonObject).sort()).toEqual(["name", "uuid"]);
   });
+
+  it("copies a changed record once for all from whom the same fields are hidden, however many listen", async () => {
+    const hide = (_model: string, { identity }: Context) =>
+      identity === null ? ["email", "passwordHash"] : identity.id === "root" ? null : ["passwordHash"];
+    const backend = new PolicyBackend(new InMemoryBackend(), { hide });
+    const seen: ChangeEvent[][] = [];
+    const listen = (ctx: Context) => {
+      const events: ChangeEvent[] = [];
+      seen.push(events);
+      backend.changes((event) => events.push(event), ctx);
+    };
+    for (const id of [null, null, "ann", "bob", "root"]) listen({ identity: id === null ? null : { id } });
+    const record = { uuid: "u2", name: "Bob", email: "bob@y", passwordHash: "h9" };
+    backend.save("User", record, { identity: { id: "root" } });
+    await backend.persist({ identity: { id: "root" } });
+    const [visitor, another, ann, bob, root] = seen.map(([event]) => event!);
+    expect(visitor!.record).toEqual({ uuid: "u2", name: "Bob" });
+    expect(ann!.record).toEqual({ uuid: "u2", name: "Bob", email: "bob@y" });
+    expect(root!.record).toEqual(record);
+    // 500 listeners and a record of 50,000 fields took a minute with a copy for each.
+    expect(another).toBe(visitor);
+    expect(bob).toBe(ann);
+  });
 });
 
 describe("AccessPolicy.hide through a repository and over the wire", () => {
@@ -162,6 +186,14 @@ describe("AccessPolicy.hide: what reaches the caller after a write", () => {
     expect((await inner.query(plan(eq("uuid", "u1").serialize()), admin))[0]).toMatchObject({ name: "Ada L.", passwordHash: "NEW" });
   });
 
+  it("a save beside a removal that isn't made keeps the hidden values", async () => {
+    const { inner, backend } = await seeded();
+    backend.remove("User", { uuid: "u1" }, guest, eq("name", "Bob").serialize());
+    backend.save("User", { uuid: "u1", name: "Ada L." }, guest);
+    await backend.persist(guest);
+    expect((await inner.query(plan(), admin)).find((row) => row.uuid === "u1")).toEqual({ uuid: "u1", name: "Ada L.", email: "ada@x", passwordHash: "h1" });
+  });
+
   it("over the wire: a required hidden field the client never saw doesn't block its update, and a refusal is FORBIDDEN", async () => {
     const store = new InMemoryBackend();
     const secured = new PolicyBackend(store, policy);
@@ -211,5 +243,57 @@ describe("AccessPolicy.hide behind other decorators and a refused batch", () => 
       const update = await adapter.handle({ method: "persist", params: { saves: [{ model: "User", record: { uuid: "u1", name: "Ada L." } }], removes: [] } as never }, guest);
       expect(update.ok).toBe(true);
     }
+  });
+});
+
+describe("a stored value whose keys are called like a filter's", () => {
+  it("is data: a guest patches, sets and compares it, though it names a hidden field", async () => {
+    const store = new InMemoryBackend();
+    const define = (ctx: Context) =>
+      new RepositoryManager({ backend: new PolicyBackend(store, policy), context: ctx }).define({ name: "User", properties: { name: text(), rule: embedded<{ path: string; hits: number }>() } });
+    const mine = define(guest);
+    await define(admin).create({ uuid: "u1", name: "Ada", rule: { path: "email", hits: 1 } });
+    expect((await mine.patch("u1", { "rule.hits": inc(1) } as never))!.rule).toEqual({ path: "email", hits: 2 });
+    expect((await mine.patch("u1", { rule: { path: "email", hits: 5 } }))!.rule.hits).toBe(5);
+    expect(await mine.all().filter(eq("rule", { path: "email", hits: 5 } as never)).count()).toBe(1);
+    await expect(mine.patch("u1", { name: set(field("email")) as never })).rejects.toBeInstanceOf(PolicyError);
+  });
+});
+
+// A store may take two spellings for one uuid: Mongo's ObjectIds are the same in capitals.
+describe("a record saved under another spelling of its uuid", () => {
+  class Store extends InMemoryBackend {
+    private readonly spelled = (where: ExpressionNode): ExpressionNode => JSON.parse(JSON.stringify(where).replace(/"[0-9A-F]{24}"/g, (id) => id.toLowerCase())) as ExpressionNode;
+    override query(asked: QueryPlan, ctx: Context) {
+      return super.query({ ...asked, where: this.spelled(asked.where) }, ctx);
+    }
+    override save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[]) {
+      super.save(model, { ...record, uuid: String(record.uuid).toLowerCase() }, ctx, dirty);
+    }
+    override remove(model: string, record: JsonObject, ctx: Context) {
+      super.remove(model, { uuid: String(record.uuid).toLowerCase() }, ctx);
+    }
+  }
+  const [id, capitals] = ["507f1f77bcf86cd799439011", "507F1F77BCF86CD799439011"];
+
+  it("keeps the hidden values, among others that are saved with it", async () => {
+    const inner = new Store();
+    const backend = new PolicyBackend(inner, policy);
+    backend.save("User", { uuid: id, name: "Ada", email: "ada@x", passwordHash: "h1" }, admin);
+    await backend.persist(admin);
+    let reads = 0;
+    const query = inner.query.bind(inner);
+    inner.query = (asked, ctx) => (reads++, query(asked, ctx));
+    for (let i = 0; i < 100; i++) backend.save("User", { uuid: `new ${i}`, name: "New" }, guest);
+    backend.save("User", { uuid: capitals, name: "Ada L." }, guest);
+    await backend.persist(guest);
+    expect(reads).toBeLessThan(20); // of which record it names, not one for each uuid
+    const stored = await query(plan(eq("name", "Ada L.").serialize()), admin);
+    expect(stored).toEqual([{ uuid: id, name: "Ada L.", email: "ada@x", passwordHash: "h1" }]);
+
+    for (let i = 0; i < 100; i++) backend.remove("User", { uuid: `new ${i}` }, guest);
+    backend.remove("User", { uuid: capitals }, guest);
+    await backend.persist(guest);
+    expect(await inner.query(plan(), admin)).toEqual([]);
   });
 });

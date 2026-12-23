@@ -7,7 +7,7 @@
  *   (65,536 wraps to 0), and D1 refuses more than 100. So SQLite and D1 bind a list as one JSON parameter
  *   (`json_each`), and Postgres a list over 1,000 values as one array (`= ANY`). A filter across a to-many
  *   relation (an OR of one `contains` per matching target) is one membership test on SQLite too (its
- *   expression depth stops at 1,000).
+ *   expression depth stops at 1,000), and so are the texts any of which an array is to hold, or none.
  * - Repeats. A repeated value is bound once: pg-mem returns a row once per repeat of its value in an IN
  *   list over an indexed column.
  */
@@ -15,8 +15,8 @@ import { describe, expect, it } from "vitest";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import type { Model } from "../repository/Repository.js";
-import { boolean, float, integer, relationToMany, relationToOne, text } from "../properties/factories.js";
-import { and, eq, inList, notInList, or } from "../expressions/index.js";
+import { array, boolean, decimal, float, integer, relationToMany, relationToOne, text } from "../properties/factories.js";
+import { and, contains, eq, inList, neq, not, notInList, or } from "../expressions/index.js";
 import { compileWhere } from "./sql/compile.js";
 import { mysqlDialect, postgresDialect } from "./sql/dialect.js";
 import { D1Backend, type D1Database, type D1PreparedStatement } from "./sqlite/D1Backend.js";
@@ -124,6 +124,8 @@ onEveryEngine(
     const inProject = issues.all().filter(eq("project.project_id", 1));
     return {
       inProject: await inProject.count(),
+      unwatched: await issues.all().filter(neq("watchers.active", true)).count(), // by none of the 1,100
+      unwatchedOf: await issues.all().filter(notInList("watchers.login", watchers.map((user) => user.login))).count(),
       watched: (await issues.all().filter(eq("watchers.active", true)).list()).map((row) => row.uuid),
       watchedOr: await issues.all().filter(or(eq("watchers.login", "w1"), eq("subject", "issue 3"))).count(),
       loaded: (await issues.get("watched"))!.watchers.map((user) => user.login).sort()
@@ -131,6 +133,60 @@ onEveryEngine(
   },
   240_000
 );
+
+onEveryEngine(
+  engines,
+  "a list of 1,500 amounts, and of 1,500 texts none of which an array holds",
+  async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const orders = orm.define({ name: "inl_orders", properties: { total: decimal({ precision: 10, scale: 2 }), codes: array<string>() } });
+    await orm.ready();
+    const rows = { low: ["7.00", ["c7"]], high: ["9000.50", ["other", "c1499"]], other: ["7.01", ["other"]], none: ["0.00", []] } as const;
+    for (const [uuid, [total, codes]] of Object.entries(rows)) await orders.create({ uuid, total, codes: [...codes] });
+    await orders.create({ uuid: "blank" } as never);
+    const totals = [...range(1500).map((i) => `${i}.00`), "9000.50"];
+    const codes = range(1500).map((i) => `c${i}`);
+    const matching = async (where: ReturnType<typeof inList>) => (await orders.all().filter(where).listUuids()).sort();
+    const out = {
+      among: await matching(inList("total", totals)),
+      outside: await matching(notInList("total", totals)),
+      holding: await matching(inList("codes", codes)),
+      without: await matching(notInList("codes", codes))
+    };
+    expect(out).toEqual({ among: ["high", "low"], outside: ["blank", "none", "other"], holding: ["high", "low"], without: ["blank", "none", "other"] });
+    return out;
+  },
+  240_000
+);
+
+onEveryEngine(engines, "a filter for any of several texts in an array matches as each by itself does", async (backend) => {
+  const orm = new RepositoryManager({ backend });
+  const notes = orm.define({ name: "inl_notes", properties: { n: integer(), tags: array<string | number | boolean | null>(), labels: array<string>() } });
+  await orm.ready();
+  const tags: Record<string, Array<string | number | boolean | null>> = { one: ["a", "b"], number: [1, true], text: ["1", "true"], case: ["A", "é"], odd: ['x"y', "\\", ""], null: [null, "null"], empty: [] };
+  for (const [uuid, value] of Object.entries(tags)) await notes.create({ uuid, n: value.length, tags: value, labels: ["red", uuid] });
+  await notes.create({ uuid: "none", n: 9 });
+  const has = (...texts: Array<string | number>) => texts.map((value) => contains("tags", value));
+  const filters = {
+    several: or(...has("a", "zz", "É")),
+    exact: or(...has("1", "true", "b")),
+    mixed: or(...has("1", 1), contains("labels", "case"), contains("labels", "odd"), eq("n", 9)),
+    odd: or(...has('x"y', "\\", "null")),
+    blank: or(...has("", "q")),
+    repeated: or(...has("a", "a")),
+    negated: not(or(...has("a", "A", "1"))),
+    neither: and(...has("a", "A", "1").map((held) => not(held))),
+    neitherOfAny: and(not(contains("tags", 1)), ...has("a", "A").map((held) => not(held)), not(contains("labels", "odd")), not(contains("labels", "empty"))),
+    both: and(or(...has("a", "A")), or(...has("b", "é")))
+  };
+  const out: Record<string, unknown> = {};
+  for (const [name, filter] of Object.entries(filters)) out[name] = [(await notes.all().filter(filter).list()).map((note) => note.uuid).sort(), await notes.all().filter(filter).count()];
+  expect(out.several).toEqual([["one"], 1]);
+  expect(out.negated).toEqual([["empty", "none", "null", "number", "odd"], 5]);
+  expect(out.neither).toEqual(out.negated);
+  expect(out.neitherOfAny).toEqual([["none", "null", "text"], 3]);
+  return out;
+});
 
 // ─── past each engine's bound-parameter limit ────────────────────────────────────────────────────
 
@@ -230,6 +286,25 @@ class CappedD1 implements D1Database {
     return {};
   }
 }
+
+it("D1 binds the texts looked for in one array as one parameter", async () => {
+  const notes = new RepositoryManager({ backend: new D1Backend(new CappedD1()) }).define({ name: "inl_notes", properties: { tags: array<string>() } });
+  await notes.create({ uuid: "a", tags: ["t4000"] });
+  await notes.create({ uuid: "b", tags: ["t"] });
+  const among = or(...range(5_000).map((i) => contains("tags", `t${i}`)));
+  expect((await notes.all().filter(among).list()).map((note) => note.uuid)).toEqual(["a"]);
+  expect(await notes.all().filter(not(among)).count()).toBe(1);
+  expect(await notes.all().filter(notInList("tags", range(5_000).map((i) => `t${i}`))).listUuids()).toEqual(["b"]);
+});
+
+it("D1 binds a list of amounts as one parameter", async () => {
+  const orders = new RepositoryManager({ backend: new D1Backend(new CappedD1()) }).define({ name: "inl_orders", properties: { total: decimal({ precision: 10, scale: 2 }) } });
+  await orders.create({ uuid: "a", total: "4000.00" });
+  await orders.create({ uuid: "b", total: "4000.01" });
+  const totals = range(5_000).map((i) => `${i}.00`);
+  expect(await orders.all().filter(inList("total", totals)).listUuids()).toEqual(["a"]);
+  expect(await orders.all().filter(notInList("total", totals)).listUuids()).toEqual(["b"]);
+});
 
 it("D1 binds an IN list, getMany and a relation load as one parameter (D1 caps a statement at 100)", async () => {
   const d1 = new CappedD1();

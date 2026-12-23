@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { onEveryEngine, useEngines } from "../testing/engines.testutil.js";
 import { seededRandom } from "../testing/random.testutil.js";
 import { RepositoryManager, type IndexDecl } from "./RepositoryManager.js";
-import { derivedFieldName } from "./derived.js";
+import { compactName } from "./derived.js";
 import { integer, text, vector } from "../properties/factories.js";
 import { unset } from "./patch.js";
 import { eq, gte } from "../expressions/index.js";
@@ -85,11 +85,43 @@ describe("nearest()", () => {
     expect(found / 200).toBeGreaterThan(0.9); // 24 dimensions is far fewer than a model's hundreds
   });
 
+  it("does so for vectors without negative values, of any length, by every metric", async () => {
+    const random = seededRandom(21);
+    const positive = (scale: number) => Array.from({ length: DIMENSIONS }, () => scale * random());
+    const { chunks } = await setup(new InMemoryBackend(), METRICS.map(portable), 0);
+    for (let n = 0; n < 3000; n++) chunks.save(chunks.createInstance({ uuid: `p${n}`, n, embedding: positive(1 + 3 * random()) }));
+    await chunks.persist();
+    for (const metric of METRICS) {
+      let found = 0;
+      for (let q = 0; q < 20; q++) {
+        const query = positive(2);
+        const exact = new Set((await chunks.all().nearest("embedding", query, { metric, exact: true })).map((hit) => hit.record.uuid));
+        for (const hit of await chunks.all().nearest("embedding", query, { metric })) if (exact.has(hit.record.uuid)) found++;
+      }
+      expect([metric, found / 200]).toEqual([metric, expect.toSatisfy((recall: number) => recall > 0.9)]);
+    }
+  });
+
+  it("isn't crowded out by all-zero and constant vectors, by any metric", async () => {
+    const { chunks } = await setup(new InMemoryBackend(), METRICS.map(portable), 0);
+    const query = vectors(1, 13)[0]!.map((value) => value - 0.2); // its sum is below zero, where a copy of no bits scores high
+    for (const [n, embedding] of vectors(15, 17).entries()) chunks.save(chunks.createInstance({ uuid: `r${n}`, n, embedding }));
+    for (let n = 0; n < 300; n++) {
+      chunks.save(chunks.createInstance({ uuid: `a-zero${n}`, n, embedding: new Array(DIMENSIONS).fill(0) }));
+      chunks.save(chunks.createInstance({ uuid: `b-constant${n}`, n, embedding: new Array(DIMENSIONS).fill(0.01 * (n + 1)) }));
+    }
+    await chunks.persist();
+    for (const metric of METRICS) {
+      const through = await chunks.all().nearest("embedding", query, { metric });
+      expect([metric, plain(through)]).toEqual([metric, plain(await chunks.all().nearest("embedding", query, { metric, exact: true }))]);
+    }
+  });
+
   it("still finds a record whose compact copy is missing", async () => {
     const backend = new InMemoryBackend();
     const { chunks } = await setup(backend, [portable("cosine")]);
     const query = vectors(60)[41]!;
-    const field = derivedFieldName({ name: "by_cosine", vector: { metric: "cosine", dimensions: DIMENSIONS, portable: "compact" } })!;
+    const field = compactName("embedding");
     const [row] = await stored(backend, "c0041");
     delete row![field];
     backend.save("nv_chunks", row!, SYSTEM_CONTEXT);
@@ -148,8 +180,8 @@ describe("nearest()", () => {
     expect(await first(c)).toBe("c0005");
     const before = await stored(backend, "c0005");
     await chunks.patch("c0005", { embedding: unset() });
-    expect(before[0]).toHaveProperty("__vec_by_cosine");
-    expect((await stored(backend, "c0005"))[0]).not.toHaveProperty("__vec_by_cosine");
+    expect(before[0]).toHaveProperty("__vec_embedding");
+    expect((await stored(backend, "c0005"))[0]).not.toHaveProperty("__vec_embedding");
     for (const embedding of [a, b]) {
       const { uuid } = await chunks.upsert(eq("tenant", "upserted"), { set: { embedding } }); // inserts, then updates
       expect(await first(embedding)).toBe(uuid);
@@ -201,11 +233,11 @@ describe("pgvector", () => {
         if (available.length === 0) return ctx.skip("the server has no pgvector");
         await run(backend, sql);
       });
-    });
+    }, 120_000);
 
   live("builds one HNSW index per metric and searches through it", async (backend, sql) => {
     const { chunks } = await setup(backend, METRICS.map((metric) => ({ name: `by_${metric}`, fields: ["embedding"], vector: { metric } })), 2000);
-    const defs = (await sql("SELECT indexdef FROM pg_indexes WHERE tablename = 'nv_chunks' AND indexdef LIKE '%hnsw%'")).map((row) => String(row.indexdef));
+    const defs = (await sql("SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'nv_chunks' AND indexdef LIKE '%hnsw%'")).map((row) => String(row.indexdef));
     expect(defs).toHaveLength(3);
     let found = 0;
     for (const query of vectors(10, 5)) {

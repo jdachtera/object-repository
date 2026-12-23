@@ -41,6 +41,7 @@ export type {
   PersistResult,
   PersistedChange,
   InsertMode,
+  UnmetRemoval,
   PendingQueue,
   IndexSpec,
   IndexField,
@@ -52,6 +53,9 @@ export type {
   PatchOp,
   PatchingBackend,
   MultiPatchingBackend,
+  RewritingBackend,
+  CheckingBackend,
+  Rewritten,
   UpsertingBackend,
   RawQueryable,
   TransactionalBackend,
@@ -62,6 +66,7 @@ export type {
   RecursingBackend,
   JoiningBackend,
   TextSearchingBackend,
+  TextSearchOptions,
   VectorSearchingBackend,
   VectorSearch,
   ChangeEvent,
@@ -82,6 +87,8 @@ export {
   isWindowing,
   isPatching,
   isMultiPatching,
+  isRewriting,
+  isChecking,
   isUpserting,
   isRawQueryable,
   isTransactional,
@@ -92,13 +99,17 @@ export {
 } from "./Backend.ts";
 
 export type { VectorMetric } from "./vector.ts";
-export { ObjectRepositoryError, ReferenceRestrictError, RemoteError, ScanLimitError, isObjectRepositoryError } from "./errors.ts";
+export { ObjectRepositoryError, ReferenceRestrictError, RemoteError, RemovalConditionError, ScanLimitError, isObjectRepositoryError } from "./errors.ts";
 
 export type {
   SyncTarget,
   SyncCursor,
   SyncChange,
+  SyncHandshake,
   SyncPullOptions,
+  SyncPushOptions,
+  SyncJudge,
+  SyncLogged,
   SyncPullResult,
   SyncPushResult,
   SyncRejection,

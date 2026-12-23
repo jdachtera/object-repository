@@ -31,7 +31,11 @@ function transportFor(handler: (request: Request) => Promise<Response>, options:
   return new HttpTransport(BASE, { ...options, fetch: (input, init) => handler(new Request(input, init)) });
 }
 
-const call = (handler: (request: Request) => Promise<Response>, path: string, init?: RequestInit) => handler(new Request(`${BASE}${path}`, init));
+const JSON_TYPE = { "content-type": "application/json" };
+const call = (handler: (request: Request) => Promise<Response>, path: string, init: RequestInit = {}) => {
+  const headers = { ...(init.method === "POST" ? JSON_TYPE : {}), ...(init.headers as object) };
+  return handler(new Request(`${BASE}${path}`, { ...init, headers }));
+};
 const code = async (res: Response) => ((await res.json()) as { error: { code: string } }).error.code;
 
 describe("createFetchHandler", () => {
@@ -129,9 +133,18 @@ describe("createFetchHandler", () => {
         controller.enqueue(new Uint8Array(8));
       }
     });
-    const streamed = await handler(new Request(`${BASE}/rpc`, { method: "POST", body, duplex: "half" } as RequestInit));
+    const streamed = await handler(new Request(`${BASE}/rpc`, { method: "POST", headers: JSON_TYPE, body, duplex: "half" } as RequestInit));
     expect(streamed.status).toBe(413);
     expect(pulled).toBeLessThan(10);
+  });
+
+  it("answers 400 for a body that breaks off, which is the client's doing and nothing for onError", async () => {
+    const heard: unknown[] = [];
+    const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null, onError: (error) => heard.push(error) });
+    const handler = createFetchHandler(adapter);
+    const body = new ReadableStream<Uint8Array>({ pull: (controller) => controller.error(new Error("connection lost")) });
+    const res = await handler(new Request(`${BASE}/rpc`, { method: "POST", headers: JSON_TYPE, body, duplex: "half" } as RequestInit));
+    expect([res.status, await code(res), heard]).toEqual([400, "BAD_REQUEST", []]);
   });
 
   it("answers 400 for a malformed body, 501 without a change feed, 404 off its routes", async () => {

@@ -20,10 +20,35 @@
  * comparison to an opaque computed expression and losing the index with it.
  */
 import type { AggregatePlan, ExpressionNode, QueryPlan, ValueNode, WindowPlan } from "../core/QueryPlan.ts";
-import type { SortKey } from "../core/types.ts";
+import type { JsonObject, SortKey } from "../core/types.ts";
+import { holdsData } from "../expressions/names.ts";
 
 /** canonical field name → the legacy field that actually holds its value. */
 export type Mirrors = ReadonlyMap<string, string>;
+
+/** The path that holds the value of `path`: itself, or the same path under a mirrored field's legacy name. */
+export function storedPath(path: string, mirrors: Mirrors): string {
+  if (mirrors.size === 0) return path;
+  for (let end = path.length; end > 0; end = path.lastIndexOf(".", end - 1)) {
+    const legacy = mirrors.get(path.slice(0, end));
+    if (legacy !== undefined) return legacy + path.slice(end);
+  }
+  return path;
+}
+
+/**
+ * `record` as a rule that names the canonical fields should judge it: each takes the value its legacy field holds,
+ * and is absent where that is.
+ */
+export function authoritative(record: JsonObject, mirrors: Mirrors): JsonObject {
+  if (mirrors.size === 0) return record;
+  const view = { ...record };
+  for (const [canonical, legacy] of mirrors) {
+    if (record[legacy] === undefined) delete view[canonical];
+    else view[canonical] = record[legacy]!;
+  }
+  return view;
+}
 
 /** Rewrite a plan so every reference to a mirrored field names the field that holds the value. */
 export function substitutePlan(plan: QueryPlan, mirrors: Mirrors): QueryPlan {
@@ -60,7 +85,8 @@ export function substituteWindow(plan: WindowPlan, mirrors: Mirrors): WindowPlan
 function substituteOrder(order: SortKey[], mirrors: Mirrors): SortKey[] {
   return order.map((key) => {
     if (key.expr) return { ...key, expr: substituteValue(key.expr, mirrors) };
-    return mirrors.has(key.property) ? { ...key, property: mirrors.get(key.property)! } : key;
+    const property = storedPath(key.property, mirrors);
+    return property === key.property ? key : { ...key, property };
   });
 }
 
@@ -90,8 +116,8 @@ export function substituteValue(value: ValueNode, mirrors: Mirrors): ValueNode {
  * field. So: recurse into anything that looks like a node, and rewrite both reference keys wherever
  * they appear.
  *
- * A node is identified by carrying a string `type`, which is what keeps this out of a comparison's
- * bound *value*: user data would have to carry both a `type` and a `property`/`path` to be touched.
+ * The one thing left alone is what a node holds of the application's data (`holdsData`): a compared object
+ * may look like a node.
  */
 function rewrite(node: unknown, mirrors: Mirrors): unknown {
   if (mirrors.size === 0 || !isNode(node)) return node;
@@ -101,8 +127,10 @@ function rewrite(node: unknown, mirrors: Mirrors): unknown {
   const out: Record<string, unknown> = {};
 
   for (const [key, value] of Object.entries(source)) {
-    if ((key === "property" || key === "path") && typeof value === "string") {
-      out[key] = mirrors.get(value) ?? value;
+    if (holdsData(source, key)) {
+      out[key] = value;
+    } else if ((key === "property" || key === "path") && typeof value === "string") {
+      out[key] = storedPath(value, mirrors);
     } else if (source.type === "any" && key === "predicate") {
       // `any(items, pred)`: the predicate names fields of each *element*, not of this model, so the
       // model's windows don't apply inside it.

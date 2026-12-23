@@ -1,6 +1,8 @@
 // The SQLite queries printed in docs/UPGRADING.md must find exactly the rows they claim to. They run on the
-// tables a 2.x build left behind — the whole record as JSON in `data` — before the conversion to columns.
+// tables a 2.x build left behind — the whole record as JSON in `data` — before the conversion to columns, and on
+// those a migration of a 3.0 release candidate left.
 import { it, expect } from "vitest";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
 const FIELDS = ["title", "tags", "addr"] as const;
@@ -38,4 +40,18 @@ it("UPGRADING SQLite integer finder finds only values outside the safe range", (
   }
   const rows = db.prepare(`SELECT uuid FROM "zzdv3_counters" WHERE ABS(json_extract(data, '$.n')) > 9007199254740991`).all();
   expect(rows.map((r) => r.uuid)).toEqual(["big"]);
+});
+
+it("UPGRADING's finders of what a release candidate's retypeField left behind", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE "Item" ("uuid" TEXT PRIMARY KEY, "price" INTEGER, "weight" REAL, "label" TEXT, "_extra" TEXT)`);
+  const insert = db.prepare(`INSERT INTO "Item" ("uuid", "label") VALUES (?, ?)`);
+  for (const [uuid, label] of [["amount", "d020999999999995"], ["word", "d20"], ["dated", "d2024-01"], ["text", "plain"], ["none", null]]) insert.run(uuid!, label!);
+  const guide = readFileSync(new URL("../../docs/UPGRADING.md", import.meta.url), "utf8");
+  const query = (comment: string) => guide.slice(guide.indexOf(comment) + comment.length).split(";")[0]!;
+  expect(db.prepare(query("-- SQLite, D1: number columns")).all()).toEqual([
+    { table: "Item", column: "price", type: "INTEGER" },
+    { table: "Item", column: "weight", type: "REAL" }
+  ]);
+  expect(db.prepare(query("-- SQLite, D1: a decimal that became text (per text field)")).all().map((row) => row.uuid)).toEqual(["amount"]);
 });

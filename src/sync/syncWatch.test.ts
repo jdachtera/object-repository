@@ -128,6 +128,27 @@ describe("SyncTargetAdapter's change feed", () => {
     expect(heard.bob).toBe(1);
   });
 
+  it.each([["whole records", {}], ["field by field", { fieldVersions: { owner: "1" } }]])(
+    "goes on for the others where the read rule throws for one of them, %s",
+    async (_what, extra) => {
+      const adapter = new SyncTargetAdapter({
+        target: new InMemorySyncTarget(),
+        models: null,
+        maxClockSkewMs: null,
+        policy: { read: (_model, ctx) => eq("owner", ctx.identity!.id), write: () => true } // (nobody signed in: a TypeError)
+      });
+      const alice: Context = { identity: { id: "alice" } };
+      const heard = { nobody: 0, alice: 0 };
+      stops.push(adapter.subscribe(() => heard.nobody++, { identity: null }));
+      stops.push(adapter.subscribe(() => heard.alice++, alice));
+      await waitFor(() => heard.nobody === 1 && heard.alice === 1);
+      const change: SyncChange = { model: "Note", uuid: "n1", kind: "saved", record: { uuid: "n1", owner: "alice" }, version: "1", ...extra };
+      expect((await adapter.handle({ method: "push", params: { changes: [change] } }, alice)).ok).toBe(true);
+      await waitFor(() => heard.alice === 2);
+      expect(heard.nobody).toBe(1);
+    }
+  );
+
   it("notify() reaches subscribers when the changelog grew elsewhere", async () => {
     const shared = new InMemorySyncTarget();
     // The adapter's view of the store can't see pushes made by another process.

@@ -2,13 +2,14 @@
  * Two expression behaviours that must agree on every engine:
  * - select() comparisons between two date() fields order and equate by time (two Date objects are not all equal);
  * - notInList and neq across a reference relation ("owner.name") exclude the rows whose related record
- *   matches, keeping the rows with none.
+ *   matches, keeping the rows with none;
+ * - a date expression in a timezone there is none of is refused, whatever the records hold.
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";
 import { text, date, relationToOne, relationToMany } from "../properties/factories.js";
-import { inList, notInList, neq } from "../expressions/builders.js";
-import { field, cmp } from "../expressions/values.js";
+import { eq, inList, notInList, neq } from "../expressions/builders.js";
+import { field, cmp, dateToString, year } from "../expressions/values.js";
 import { jsonEqual } from "../expressions/nodes.js";
 import { set } from "./patch.js";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
@@ -123,6 +124,36 @@ describe("notInList across a to-many reference relation", () => {
   it("excludes the posts having a matching tag, for notInList and neq alike [reference]", async () =>
     expect(await ids(engines.reference())).toEqual({ nin: ["p2", "p3"], neq: ["p2", "p3"] }));
   onEveryEngine(engines, "notInList/neq('tags.name')", ids);
+});
+
+describe("the timezone of a date expression", () => {
+  const nowhere = year(field("day"), "Mars/Olympus");
+
+  onEveryEngine(engines, "one there is none of is refused by its name wherever the expression stands, with a date to read or without", async (b) => {
+    const { items } = await seed(b);
+    const none = () => items.all().filter(eq("label", "no such"));
+    const uses: Record<string, () => Promise<unknown>> = {
+      filter: () => items.all().filter(eq(nowhere, 2026)).list(),
+      "filter of nothing": () => none().filter(eq(nowhere, 2026)).count(),
+      sort: () => items.all().sort(nowhere).list(),
+      "sort of nothing": () => none().sort(dateToString(field("day"), "%Y", "Mars/Olympus")).list(),
+      group: () => none().groupByExpr(nowhere, (a) => ({ count: a.count() })),
+      sum: () => none().aggregate((a) => ({ sum: a.sum(nowhere) })),
+      select: () => none().select({ year: nowhere }),
+      patch: () => items.patchWhere(eq("label", "no such"), { label: set(dateToString(field("day"), "%Y", "Mars/Olympus")) })
+    };
+    const answers: Record<string, string> = {};
+    for (const [use, run] of Object.entries(uses)) answers[use] = await run().then(() => "answered", (error: Error) => `${error.name}: ${error.message}`);
+    expect(new Set(Object.values(answers))).toEqual(new Set([`TypeError: Unknown timezone "Mars/Olympus": name one of the IANA database ("Europe/Berlin", "UTC").`]));
+    return answers;
+  });
+
+  onEveryEngine(engines, "is found whatever its case", async (b) => {
+    const { items } = await seed(b);
+    const hours = async (zone: string) => (await items.all().groupByExpr(dateToString(field("day"), "%H", zone), (a) => ({ count: a.count() }))).map((group) => [group.key, group.count]).sort();
+    expect(await hours("europe/berlin")).toEqual([[null, 1], ["01", 2]]);
+    return [await hours("europe/berlin"), await hours("Europe/Berlin"), await hours("utc")];
+  });
 });
 
 describe("groupByExpr key type", () => {
