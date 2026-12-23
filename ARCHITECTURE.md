@@ -271,7 +271,9 @@ check, and opt-in field-level sync (§9). A partial unique index holds its key o
 `where` matches, on every engine. `save()` diffs an instance against a per-uuid write baseline and
 passes the changed field names through `Backend.save()`, so the SQL and Mongo backends write only those
 columns. An instance in which nothing changed isn't written at all (`Backend.resave` tells the backends
-that want to know).
+that want to know). A repository keeps the baseline of every record it has read. Of those it only hears of on the change
+feed (on a server, every record that anybody writes) it keeps the last two million characters, so that a server's memory
+doesn't grow with what its clients store.
 
 Open, tracked in [docs/PRODUCTION_ROADMAP.md](docs/PRODUCTION_ROADMAP.md):
 

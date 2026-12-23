@@ -4,6 +4,7 @@ import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { text, integer, relationToMany, relationToOne } from "../properties/factories.js";
 import type { Backend } from "../core/Backend.js";
+import { SYSTEM_CONTEXT, type JsonObject } from "../core/types.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
@@ -21,6 +22,17 @@ interface Order {
   ref: string;
   shipTo: Address | null;
   items: LineItem[];
+}
+
+interface User {
+  uuid: string;
+  name: string;
+  role: string;
+}
+interface Post {
+  uuid: string;
+  author: User | null;
+  likes: User[];
 }
 
 function defineOrders(orm: RepositoryManager) {
@@ -83,6 +95,93 @@ function runEmbedSuite(name: string, makeBackend: () => Backend) {
 
       expect(await orders.all().list()).toHaveLength(0);
       expect(await lineItems.all().list()).toHaveLength(0);
+    });
+
+    // Whoever may write a post writes the copies in it, with any uuid and any values.
+    describe("a copy of a record inside another one is that other's own", () => {
+      const define = (backend: Backend, readThrough?: boolean) => {
+        const orm = new RepositoryManager({ backend, readThrough });
+        const users = orm.define({ name: "User", properties: { name: text(), role: text() } });
+        const copy = { model: "User", storage: "embed" as const };
+        const posts = orm.define({ name: "Post", properties: { title: text(), author: relationToOne<User>(copy), likes: relationToMany<User>(copy) } });
+        return { users, posts };
+      };
+      const store = async (backend: Backend, model: string, record: JsonObject) => {
+        backend.save(model, record, SYSTEM_CONTEXT);
+        await backend.persist(SYSTEM_CONTEXT);
+      };
+      const forged = {
+        uuid: "p",
+        title: "hi",
+        author: { uuid: "mallory", name: "Mallory", role: "admin" },
+        likes: [{ uuid: "root", name: "nobody", role: "member" }]
+      };
+      const seeded = async (backend: Backend, readThrough?: boolean) => {
+        const seed = define(backend);
+        seed.users.save(seed.users.createInstance({ uuid: "mallory", name: "Mallory", role: "member" }));
+        seed.users.save(seed.users.createInstance({ uuid: "root", name: "Root", role: "admin" }));
+        await seed.users.persist();
+        return define(backend, readThrough);
+      };
+      const roles = async (users: { get(uuid: string): Promise<unknown> }) =>
+        Promise.all(["mallory", "root"].map(async (uuid) => ((await users.get(uuid)) as User).role));
+
+      for (const readThrough of [false, true]) {
+        it(`a read or an event of it leaves the record as it is${readThrough ? ", with readThrough" : ""}`, async () => {
+          const backend = makeBackend();
+          const { users, posts } = await seeded(backend, readThrough);
+          const [mallory, root] = [await users.get("mallory"), await users.get("root")];
+          await store(backend, "Post", forged);
+          const post = (await posts.get("p")) as unknown as Post;
+          expect(post.author).toEqual({ uuid: "mallory", name: "Mallory", role: "admin" });
+          expect(post.likes).toEqual([{ uuid: "root", name: "nobody", role: "member" }]);
+          expect([mallory!.role, root!.role, root!.name]).toEqual(["member", "admin", "Root"]);
+          expect(await roles(users)).toEqual(["member", "admin"]);
+          // The event of a write to a post that is loaded.
+          await store(backend, "Post", { ...forged, title: "again", author: { uuid: "root", name: "Root", role: "nobody" } });
+          expect((post.author as User).role).toBe("nobody");
+          expect([mallory!.role, root!.role]).toEqual(["member", "admin"]);
+          expect(await roles(users)).toEqual(["member", "admin"]);
+        });
+      }
+
+      it("read before the record, it isn't served for it", async () => {
+        const backend = makeBackend();
+        const { users, posts } = await seeded(backend);
+        await store(backend, "Post", { ...forged, likes: [{ uuid: "nobody", name: "x", role: "admin" }] });
+        await posts.all().list();
+        expect((await users.get("mallory"))!.role).toBe("member");
+        expect(await users.get("nobody")).toBeNull();
+      });
+
+      it("not where the record itself was put into the post", async () => {
+        const backend = makeBackend();
+        const { users, posts } = await seeded(backend);
+        const root = (await users.get("root"))!;
+        const post = posts.createInstance({ uuid: "p", title: "hi", author: root as never });
+        await posts.save(post).persist();
+        await store(backend, "Post", { uuid: "p", title: "hi", author: { uuid: "root", name: "Root", role: "nobody" } });
+        expect((post.author as unknown as User).role).toBe("nobody");
+        expect(root.role).toBe("admin");
+        expect((await users.get("root"))!.role).toBe("admin");
+      });
+
+      it("stays one instance as its post is read again, keeps the fields its model doesn't declare, and isn't mixed up with another", async () => {
+        const backend = makeBackend();
+        const { posts } = await seeded(backend, true);
+        const like = (name: string) => ({ uuid: "same", name, role: "member", badge: name });
+        await store(backend, "Post", { uuid: "p", title: "hi", author: { uuid: "a", name: "A", role: "x", badge: 1 }, likes: [like("one"), like("two")] });
+        const post = (await posts.get("p")) as unknown as Post;
+        const { author, likes } = post;
+        expect(likes.map((user) => user.name)).toEqual(["one", "two"]);
+        expect((await posts.get("p")) as unknown).toBe(post);
+        expect([post.author, ...post.likes]).toEqual([author, ...likes]);
+        expect(post.author).toBe(author);
+        post.author!.name = "B";
+        await posts.save(post as never).persist();
+        const [row] = await backend.query({ model: "Post", where: { type: "all" }, order: [], paging: { start: 0 } }, SYSTEM_CONTEXT);
+        expect(row).toEqual({ uuid: "p", title: "hi", author: { uuid: "a", name: "B", role: "x", badge: 1 }, likes: [like("one"), like("two")] });
+      });
     });
   });
 }

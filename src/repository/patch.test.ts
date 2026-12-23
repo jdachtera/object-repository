@@ -6,7 +6,7 @@ import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import { inc, mul, set, unset, push, addToSet, pull } from "./patch.js";
 import { eq, exists, gt, lte, field, mul as mulExpr, cond, cmp } from "../expressions/index.js";
-import { text, integer, array } from "../properties/factories.js";
+import { text, integer, array, json } from "../properties/factories.js";
 import type { Backend } from "../core/Backend.js";
 import type { JsonValue } from "../core/types.js";
 
@@ -101,6 +101,17 @@ function runSuite(name: string, makeBackend: () => Backend) {
       users.save(user);
       await users.persist();
       expect((await users.patch(user.uuid, { tags: push("first") }))!.tags).toEqual(["first"]);
+    });
+
+    it("refuses push / addToSet / pull on a field that holds no list, and leaves what it holds", async () => {
+      const orm = new RepositoryManager({ backend: makeBackend() });
+      const orders = orm.define({ name: "Order", properties: { items: json<{ sku: string }[]>(), note: text() } });
+      await orders.create({ uuid: "o", items: [{ sku: "a" }], note: "x" });
+      for (const op of [push({ sku: "b" }), addToSet({ sku: "b" }), pull({ sku: "a" })]) {
+        await expect(orders.patch("o", { items: op as never })).rejects.toThrow("on a json field, which holds no list");
+        await expect(orders.patchWhere(eq("uuid", "o"), { note: op as never })).rejects.toThrow("on a text field, which holds no list");
+      }
+      expect((await orders.all().select({ items: true, note: true }))[0]).toEqual({ items: [{ sku: "a" }], note: "x" });
     });
 
     it("unsets (removes) a field", async () => {

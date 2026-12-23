@@ -204,16 +204,14 @@ export function objectIdIdentity(
 /**
  * The stored key `read` makes of what a document holds in a bigint() or decimal() field. A newer build may have
  * written the type a migration has yet to give the field: an amount is the key it has at its own scale then, and
- * text stays text, as in the in-memory store. Refusing them would stop every pass over the model's records.
+ * anything else stays what it is, as in the in-memory store: a client may have stored it there before the field was
+ * declared (`decodeStored`). Refusing them would stop every query and every pass over the model's records.
  */
 function heldKey(value: unknown, read: (value: unknown) => string | null): unknown {
   try {
     return read(value);
-  } catch (error) {
-    if (typeof value === "string") return value;
-    const key = (value as { _bsontype?: unknown })._bsontype === "Decimal128" ? ownDecimalKey(String(value)) : null;
-    if (key === null) throw error;
-    return key;
+  } catch {
+    return ((value as { _bsontype?: unknown })._bsontype === "Decimal128" ? ownDecimalKey(String(value)) : null) ?? value;
   }
 }
 
@@ -307,6 +305,13 @@ class NativeFields {
   nullsApartFromArrays(path: string): boolean {
     return this.array(path) || (!this.indexed.has(path) && (path.includes(".") || this.types?.has(path) === true));
   }
+  /**
+   * Whether a sort by `path` has to see to arrays itself: Mongo orders one by its least or greatest element, among the
+   * records that hold that alone. Not where a declared index names the path, which Mongo sorts by.
+   */
+  sortsApart(path: string): boolean {
+    return path !== "uuid" && this.maybeArray(path) && !this.indexed.has(path);
+  }
   /** Whether `path` is an `array()` field. */
   array(path: string): boolean {
     return this.types?.get(path) === "array";
@@ -371,13 +376,13 @@ function decimalKeyExpr(stored: string, { precision, scale }: { precision: numbe
 
 function bigintKeyExpr(stored: string): MongoExpr {
   const digits = { $toString: { $add: [{ $toDecimal: stored }, { $toDecimal: "9223372036854775808" }] } };
+  const key = { $concat: ["\u0000", { $substrCP: ["00000000000000000000", 0, { $subtract: [20, { $strLenCP: "$$d" }] }] }, "$$d"] };
+  // A number that is none of the field's (`heldKey`): a fraction, or one out of the range.
+  const isWhole = { $and: [{ $gte: [stored, -(2 ** 63)] }, { $lt: [stored, 2 ** 63] }, { $eq: [{ $trunc: [stored, 0] }, stored] }] };
   return {
     $cond: [
       { $in: [{ $type: stored }, ["int", "long", "double", "decimal"]] },
-      bound(
-        { d: digits },
-        { $concat: ["\u0000", { $substrCP: ["00000000000000000000", 0, { $subtract: [20, { $strLenCP: "$$d" }] }] }, "$$d"] }
-      ),
+      { $cond: [isWhole, bound({ d: digits }, key), null] },
       null
     ]
   };
@@ -1433,9 +1438,11 @@ export class MongoBackend
     if (residual) return (await scanPage(plan, pushed, residual, (part) => this.query(part, _ctx))) ?? this.inMemory(plan, filter, residual);
     let pipeline: unknown[] | undefined;
     try {
-      pipeline = plan.order.some((key) => key.expr || key.nulls !== undefined)
-        ? computedSortPipeline(plan, filter, options, this.valuesFor(plan.model), identity, this.natives(plan.model))
-        : undefined;
+      const natives = this.natives(plan.model);
+      // (Of a model nobody has registered, no index is known, and none given up for it.)
+      const isRegistered = this.fieldTypes.has(plan.model);
+      const isComputed = plan.order.some((key) => key.expr || key.nulls !== undefined || (isRegistered && natives.sortsApart(key.property)));
+      pipeline = isComputed ? computedSortPipeline(plan, filter, options, this.valuesFor(plan.model), identity, natives) : undefined;
     } catch (error) {
       if (!(error instanceof NotPushable)) throw error;
       return this.inMemory(plan, filter, null); // a sort key Mongo can't compute
@@ -2709,8 +2716,23 @@ const sortField = (i: number): string => `__sort${i}`;
 const nullField = (i: number): string => `__sortNull${i}`;
 
 /**
- * A query whose order Mongo's `find` can't express — a computed key (`SortKey.expr`), or nulls placed
- * explicitly (`SortKey.nulls`) — as an aggregation: the keys' values computed beside each document,
+ * What a record is sorted by at `path`, which may hold an array or go through one: arrays and objects have no order and are
+ * all alike (`compareForOrder`), and a path through an array leads nowhere (`getPath`).
+ */
+function sortedValue(path: string): MongoExpr {
+  const value = `$${fieldPath(path)}`;
+  const segments = path.split(".");
+  const above = segments.slice(1).map((_, i) => ({ $isArray: `$${segments.slice(0, i + 1).join(".")}` }));
+  return above.length ? { $cond: [{ $or: above }, null, alikeIfComposite(value)] } : alikeIfComposite(value);
+}
+
+const alikeIfComposite = (value: MongoExpr): MongoExpr => ({
+  $let: { vars: { v: value }, in: { $cond: [{ $or: [{ $isArray: "$$v" }, { $eq: [{ $type: "$$v" }, "object"] }] }, { $literal: {} }, "$$v"] } }
+});
+
+/**
+ * A query whose order Mongo's `find` can't express — a computed key (`SortKey.expr`), nulls placed
+ * explicitly (`SortKey.nulls`), or a field that may hold arrays — as an aggregation: the keys' values computed beside each document,
  * sorted by, and dropped again. Mongo sorts a missing or null value lowest; a key wanting its nulls
  * elsewhere sorts by a 0/1 "has no value" flag first.
  */
@@ -2726,7 +2748,13 @@ function computedSortPipeline(
   const computed: Record<string, unknown> = {};
   const sort: Record<string, 1 | -1> = {};
   plan.order.forEach((key, i) => {
-    const value = key.expr ? parseValue(key.expr).compile(values) : `$${key.property === "uuid" ? identity.field : fieldPath(key.property)}`;
+    const path = key.expr?.type === "field" ? key.expr.path : key.expr ? undefined : key.property;
+    const computedValue = () => {
+      const value = parseValue(key.expr!).compile(values);
+      return ["number", "text", "boolean"].includes(natives.kind(key.expr!) ?? "") ? value : alikeIfComposite(value);
+    };
+    const plain = (path: string) => (natives.sortsApart(path) ? sortedValue(path) : `$${path === "uuid" ? identity.field : fieldPath(path)}`);
+    const value = path === undefined || (key.expr && !natives.sortsApart(path)) ? computedValue() : plain(path);
     const name = sortField(i);
     computed[name] = value;
     if (nullsFirst(key) !== !key.descending) {

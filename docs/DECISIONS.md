@@ -25,6 +25,8 @@ instead of evicting it.
   there, and `restore()`, are held to the same: they store the fields they were given, and an edit made on the instance
   stays one until it is saved. So it is with one made while they wait for their turn, and with what another `upsert()` of the
   record is to store.
+- A record inside another one (a relation with `storage: "embed"`) isn't in the identity map: it says what whoever wrote the
+  outer record says, whatever uuid it carries. `children.get(uuid)` reads the child's own table, not the copy.
 
 ## 2a. What a `save()` writes
 

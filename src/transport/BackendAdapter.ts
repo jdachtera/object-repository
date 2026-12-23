@@ -507,7 +507,7 @@ export class BackendAdapter implements TransportAdapter {
 
   /**
    * A client's patch, run here as a compare-and-set: each matching record is read, the ops are applied
-   * to it, and the result is checked against the model as a `persist` would check the record. What is
+   * to it, and the fields they write are checked against the model as a `persist` would check them. What is
    * written is the checked values, only while the fields the ops read still hold what was read (and the
    * record still matches the filter) — else the record is read and tried again. So an `inc` from two
    * clients at once counts both, a guard such as `used + 10 <= cap` lets only as many through as fit,
@@ -532,6 +532,7 @@ export class BackendAdapter implements TransportAdapter {
     );
     reads.push(...derived.map((field) => field.source));
     const filter = parse(where);
+    const patched = new Set(Object.keys(ops));
     const saved: PersistedChange[] = [];
     let rows = await backend.query({ model, where, order: [], paging: { start: 0 } }, ctx);
     // The answer: each record as patched, which an expression can make larger than it is.
@@ -546,7 +547,7 @@ export class BackendAdapter implements TransportAdapter {
       for (const row of rows) {
         const after = copyStored(row);
         applyPatch(after, ops);
-        const record: JsonObject = this.models ? validateWireRecord(this.lookup, model, after, [], hidden, derived) : after;
+        const record: JsonObject = this.models ? validateWireRecord(this.lookup, model, after, [], hidden, derived, patched) : after;
         // Built with `Object.fromEntries`, which defines each client-chosen name as an own property: no
         // name can reach a prototype setter (`refuseOps` refuses those names besides).
         const writes: Record<string, PatchOp> = Object.fromEntries(

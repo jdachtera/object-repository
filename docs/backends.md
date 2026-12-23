@@ -104,7 +104,8 @@ const orm = new RepositoryManager({ backend: new PostgresBackend(new Pool({ conn
 ```
 
 - **Driver:** anything with `query(text, params) => { rows }`. With a `Pool`, a transaction checks
-  out one connection.
+  out one connection. One whose `ROLLBACK` fails too (`pg`'s `query_timeout` gives up on it as on any other
+  statement) is closed rather than given back, since the next caller's writes would be part of what is open on it.
 - **One connection instead of a pool** (a connected `Client`, or `{ query }` over one): the library's
   transactions take turns on it. While your own `BEGIN` is open on it, what the library writes is part of
   your transaction, committed or rolled back with it, and a write that fails takes back its own statements
@@ -120,7 +121,10 @@ const orm = new RepositoryManager({ backend: new PostgresBackend(new Pool({ conn
     - `ensureSchema: false` issues no DDL.
 - **Provisioning:** each model is a table in `current_schema()`. It has one typed column per scalar
   field and a `_extra` JSON column for the rest. Text columns are `COLLATE "C"`, so text sorts by code
-  point, as on every other engine. A `vector()` is a `vector(n)` column where pgvector is there when it is
+  point, as on every other engine. Postgres can't index a text longer than about 2,700 bytes compressed, nor the
+  words of a very long one: where such a value is stored already, a plain or `text` index declared over the field later
+  isn't built. `onProvisionError` hears of it, and queries read without it. (A unique index fails instead.)
+  A `vector()` is a `vector(n)` column where pgvector is there when it is
   added, else text ([VECTOR_SEARCH.md](VECTOR_SEARCH.md)). Indexes are named `<model>_<index>`. A partial unique index's `where`
   becomes the index's `WHERE`.
 - **Queries:** pushed down to SQL:
@@ -166,6 +170,9 @@ const orm = new RepositoryManager({ backend: new MySqlBackend(createPool({ uri }
   - Text columns use `utf8mb4_0900_bin`: text compares and sorts by code point, as on the other engines,
     so `"a"` and `"A"` are different unique keys. Declare `caseInsensitive: true` on the index to treat
     them as the same key.
+- **Sorting:** MySQL sorts by no text longer than its `sort_buffer_size` (256 KB unless set). Where one is stored, a
+  sort by that field reads the rows of the filter and sorts them in the process; raise the setting if your texts are
+  that long.
 - **Search:** there is no push-down to MySQL's own full-text search: `search(query, { index })` goes
   through the word lists of a `portable` text index. `nearest()` compares in the process.
 - **Limits:** the backend reads `DOUBLE` and `BIGINT` exactly, working around mysql2's rounding.

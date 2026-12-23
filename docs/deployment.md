@@ -152,9 +152,13 @@ Sync has the same rules: `new SyncTargetAdapter({ target, models, policy })` (se
 
 With `models`, the adapter checks every record a client persists against the server's definitions
 (types, `required`, defaults, relation shapes; no computed fields, no store internals) and refuses the
-rest with `VALIDATION_FAILED`. A field the model doesn't declare is kept, but for U+0000 in it, and no value
+rest with `VALIDATION_FAILED`. A patch is checked by the fields it writes, whatever else the record holds.
+A field the model doesn't declare is kept, but for U+0000 and a number that isn't finite (`1e999`) in it, and no value
 may be nested deeper than 500 levels: a store that can't read one record fails every query that comes to
-it. Keep the server's definitions the source of truth: a client build can be old, modified or hostile.
+it. So by the time a release declares a field, a client can have stored anything under its name. What the field
+can't hold reads as if it weren't there, with one warning on the console, and stays stored until somebody writes the
+field. What it can hold reads as the field's value: when you declare one that grants something (a role, a limit), write
+it for the records that are there (`users.patchWhere(all(), { role: "member" })`) before you go by it. Keep the server's definitions the source of truth: a client build can be old, modified or hostile.
 `expose` keeps internal models off the wire, in requests, the change feed and what a client is told of your
 migrations. With `models: null` (a backend that validates on its own), it is the only thing that says which models
 there are, so set it: without, a client may name any table, and one that SQLite or MySQL reads under another spelling,
@@ -271,6 +275,14 @@ See [MIGRATIONS.md](MIGRATIONS.md).
   are retried; single writes only time out. The database goes on with such a statement: set a limit there as
   well (`statement_timeout` on Postgres, `max_execution_time` on MySQL), so that nobody's costly filter or sort
   keeps it from the others.
+- **Guards.** What must hold however many requests come at once (credits, stock, one coupon a customer) is a guarded
+  `patch()`/`patchWhere()` made by itself, or a unique key. In an `orm.transaction` the guard holds on Postgres and MySQL
+  alone: on the other stores a transaction reads first and writes at its end, and two at once may both have passed it.
+- **Memory.** A repository keeps each record it has read, so that it is one instance, for as long as the repository
+  lives. (`BackendAdapter` and `SyncTargetAdapter` read past it.) A manager that lives as long as the server, and whose
+  `get()` and `list()` read whatever clients ask for, comes to hold all of it. Read for a request with `select()`, which
+  keeps nothing, inside `orm.transaction`, whose repositories end with it, or through a manager made for the request, and
+  then `dispose()` each of its repositories: without, the backend goes on telling them of every write.
 - **Observability.** `observe(backend, { onOperation, slowThresholdMs, onSlowQuery })` times every
   operation. `onScan` on the SQL backends reports queries answered by filtering rows in memory: the
   ones to index or rewrite.
