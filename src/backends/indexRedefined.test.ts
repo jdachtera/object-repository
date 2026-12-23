@@ -683,6 +683,17 @@ describe("migrations", () => {
     return [await outcome(items.create({ uuid: "a", email: "x" })), await outcome(items.create({ uuid: "b", email: "x" }))];
   });
 
+  onEveryEngine(engines, "drop a field together with the unique index it is one of the fields of", async (backend) => {
+    // (MySQL takes the column out of an index and leaves the rest of it: "org" alone, which both records have.)
+    const { items: old } = await start(backend, fields, [{ name: "key", fields: ["org", "n"], unique: true }]);
+    await seed(old);
+    const { n: _n, ...left } = fields;
+    const { orm, items } = await start(backend, left);
+    const { applied } = await orm.migrate([{ name: "0001", up: (m) => m.dropField(MODEL, "n") }], { applyContracts: true });
+    const next = [await outcome(items.create({ uuid: "a", email: "x", org: "o" })), await outcome(items.create({ uuid: "b", email: "y", org: "o" }))];
+    return { applied, next, stored: await items.all().count() };
+  });
+
   // What isn't a column is a value in JSON to a SQL store: an index over the field that isn't there meanwhile was
   // built over that, under the declared one's name, and stayed.
   const again: Record<string, { index: IndexDecl; up: Array<(m: MigrationBuilder) => void> }> = {

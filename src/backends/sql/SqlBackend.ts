@@ -693,7 +693,8 @@ export class SqlBackend
    * (`mysqlIndexColumns`). So the DROP COLUMN or RENAME COLUMN becomes one ALTER that also drops each
    * index such a part of which reads the column — as Postgres drops an index over a dropped column — and,
    * for a rename, adds it back over the new name. One statement, so a crash can't leave it half done.
-   * (An index over the column with no functional part is left for MySQL to adjust.)
+   * An index with no such part MySQL adjusts by itself, but for a unique one a column is dropped from: that would go
+   * on over the columns left, and refuse the records that differ in the dropped one alone. It is dropped too.
    */
   private async withoutFunctionalDependents(
     op: Extract<MigrationOp, { kind: "dropField" | "renameField" }>,
@@ -705,7 +706,10 @@ export class SqlBackend
     );
     if (!statements.some((statement) => statement.sql === ddl)) return statements;
     const quoted = this.dialect.column(column);
-    const dependents = [...(await this.mysqlIndexes(op.model))].filter(([, index]) => index.parts.some((part) => part.expr?.includes(quoted)));
+    const narrowed = (index: MySqlIndex) => op.kind === "dropField" && index.unique && index.parts.some((part) => part.name === column);
+    const dependents = [...(await this.mysqlIndexes(op.model))].filter(
+      ([, index]) => narrowed(index) || index.parts.some((part) => part.expr?.includes(quoted))
+    );
     if (!dependents.length) return statements;
     const change =
       op.kind === "dropField"
