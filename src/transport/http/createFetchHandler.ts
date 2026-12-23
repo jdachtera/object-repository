@@ -2,6 +2,7 @@ import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import type { WireRequest } from "../../core/Transport.ts";
 import { SCHEMA_HEADER, type TransportAdapter } from "../../core/Transport.ts";
+import { answer, CHANGES, INTERNAL, subscribeSafely, tell } from "../answer.ts";
 
 export interface FetchHandlerOptions {
   /**
@@ -37,7 +38,7 @@ export function createFetchHandler(adapter: TransportAdapter, options: FetchHand
   const changesPath = options.changesPath ?? "/changes";
   const maxBodyBytes = options.maxBodyBytes ?? 1024 * 1024;
 
-  return async (request) => {
+  const serve = async (request: Request): Promise<Response> => {
     const path = new URL(request.url).pathname;
 
     if (request.method === "POST" && path === rpcPath) {
@@ -57,13 +58,8 @@ export function createFetchHandler(adapter: TransportAdapter, options: FetchHand
       } catch {
         return json(400, { ok: false, error: { code: "BAD_REQUEST", message: "The request body is not valid JSON." } });
       }
-      try {
-        return json(200, await adapter.handle(request_, ctx));
-      } catch {
-        // An adapter answers failures as wire errors; a throw is unexpected, and its text (a stack, a
-        // driver's message) is not the client's to see.
-        return json(500, { ok: false, error: { code: "INTERNAL", message: "The request could not be handled." } });
-      }
+      const { status, text } = await answer(adapter, request_, ctx);
+      return jsonText(status, text);
     }
 
     if (request.method === "GET" && path === changesPath) {
@@ -79,7 +75,7 @@ export function createFetchHandler(adapter: TransportAdapter, options: FetchHand
       }
       const refusal = adapter.admitSubscriber?.(schemaHeader(request)) ?? null;
       if (refusal) return json(409, { ok: false, error: refusal });
-      return new Response(changeStream(adapter.subscribe.bind(adapter), ctx, request), {
+      return new Response(changeStream(adapter, ctx, request), {
         status: 200,
         headers: { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" }
       });
@@ -87,6 +83,11 @@ export function createFetchHandler(adapter: TransportAdapter, options: FetchHand
 
     return new Response(null, { status: 404 });
   };
+  return (request) =>
+    serve(request).catch((error) => {
+      tell(adapter, error, CHANGES, SYSTEM_CONTEXT);
+      return json(500, { ok: false, error: INTERNAL });
+    });
 }
 
 /**
@@ -94,11 +95,7 @@ export function createFetchHandler(adapter: TransportAdapter, options: FetchHand
  * event. The subscription ends when the client goes (the response body is cancelled, or the request's
  * signal aborts, whichever the runtime reports).
  */
-function changeStream(
-  subscribe: NonNullable<TransportAdapter["subscribe"]>,
-  ctx: Context,
-  request: Request
-): ReadableStream<Uint8Array> {
+function changeStream(adapter: TransportAdapter, ctx: Context, request: Request): ReadableStream<Uint8Array> {
   // The stream holds the Request, not just its signal: in undici a Request's signal follows the
   // caller's through a weak reference, so a Request collected mid-stream stops reporting the abort.
   let held: Request | null = request;
@@ -126,7 +123,8 @@ function changeStream(
           stop(); // the stream is already closed: the client is gone
         }
       };
-      const subscription = subscribe(
+      const subscription = subscribeSafely(
+        adapter,
         (event, id) => {
           const frame = `${id ? `id: ${id}\n` : ""}data: ${JSON.stringify(event)}\n\n`;
           if (open) send(frame);
@@ -134,7 +132,7 @@ function changeStream(
         },
         ctx,
         request.headers.get("last-event-id") || undefined
-      );
+      )!;
       unsubscribe = subscription;
       send(subscription.resumed ? ":resumed\n\n" : ":ok\n\n");
       for (const frame of frames) send(frame);
@@ -196,7 +194,11 @@ function schemaHeader(request: Request): WireRequest["schema"] {
 }
 
 function json(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  return jsonText(status, JSON.stringify(body));
+}
+
+function jsonText(status: number, text: string): Response {
+  return new Response(text, { status, headers: { "content-type": "application/json" } });
 }
 
 function unauthorized(): Response {

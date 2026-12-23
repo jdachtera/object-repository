@@ -107,6 +107,11 @@ export interface TransportAdapter {
    * refused on requests must not keep receiving them as events.
    */
   admitSubscriber?(schema: SchemaAdvertisement | undefined): WireError | null;
+  /**
+   * Told of what went wrong in the host rather than in `handle`: an answer or an event that can't be written as
+   * JSON, say. The client gets an answer without the error's text; the adapters here pass it to their `onError`.
+   */
+  report?(error: unknown, request: WireRequest, ctx: Context): void;
 }
 
 /** The header an HTTP change-feed request carries the client's schema advertisement in (JSON). */

@@ -1,6 +1,7 @@
 import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import type { TransportAdapter, WireError, WireRequest } from "../../core/Transport.ts";
+import { CHANGES, INTERNAL, subscribeSafely, tell } from "../answer.ts";
 import { errorFrame, eventFrame, replyToFrame, subscribeMessage, subscribedFrame } from "./frames.ts";
 
 /** Minimal `ws`-style socket/server surfaces, so this stays free of a runtime `ws` dependency. */
@@ -72,23 +73,33 @@ export function attachWebSocketServer(
         unsubscribe?.();
         unsubscribe = null;
       }
-      if (!unsubscribe && adapter.subscribe) {
-        const subscription = adapter.subscribe(
+      if (!unsubscribe) {
+        const subscription = subscribeSafely(
+          adapter,
           (event: unknown, id?: string) => {
             socket.send(eventFrame(event, id));
           },
           resolved,
           resume
         );
-        resumed = !!subscription.resumed;
+        resumed = !!subscription?.resumed;
         unsubscribe = subscription;
       }
       return null;
     };
+    /** `admit`, whatever goes wrong in it answered as an error: thrown here, it would end the process. */
+    const tryAdmit: typeof admit = (schema, resolved, resume) => {
+      try {
+        return admit(schema, resolved, resume);
+      } catch (error) {
+        tell(adapter, error, CHANGES, resolved);
+        return INTERNAL;
+      }
+    };
     const receive = (data: string, resolved: Context): void => {
       const subscribe = subscribeMessage(data);
       if (subscribe) {
-        const error = admit(subscribe.schema, resolved, subscribe.resume);
+        const error = tryAdmit(subscribe.schema, resolved, subscribe.resume);
         socket.send(error ? errorFrame(error) : subscribedFrame(!!subscribe.resume && resumed));
         return;
       }
@@ -111,7 +122,7 @@ export function attachWebSocketServer(
       .then((resolved) => {
         if (closed) return; // gone during authentication: subscribing now would leak the subscription
         ctx = resolved;
-        admit(undefined, resolved);
+        if (tryAdmit(undefined, resolved) === INTERNAL) return socket.close();
         for (const data of early.splice(0)) receive(data, resolved);
       })
       .catch(() => socket.close());

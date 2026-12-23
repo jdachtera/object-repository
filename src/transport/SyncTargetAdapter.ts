@@ -246,15 +246,19 @@ export class SyncTargetAdapter implements TransportAdapter {
     } catch (error) {
       if (error instanceof ValidationError || error instanceof PolicyError) return errorResponse(error);
       // Anything else (a store or driver error) can name tables, columns or hosts: keep it server-side.
-      try {
-        this.onError?.(error, request, ctx);
-      } catch {
-        // a logging hook must not change the answer
-      }
+      this.report(error, request, ctx);
       return fail("SYNC_ERROR", "An internal error occurred.");
     }
   }
 
+  /** Hand an error to `onError`: its own, and what goes wrong in the host (`TransportAdapter.report`). */
+  report(error: unknown, request: WireRequest, ctx: Context): void {
+    try {
+      this.onError?.(error, request, ctx);
+    } catch {
+      // a logging hook must not change the answer
+    }
+  }
 
   private hidden(model: string, ctx: Context): ReadonlySet<string> | null {
     const names = this.policy?.hide?.(model, ctx);

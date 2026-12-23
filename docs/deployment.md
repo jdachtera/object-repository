@@ -106,7 +106,10 @@ is refused there (`FORBIDDEN`). `maxRows` refuses a result
 larger than it (`TOO_MANY_ROWS`) instead of serving a whole table to one request: clients page with
 `page()` or `limit`. A read that says how many records it takes, in no order of its own (a `slice`,
 records by uuid, the pages of `nearest()`), the client asks for in smaller parts when it was refused.
-`maxBodyBytes` bounds a request body.
+`maxBodyBytes` bounds a request body. A request nested deeper than 1,000 levels is refused by every host
+(`INVALID_REQUEST`), since a value nested that deep can't be stored, compared and sent back everywhere. Of a
+filter that is some five hundred conditions chained one by one with `or(or(a, b), c)`; `or(a, b, c)` takes two
+levels however many there are.
 
 ## Patches
 
@@ -149,7 +152,9 @@ A refusal reaches the client with its code and details, as a typed error (`Valid
 `UniqueConstraintError`, `PolicyError`, `ScanLimitError`; others as `RemoteError` with the code). Anything else — a
 driver error, a bug — reaches it as `BACKEND_ERROR: An internal error occurred.` (`COMMAND_ERROR` from a
 command, `SYNC_ERROR` from the sync adapter), so table names, hosts and stack traces stay on the server;
-log them through `onError`, on `BackendAdapter` and `SyncTargetAdapter` alike.
+log them through `onError`, on `BackendAdapter` and `SyncTargetAdapter` alike. An answer that can't be written as
+JSON (a command that returns a bigint) is `INTERNAL: The request could not be handled.` to the client, and goes
+to `onError` too, as does a change event that can't: the subscriber goes without it.
 
 ## Schema changes
 

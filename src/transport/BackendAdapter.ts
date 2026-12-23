@@ -90,7 +90,8 @@ export interface BackendAdapterOptions {
   schema?: SchemaVersioning;
   /**
    * Called with every error a request fails with that the client is told only "An internal error
-   * occurred" about (a store or driver error, a bug), so the server can log it. Refusals the client is
+   * occurred" about (a store or driver error, a bug), and with what the host can't send (an answer or a change
+   * event with a bigint in it), so the server can log it. Refusals the client is
    * told about in full (validation, unique keys, the access policy, schema checks) don't come here.
    */
   onError?: (error: unknown, request: WireRequest, ctx: Context) => void;
@@ -554,7 +555,8 @@ export class BackendAdapter implements TransportAdapter {
     return safeError(code, error, (internal) => this.report(internal, request, ctx));
   }
 
-  private report(error: unknown, request: WireRequest, ctx: Context): void {
+  /** Hand an error to `onError`: its own, and what goes wrong in the host (`TransportAdapter.report`). */
+  report(error: unknown, request: WireRequest, ctx: Context): void {
     try {
       this.onError?.(error, request, ctx);
     } catch {

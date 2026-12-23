@@ -2,7 +2,8 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import type { WireRequest } from "../../core/Transport.ts";
-import { SCHEMA_HEADER, type TransportAdapter } from "../../core/Transport.ts";
+import { SCHEMA_HEADER, type TransportAdapter, type WireError } from "../../core/Transport.ts";
+import { answer, CHANGES, INTERNAL, subscribeSafely, tell } from "../answer.ts";
 
 export interface HttpServerOptions {
   /**
@@ -42,8 +43,7 @@ export function createRequestListener(
         if (size > maxBodyBytes) {
           // Stop buffering and reject before the process runs out of memory.
           aborted = true;
-          res.writeHead(413, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ok: false, error: { code: "PAYLOAD_TOO_LARGE", message: `Body exceeds ${maxBodyBytes} bytes.` } }));
+          refuse(res, 413, { code: "PAYLOAD_TOO_LARGE", message: `Body exceeds ${maxBodyBytes} bytes.` });
           req.destroy();
           return;
         }
@@ -59,7 +59,8 @@ export function createRequestListener(
           .then(
             (ctx) => handleRpc(adapter, Buffer.concat(chunks).toString("utf8"), ctx, res),
             () => unauthorized(res)
-          );
+          )
+          .catch((error) => failed(adapter, error, res));
       });
       // A mid-request socket error would otherwise emit an unhandled 'error' event on the stream.
       req.on("error", () => {
@@ -71,33 +72,22 @@ export function createRequestListener(
     if (req.method === "GET" && req.url === changesPath) {
       // A pull/push-only adapter (e.g. a SyncTarget) has no change feed — there's nothing to stream.
       if (!adapter.subscribe) {
-        res.writeHead(501, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: { code: "NO_CHANGE_FEED", message: "This endpoint has no change stream." } }));
+        refuse(res, 501, { code: "NO_CHANGE_FEED", message: "This endpoint has no change stream." });
         return;
       }
-      const subscribe = adapter.subscribe.bind(adapter);
       void Promise.resolve()
         .then(() => contextFor(req))
         .then(
           (ctx) => {
             if (req.destroyed) return; // the client left while being authenticated: nothing to stream
             const refusal = adapter.admitSubscriber?.(schemaHeader(req)) ?? null;
-            if (refusal) {
-              res.writeHead(409, { "content-type": "application/json" });
-              res.end(JSON.stringify({ ok: false, error: refusal }));
-              return;
-            }
-            res.writeHead(200, {
-              "content-type": "text/event-stream",
-              "cache-control": "no-cache",
-              connection: "keep-alive"
-            });
-            // Comment frame so the client knows the stream is open: `:resumed` when it continues the
-            // subscription whose last event the client names (`Last-Event-ID`), with nothing missed.
+            if (refusal) return refuse(res, 409, refusal);
             const lastId = req.headers["last-event-id"];
             const frames: string[] = [];
             let open = false;
-            const unsubscribe = subscribe(
+            // Before the head: a feed that fails to open is answered as any failure is.
+            const unsubscribe = subscribeSafely(
+              adapter,
               (event, id) => {
                 const frame = `${id ? `id: ${id}\n` : ""}data: ${JSON.stringify(event)}\n\n`;
                 if (open) res.write(frame);
@@ -105,14 +95,22 @@ export function createRequestListener(
               },
               ctx,
               typeof lastId === "string" && lastId ? lastId : undefined
-            );
+            )!;
+            req.on("close", unsubscribe);
+            res.writeHead(200, {
+              "content-type": "text/event-stream",
+              "cache-control": "no-cache",
+              connection: "keep-alive"
+            });
+            // Comment frame so the client knows the stream is open: `:resumed` when it continues the
+            // subscription whose last event the client names (`Last-Event-ID`), with nothing missed.
             res.write(unsubscribe.resumed ? ":resumed\n\n" : ":ok\n\n");
             for (const frame of frames) res.write(frame);
             open = true;
-            req.on("close", unsubscribe);
           },
           () => unauthorized(res)
-        );
+        )
+        .catch((error) => failed(adapter, error, res));
       return;
     }
 
@@ -133,9 +131,20 @@ function schemaHeader(req: IncomingMessage): WireRequest["schema"] {
   }
 }
 
+function refuse(res: ServerResponse, status: number, error: WireError): void {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify({ ok: false, error }));
+}
+
 function unauthorized(res: ServerResponse): void {
-  res.writeHead(401, { "content-type": "application/json" });
-  res.end(JSON.stringify({ ok: false, error: { code: "UNAUTHORIZED", message: "The request could not be authenticated." } }));
+  refuse(res, 401, { code: "UNAUTHORIZED", message: "The request could not be authenticated." });
+}
+
+/** The end of every request's promise chain: a rejection nobody handles ends the process. */
+function failed(adapter: TransportAdapter, error: unknown, res: ServerResponse): void {
+  tell(adapter, error, CHANGES, SYSTEM_CONTEXT);
+  if (res.headersSent) res.destroy();
+  else refuse(res, 500, INTERNAL);
 }
 
 async function handleRpc(
@@ -148,18 +157,10 @@ async function handleRpc(
   try {
     request = JSON.parse(body) as WireRequest;
   } catch {
-    res.writeHead(400, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: false, error: { code: "BAD_REQUEST", message: "The request body is not valid JSON." } }));
+    refuse(res, 400, { code: "BAD_REQUEST", message: "The request body is not valid JSON." });
     return;
   }
-  try {
-    const response = await adapter.handle(request, ctx);
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify(response));
-  } catch {
-    // An adapter answers failures as wire errors; a throw is unexpected, and its text (a stack, a
-    // driver's message) is not the client's to see.
-    res.writeHead(500, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: false, error: { code: "INTERNAL", message: "The request could not be handled." } }));
-  }
+  const { status, text } = await answer(adapter, request, ctx);
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(text);
 }

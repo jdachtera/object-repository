@@ -4,6 +4,7 @@ import type { TransportAdapter, WireError } from "../../core/Transport.ts";
 import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import { generateUuid } from "../../core/uuid.ts";
+import { CHANGES, INTERNAL, subscribeSafely, tell } from "../answer.ts";
 import { errorFrame, eventFrame, replyToFrame, subscribeMessage, subscribedFrame } from "./frames.ts";
 
 /**
@@ -91,7 +92,7 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
     private readonly adapter: TransportAdapter,
     private readonly options: DurableObjectSocketHostOptions = {}
   ) {
-    for (const socket of state.getWebSockets()) this.ensureFeed(socket);
+    for (const socket of state.getWebSockets()) this.tryFeed(socket);
   }
 
   /** Handle the Durable Object's `fetch`: authenticate, accept a hibernatable socket, answer 101. */
@@ -119,7 +120,7 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
   accept(socket: S, ctx: Context): void {
     this.state.acceptWebSocket(socket);
     socket.serializeAttachment({ host: "object-repository", id: generateUuid(), ctx } satisfies Attachment);
-    this.ensureFeed(socket);
+    this.tryFeed(socket);
   }
 
   /** Forward of the Durable Object's `webSocketMessage`. Never rejects. */
@@ -130,6 +131,15 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
       this.safeClose(socket, 1008, "Unknown connection.");
       return;
     }
+    try {
+      await this.receive(socket, attachment, message);
+    } catch (error) {
+      tell(this.adapter, error, CHANGES, attachment.ctx);
+      this.trySend(socket, errorFrame(INTERNAL));
+    }
+  }
+
+  private async receive(socket: S, attachment: Attachment, message: string | ArrayBuffer): Promise<void> {
     const data = typeof message === "string" ? message : new TextDecoder().decode(message);
     const subscribe = subscribeMessage(data);
     if (subscribe) {
@@ -153,14 +163,9 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
       this.trySend(socket, subscribedFrame(this.ensureFeed(socket, subscribe.resume)));
       return;
     }
-    this.ensureFeed(socket);
-    try {
-      const reply = await replyToFrame(this.adapter, data, attachment.ctx);
-      if (reply !== null) socket.send(reply);
-    } catch {
-      // A structurally invalid request or a send on a socket that closed meanwhile: drop it, as the
-      // `ws` host does, rather than fail the Durable Object's event handler.
-    }
+    this.tryFeed(socket);
+    const reply = await replyToFrame(this.adapter, data, attachment.ctx);
+    if (reply !== null) this.trySend(socket, reply); // dropped where the socket closed meanwhile
   }
 
   /** Forward of the Durable Object's `webSocketClose`. */
@@ -204,14 +209,23 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
     return this.adapter.admitSubscriber?.(schema) ?? null;
   }
 
+  /** `ensureFeed` where nobody asked for the feed: one socket whose feed fails must not cost the others theirs on a wake. */
+  private tryFeed(socket: S): void {
+    try {
+      this.ensureFeed(socket);
+    } catch (error) {
+      tell(this.adapter, error, CHANGES, this.attachmentOf(socket)?.ctx ?? SYSTEM_CONTEXT);
+    }
+  }
+
   /** Open the socket's feed if it has none; resolves whether it resumed the subscription `resume` names. */
   private ensureFeed(socket: S, resume?: string): boolean {
     const attachment = this.attachmentOf(socket);
     if (!attachment || this.feeds.has(attachment.id)) return false;
     if (this.refusal(attachment.schema)) return false; // not admitted (yet): a `subscribe` frame may admit it
-    if (!this.adapter.subscribe) return false;
     const { id } = attachment;
-    const subscription = this.adapter.subscribe(
+    const subscription = subscribeSafely(
+      this.adapter,
       (event: unknown, eventId?: string) => {
         // A failed send means the socket is gone without a close event reaching us yet; stop feeding it.
         if (!this.trySend(socket, eventFrame(event, eventId))) this.unsubscribe(id);
@@ -219,6 +233,7 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
       attachment.ctx,
       resume
     );
+    if (!subscription) return false;
     this.feeds.set(id, subscription);
     return !!subscription.resumed;
   }
