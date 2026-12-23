@@ -968,14 +968,21 @@ export class MongoBackend
     migrating = false
   ): Promise<void> {
     const planned = indexes.filter((index) => !index.vector).map((index) => ({ index, ...this.planIndex(model, index, types) }));
+    // A collection takes one text index: the first declared. Asked for all at once, it would be whichever came first.
+    const [, ...unbuilt] = planned.filter(({ index }) => index.text).map(({ index }) => index);
     const collection = this.db.collection(model);
     let existing = listed;
     if (!migrating) this.textIndexes.delete(model);
     const serves = (index: IndexSpec) => void (index.text && this.textIndexes.set(model, index.name));
+    const covers = (index: IndexSpec, { weights }: ListedIndex) =>
+      weights !== undefined && sameValue(Object.keys(weights).sort(), index.fields.map((field) => field.path).sort());
+    const portable = (index: IndexSpec, why: string) =>
+      `The text index "${index.name}" on "${model}" isn't built: Mongo keeps one text index to a collection, and ${why}. ` +
+      `Writes go on, and a search through "${index.name}" reads the records.`;
     // Every request is issued before the first is awaited: they're independent, and deferring the
     // later ones behind each other would make provisioning observably incomplete mid-flight.
     await Promise.all(
-      planned.map(({ index, keys, options }) =>
+      planned.filter(({ index }) => !unbuilt.includes(index)).map(({ index, keys, options }) =>
         collection.createIndex(keys, options).then(async () => {
           serves(index);
           // One that a process left which died while it replaced the plain index: this one is there now.
@@ -987,8 +994,7 @@ export class MongoBackend
           existing ??= this.listIndexes(model);
           const found = (await existing).find((candidate) => candidate.name === index.name);
           // Whatever else is said of it below, the text index that is there answers where it covers the same fields.
-          const covers = ({ weights }: ListedIndex) => weights && sameValue(Object.keys(weights).sort(), index.fields.map((field) => field.path).sort());
-          if (index.text && (migrating ? found && covers(found) : (await existing).some(covers))) serves(index);
+          if (index.text && (migrating ? found && covers(index, found) : (await existing).some((there) => covers(index, there)))) serves(index);
           const sameKey = sameValue(found?.key, keys);
           const filter = options.partialFilterExpression as Record<string, unknown> | undefined;
           const sameFilter = sameValue(found?.partialFilterExpression ?? null, filter ?? null);
@@ -1007,6 +1013,12 @@ export class MongoBackend
           if (!found) {
             // The same index under another name, or a driver view that lists none: Mongo says which.
             if (index.unique || migrating) throw error;
+            const other = index.text && (await existing).find(({ weights }) => weights);
+            if (other && !covers(index, other)) {
+              const instead = `m.dropIndex(${JSON.stringify(model)}, ${JSON.stringify(other.name)}); m.addIndex(${JSON.stringify(model)}, ${JSON.stringify(index)});`;
+              notices.push(`${portable(index, `"${other.name}" is there already`)} The migration to write to have it instead: ${instead}`);
+              return;
+            }
             notices.push(`The index "${index.name}" on "${model}" can't be built as declared: ${errorMessage(error)}. Writes go on.`);
             return;
           }
@@ -1019,7 +1031,7 @@ export class MongoBackend
             `m.addIndex(${JSON.stringify(model)}, ${JSON.stringify(index)});`;
           const sameText =
             index.text &&
-            covers(found) &&
+            covers(index, found) &&
             (found.default_language ?? "english") === (index.language ?? "english");
           if (sameText) {
             // As 3.0.0-rc.9 and earlier built it, which is as good unless the records have the field it reads.
@@ -1071,6 +1083,12 @@ export class MongoBackend
         })
       )
     );
+    for (const index of unbuilt) {
+      existing ??= this.listIndexes(model);
+      // One that is there, for an earlier release or deploy built it, keeps the first from being built, and serves.
+      if (!this.textIndexes.has(model) && (await existing).some((there) => covers(index, there))) serves(index);
+      else if (this.textIndexes.get(model) !== index.name) notices.push(portable(index, "another is declared before it"));
+    }
   }
 
   /**
