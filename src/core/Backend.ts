@@ -78,7 +78,8 @@ export interface Backend<_T = JsonObject> {
    * callback throws, and how a migration drops a page that failed half-queued. Without it, the next
    * `persist()` — anyone's — commits what was rolled back. So `RepositoryManager.transaction()`,
    * `migrate()` and `rollback()` refuse such a backend rather than leave it to chance. A decorator that
-   * forwards writes to an inner backend must forward this too.
+   * forwards writes to an inner backend must forward this too, unless it queues them itself and hands them on only in
+   * the step that flushes them (`PolicyBackend`): what is queued there then is someone else's.
    *
    * Optional in the type only so that a backend that never runs those (a read model, a test double)
    * needn't implement it.
@@ -258,6 +259,12 @@ export interface SchemaAwareBackend {
    * store it has no model layout for can register the rest unchanged rather than lose them.
    */
   registeredIndexes?(model: string): IndexSpec[] | undefined;
+  /**
+   * The registered model that a read of `model` would read: `model` itself, or another one that the store takes it for
+   * (SQLite and, on some systems, MySQL compare the names of tables without case; Postgres cuts one to 63 bytes).
+   * `undefined` for none.
+   */
+  registeredAs?(model: string): string | undefined;
 }
 
 /**
@@ -689,6 +696,29 @@ export interface RewritingBackend {
   readonly rewritesPerPersist?: number | undefined;
   /** Set where a persist writes its rewrites in a step of their own (Mongo): they stay when the rest of it is refused. */
   readonly rewritesApart?: boolean;
+}
+
+/**
+ * Optional capability: hold a `persist()` to a record that was read before it. A `PolicyBackend` asks its rules about the
+ * record a write replaces, and has the store look at it again as it writes.
+ */
+export interface CheckingBackend {
+  /**
+   * Queue a look at the record `uuid` for the next `persist()`, which hands `check` the record as it is stored (`undefined`:
+   * there is none) before anything of that persist is written, and lets no other client's write of the record in between that
+   * and its own. What `check` throws fails the persist, which stores nothing. It is synchronous, and is called again
+   * where the store has to start over. `discardPending`, `takePending` and `restorePending` cover it as they do the writes.
+   *
+   * It may bring a record that the persist saves with `dirty` up to the one it is handed, in place, in the other fields:
+   * so a store that writes them takes them from the record it was given to save, after its checks, and a layer that
+   * passes this on passes on the records themselves.
+   */
+  queueCheck(model: string, uuid: Uuid, check: (stored: JsonObject | undefined) => void, ctx: Context): void;
+}
+
+/** Narrow a backend to the checking interface. */
+export function isChecking(backend: object): backend is CheckingBackend {
+  return typeof (backend as Partial<CheckingBackend>).queueCheck === "function";
 }
 
 /** Narrow a backend to the rewriting interface. */

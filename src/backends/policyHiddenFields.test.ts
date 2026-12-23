@@ -253,17 +253,22 @@ describe("a record saved under another spelling of its uuid", () => {
   }
   const [id, capitals] = ["507f1f77bcf86cd799439011", "507F1F77BCF86CD799439011"];
 
-  it("is refused where that would take the hidden values from it, and only there", async () => {
+  it("keeps the hidden values, among others that are saved with it", async () => {
     const inner = new Store();
     const backend = new PolicyBackend(inner, policy);
     backend.save("User", { uuid: id, name: "Ada", email: "ada@x", passwordHash: "h1" }, admin);
     await backend.persist(admin);
-    backend.save("User", { uuid: capitals, name: "Eve" }, guest);
-    await expect(backend.persist(guest)).rejects.toBeInstanceOf(PolicyError);
-    expect(await inner.query(plan(), admin)).toEqual([{ uuid: id, name: "Ada", email: "ada@x", passwordHash: "h1" }]);
+    let reads = 0;
+    const query = inner.query.bind(inner);
+    inner.query = (asked, ctx) => (reads++, query(asked, ctx));
+    for (let i = 0; i < 100; i++) backend.save("User", { uuid: `new ${i}`, name: "New" }, guest);
+    backend.save("User", { uuid: capitals, name: "Ada L." }, guest);
+    await backend.persist(guest);
+    expect(reads).toBeLessThan(20); // of which record it names, not one for each uuid
+    const stored = await query(plan(eq("name", "Ada L.").serialize()), admin);
+    expect(stored).toEqual([{ uuid: id, name: "Ada L.", email: "ada@x", passwordHash: "h1" }]);
 
-    backend.save("User", { uuid: capitals, name: "Ada L.", email: "ada@x", passwordHash: "h1" }, admin);
-    await backend.persist(admin);
+    for (let i = 0; i < 100; i++) backend.remove("User", { uuid: `new ${i}` }, guest);
     backend.remove("User", { uuid: capitals }, guest);
     await backend.persist(guest);
     expect(await inner.query(plan(), admin)).toEqual([]);

@@ -12,6 +12,7 @@ import { hasField, LoggedRecord, loggedRecords, recordKey, restamped } from "../
 import { answerRefused } from "../sync/refusedPush.ts";
 import type { AccessPolicy } from "../backends/decorators/PolicyBackend.ts";
 import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
+import { hiddenNames, mayWrite, readRule } from "../backends/util/ruleAnswers.ts";
 import { ValidationError } from "../properties/schema.ts";
 import { errorResponse, type ModelSource } from "./BackendAdapter.ts";
 import { DEFAULT_MAX_RESULT_BYTES, fitting } from "./resultSize.ts";
@@ -282,8 +283,8 @@ export class SyncTargetAdapter implements TransportAdapter {
 
   /** The fields hidden from `ctx`, both halves of one being renamed, whose copy stays in the log once that is done. */
   private hidden(model: string, ctx: Context): ReadonlySet<string> | null {
-    const names = this.policy?.hide?.(model, ctx);
-    if (!names || names.length === 0) return null;
+    const names = this.policy && hiddenNames(this.policy, model, ctx);
+    if (!names) return null;
     const hidden = new Set(names);
     for (const [name, property] of Object.entries(this.models?.repository(model)?.properties ?? {})) {
       const renamed = (property as AnyProperty & { mirrors?: string }).mirrors;
@@ -300,7 +301,7 @@ export class SyncTargetAdapter implements TransportAdapter {
 
   /** Whether `ctx` may see `record` of `model` under the read policy. */
   private visible(model: string, record: JsonObject | undefined, ctx: Context): boolean {
-    const filter = this.policy?.read?.(model, ctx) ?? null;
+    const filter = this.policy && readRule(this.policy, model, ctx);
     if (!filter) return true;
     if (record === undefined) return false;
     const mirrors = this.mirrors(model);
@@ -309,7 +310,7 @@ export class SyncTargetAdapter implements TransportAdapter {
 
   /** Whether `ctx` may write `record` of `model` under the write policy. */
   private writable(model: string, record: JsonObject, ctx: Context): boolean {
-    return !this.policy?.write || this.policy.write(model, authoritative(record, this.mirrors(model)), ctx);
+    return !this.policy || mayWrite(this.policy, model, authoritative(record, this.mirrors(model)), ctx);
   }
 
   /** A change as `ctx` may see it, or `null` when it may not see it at all. */

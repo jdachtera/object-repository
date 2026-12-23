@@ -19,3 +19,9 @@ export async function flushAlone(backend: Backend, queue: () => void, ctx: Conte
     if (others !== undefined) backend.restorePending!(others);
   }
 }
+
+/**
+ * The layers with a write queue of their own, whose flush leaves alone what others have queued on the store beneath
+ * (`PolicyBackend`). Whatever writes through another layer writes to the queue of what is beneath that.
+ */
+export const keepsQueue = new WeakSet<object>();

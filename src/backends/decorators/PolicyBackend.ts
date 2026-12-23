@@ -5,6 +5,7 @@ import type {
   Backend,
   ChangeEvent,
   ChangeListener,
+  CheckingBackend,
   CountingBackend,
   FieldSpec,
   IndexSpec,
@@ -22,12 +23,18 @@ import type {
   UnmetRemoval,
   Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
-import { isAggregating, isCounting, isMultiPatching, isRawQueryable, isSchemaAware, isTextSearching, isVectorSearching, isWindowing } from "../../core/Backend.ts";
+import {
+  isAggregating, isChecking, isCounting, isMultiPatching, isRawQueryable, isSchemaAware, isTextSearching, isVectorSearching, isWindowing
+} from "../../core/Backend.ts";
 import { passOn, type FieldHiding } from "./passOn.ts";
-import { applyPatch } from "../../repository/patch.ts";
+import { applyPatch, sameValue } from "../../repository/patch.ts";
 import { applyDerived, compactName, derivedFields, isDerivedName, wordListName, type DerivedField } from "../../repository/derived.ts";
+import { flushAlone, keepsQueue } from "../util/flushAlone.ts";
+import { forgetFlush, keepingFlush } from "../util/keptFlush.ts";
 import { registeredIndexes } from "../util/registeredIndexes.ts";
+import { hiddenNames, mayWrite, readRule } from "../util/ruleAnswers.ts";
 import { unchanged } from "../util/unchanged.ts";
+import { UniqueConstraintError } from "../util/unique.ts";
 import { authoritative, substituteNode } from "../../repository/mirror.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
 import type { ExpressionNode, QueryPlan } from "../../core/QueryPlan.ts";
@@ -36,7 +43,7 @@ import { and, eq, inList } from "../../expressions/builders.ts";
 import { canonicalAggregate, canonicalFilter, canonicalOps, canonicalQuery, canonicalWindow, type Names } from "../../expressions/canonical.ts";
 import { parse } from "../../expressions/parse.ts";
 import { reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
-import { ObjectRepositoryError } from "../../core/errors.ts";
+import { ObjectRepositoryError, RemovalConditionError } from "../../core/errors.ts";
 import { copyStored } from "../../core/copy.ts";
 
 /** Thrown when a write is denied by the access policy. */
@@ -49,7 +56,7 @@ export class PolicyError extends ObjectRepositoryError {
 
 /** A write held until `persist`, when the row it replaces can be read and authorized. */
 interface PendingWrite {
-  kind: "save" | "remove";
+  kind: "save" | "remove" | "check";
   model: string;
   record: JsonObject;
   ctx: Context;
@@ -61,10 +68,43 @@ interface PendingWrite {
   /** A removal's condition (`Backend.remove`), forwarded with it. */
   where?: ExpressionNode;
   unmet?: UnmetRemoval;
+  /** What a policy above this one has queued to look at the record by (`CheckingBackend`). */
+  check?: (stored: JsonObject | undefined) => void;
+}
+
+/** A record a flush writes to, as it was judged; `undefined` where there is none. */
+interface Replaced {
+  model: string;
+  uuid: string;
+  as: JsonObject | undefined;
+  /** The writes to it, a save with the record that is queued for it. */
+  by: Array<{ change: PendingWrite; record?: JsonObject }>;
+}
+
+/** A flush's writes as the rules have let them through (`judge`). */
+interface Judged {
+  /** What goes to the inner backend, in the order it was queued. */
+  writes: PendingWrite[];
+  /** By key, the records these replace or remove, where a rule was asked about them. */
+  replaced: Map<string, Replaced>;
+  /** The keys of the saves that found no record, and may only insert one. */
+  inserted: string[];
+  /** The removals by key, for who hears of them (`removing`). */
+  removals: Map<string, { ctx: Context; row?: JsonObject }>;
+  /** Those of them that name no record: there is nothing to remove, which is told as if there had been. */
+  gone: PersistedChange[];
+}
+
+/** A record isn't as `policy` judged it any more when the store comes to write it. */
+class RecordMoved extends Error {
+  constructor(readonly policy: PolicyBackend, { model, uuid }: Replaced) {
+    super(`Record ${JSON.stringify(uuid)} of "${model}" changed as it was written.`);
+  }
 }
 
 /**
- * Per-context access rules (ARCHITECTURE.md §8).
+ * Per-context access rules (ARCHITECTURE.md §8). A rule answers at once: a promise from one, a `read` that answers
+ * neither a filter nor `null` (a missing `return`), or a `hide` that answers a string is an error, not a rule.
  *
  * `read` returns an expression AND-ed into every query for a model (row-level security via query
  * rewriting — the same mechanism as relation preprocessing). `write` authorizes a save/remove.
@@ -74,9 +114,11 @@ export interface AccessPolicy {
   /** Extra filter for reads of `model`; `null` means unrestricted. */
   read?(model: string, ctx: Context): Expression | null;
   /**
-   * Return false (or throw) to deny a write of `record` to `model`. A save is judged twice: as sent, and as
-   * the stored record it replaces. A removal names its record by uuid alone, so for one `record` is the
-   * stored record; removing a record that isn't there does nothing, and asks nothing.
+   * Return false (or throw) to deny a write of `record` to `model`. A save is judged as sent; and where it replaces a
+   * record, by that one too, and by what it makes of it: with the fields hidden from the caller, and with the stored
+   * values of those a save of some fields only (`Backend.save`'s `dirty`) doesn't name. A removal names its record by
+   * uuid alone, so for one `record` is the stored record; removing a record that isn't there does nothing, and asks
+   * nothing. Asked again where another write came in between.
    */
   write?(model: string, record: JsonObject, ctx: Context): boolean;
   /**
@@ -124,6 +166,8 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   /** Weak, so a server minting a context per request doesn't accumulate them. */
   private readonly contextKeys = new WeakMap<Context, number>();
   private nextContextKey = 0;
+  /** Those that listen here: the inner backend has nothing to tell of a removal that found no record. */
+  private readonly listeners = new Set<ChangeListener>();
   /** Per model, canonical field → the legacy field holding its value (open compatibility windows). */
   private readonly mirrors = new Map<string, Map<string, string>>();
 
@@ -132,6 +176,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     private readonly policy: AccessPolicy
   ) {
     this.capabilities = inner.capabilities;
+    keepsQueue.add(this);
     // A patch in the store, policed — only where the store can patch at all; else the Repository reads
     // and writes it back through `save`, as before.
     if (isMultiPatching(inner)) {
@@ -169,6 +214,9 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         this.pending.at(-1)!.unchanged = true;
       };
     }
+    if (isChecking(inner)) {
+      this.queueCheck = (model, uuid, check, ctx) => void this.pending.push({ kind: "check", model, record: { uuid }, ctx, check });
+    }
     // The store's own searches, with the read filter in the plan: never applied to finished hits, which
     // would leave fewer than asked for, or none.
     if (isTextSearching(inner)) {
@@ -203,6 +251,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   readonly textMatchesAny?: boolean;
   readonly migrationApplied?: MigrationObservingBackend["migrationApplied"];
   readonly resave?: NonNullable<Backend["resave"]>;
+  readonly queueCheck?: CheckingBackend["queueCheck"];
   readonly vectorSearch?: VectorSearchingBackend["vectorSearch"];
 
   /** Set when the wrapped store patches in place (`policedPatch`). */
@@ -292,8 +341,8 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
 
   private hidden(model: string, ctx: Context): ReadonlySet<string> | null {
     requireName(model);
-    const names = this.policy.hide?.(model, ctx);
-    if (!names || names.length === 0) return null;
+    const names = hiddenNames(this.policy, model, ctx);
+    if (!names) return null;
     const hidden = new Set(names);
     for (const [canonical, legacy] of this.mirrors.get(model) ?? []) {
       if (hidden.has(canonical) || hidden.has(legacy)) {
@@ -381,7 +430,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
    * the new one couldn't.
    */
   private readFilter(model: string, ctx: Context): Expression | null {
-    const filter = this.policy.read?.(model, ctx) ?? null;
+    const filter = readRule(this.policy, model, ctx);
     const mirrors = this.mirrors.get(model);
     if (!filter || !mirrors) return filter;
     return parse(substituteNode(filter.serialize(), mirrors));
@@ -437,14 +486,15 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     }
     const hidden = this.hidden(model, ctx);
     // What a portable index keeps of a hidden field: the context's own value was computed without that
-    // field, so it is dropped here and computed again once the hidden values are back (`keepHidden`).
+    // field, so it is dropped here and computed again once the hidden values are back (`merged`).
     const derived = (key: string) => isDerivedName(key) && !!hiddenIn(hidden, [key]);
     if (Object.keys(record).some(derived)) record = Object.fromEntries(Object.entries(record).filter(([key]) => !derived(key)));
     const written = hiddenIn(hidden, Object.keys(record));
-    if (dirty && hidden) {
-      // A store removes a field that is listed as changed and that the record doesn't hold.
+    if (dirty) {
+      // A store removes a field that is listed as changed and that the record doesn't hold. Listed by a path into it, a
+      // store may write a part of it by itself: the record holds the field whole, which is what the rules are asked about.
       dirty.forEach(requireName);
-      dirty = dirty.filter((path) => !hiddenIn(hidden, [path]));
+      dirty = [...new Set(dirty.map((path) => path.split(".")[0]!))].filter((name) => !hidden?.has(name));
     }
     if (written) throw new PolicyError(`Write to "${model}.${written}" denied for the current context.`);
     this.authorizeWrite(model, record, ctx);
@@ -488,33 +538,23 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
    * that claims to be its own. So the stored row behind each uuid must be one this context can see —
    * under the read filter — and may write. A row it can't see is refused, and nothing is forwarded
    * unless every write passes. A uuid that names no row is an insert, or a removal with nothing to do
-   * (two callers removing one record, say). As with any check before a write, a row another writer
-   * creates or changes between the two is written, or removed, as it was judged.
+   * (two callers removing one record, say).
+   *
+   * What was judged is what is written over: the inner backend looks at each row again as it writes (`queueCheck`), and
+   * a save that found none may only insert. A write of someone else's in between has all of it judged again, on the
+   * rows as they are then. (An inner backend without `queueCheck` writes over what came in between.)
    */
   async persist(ctx: Context): Promise<PersistResult> {
     const pending = this.taken();
-    const stored = await this.authorizeExisting(pending); // refused: the whole batch is dropped, none of it reaches the store
-    const removals = new Map<string, { ctx: Context; row?: JsonObject }>();
-    for (const change of pending) {
-      if (change.kind === "save") {
-        const record = this.keepHidden(change, stored);
-        // A later save of the same record in this batch keeps what this one wrote, not the stored row.
-        if (typeof record.uuid === "string") stored.set(`${change.model}\0${record.uuid}`, record);
-        if (change.unchanged) this.inner.resave!(change.model, record, change.ctx);
-        else this.inner.save(change.model, record, change.ctx, change.dirty, change.insert);
-      } else {
-        const key = `${change.model}\0${String(change.record.uuid)}`;
-        // (What is saved of the record beside it is written first, and stays if the removal's condition isn't met.)
-        removals.set(key, { ctx: change.ctx, row: stored.get(key) });
-        this.inner.remove(change.model, change.record, change.ctx, change.where, change.unmet);
-      }
-    }
-    for (const [key, removal] of removals) this.removing.set(key, removal);
     let result: PersistResult;
     try {
-      result = await this.inner.persist(ctx);
-    } finally {
-      for (const [key, removal] of removals) if (this.removing.get(key) === removal) this.removing.delete(key);
+      result = await this.write(pending, ctx);
+    } catch (error) {
+      if (!forgetFlush(error)) throw error;
+      // The store couldn't be opened, and has kept the writes for the next persist, which judges them anew.
+      this.pending = [...pending, ...this.pending];
+      const batch = new Set(pending);
+      throw keepingFlush(error, () => void (this.pending = this.pending.filter((change) => !batch.has(change))));
     }
     // The saves were written with their hidden values put back: hand the caller what it may see.
     const strip = (change: PersistedChange): PersistedChange => {
@@ -524,58 +564,233 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     return { saved: result.saved.map(strip), removed: result.removed.map(strip) };
   }
 
+  /** Judge `pending` and store it, all of it or nothing, until no other write has come in between. */
+  private async write(pending: readonly PendingWrite[], ctx: Context): Promise<PersistResult> {
+    let conflict: { error: UniqueConstraintError; inserted: string[] } | undefined;
+    for (let attempt = 1; ; attempt++) {
+      const stored = await this.authorizeExisting(pending);
+      // The uuid that was taken isn't one of a save that was to insert here for want of a record: the caller's own `create`,
+      // or another unique key.
+      if (conflict && !conflict.inserted.some((key) => stored.has(key))) throw conflict.error;
+      const judged = this.judge(pending, stored);
+      try {
+        return await this.forward(judged, ctx);
+      } catch (error) {
+        const beaten = error instanceof UniqueConstraintError && judged.inserted.length > 0;
+        if (!beaten && !(error instanceof RecordMoved && error.policy === this)) throw error;
+        if (attempt === PATCH_ATTEMPTS) throw new Error("persist: the records kept changing under it; try again.");
+        conflict = beaten ? { error, inserted: judged.inserted } : undefined;
+      }
+    }
+  }
+
   /**
-   * A save as it reaches the store: the fields hidden from its context (which `save` made sure it
-   * doesn't set) take their stored values, so writing back a record read without them keeps them.
+   * Queue the writes on the store beneath and flush them, all of them or none. The store's queue is everybody's: what others
+   * have on it stays there, neither stored for them nor told to this caller (`flushAlone`).
    */
-  private keepHidden(change: PendingWrite, stored: Map<string, JsonObject>): JsonObject {
-    const hidden = this.hidden(change.model, change.ctx);
-    const row = hidden && typeof change.record.uuid === "string" ? stored.get(`${change.model}\0${change.record.uuid}`) : undefined;
-    const recomputed = hidden ? this.derivedOf(change.model).filter((field) => hidden.has(field.name)) : [];
-    if (!hidden || (!row && !recomputed.length)) return change.record;
-    const record = { ...change.record };
-    if (row) for (const name of hidden) if (row[name] !== undefined) record[name] = row[name]!;
-    for (const field of recomputed) applyDerived(record, field);
+  private async forward({ writes, replaced, removals, gone }: Judged, ctx: Context): Promise<PersistResult> {
+    const { inner } = this;
+    const queue = () => {
+      if (isChecking(inner)) {
+        for (const each of replaced.values()) {
+          inner.queueCheck(each.model, each.uuid, (now) => {
+            if (!this.holds(each, now)) throw new RecordMoved(this, each);
+          }, ctx);
+        }
+      }
+      for (const { kind, model, record, ctx, unchanged, dirty, insert, where, unmet, check } of writes) {
+        if (kind === "check") {
+          const seen = (now: JsonObject | undefined) => now && this.strip(now, this.hidden(model, ctx));
+          (inner as Backend & CheckingBackend).queueCheck(model, String(record.uuid), (now) => check!(seen(now)), ctx);
+        } else if (kind === "remove") inner.remove(model, record, ctx, where, unmet);
+        else if (unchanged) inner.resave!(model, record, ctx);
+        else inner.save(model, record, ctx, dirty, insert);
+      }
+      for (const [key, removal] of removals) this.removing.set(key, removal);
+    };
+    try {
+      const { saved, removed } = await flushAlone(inner, queue, ctx);
+      for (const { model, record } of gone) {
+        for (const listener of this.listeners) listener({ model, uuid: String(record.uuid), kind: "removed" });
+      }
+      return { saved, removed: [...removed, ...gone] };
+    } finally {
+      for (const [key, removal] of removals) if (this.removing.get(key) === removal) this.removing.delete(key);
+    }
+  }
+
+  /**
+   * Whether the writes to a record may be made on it as it is `now`. Where it has changed since it was read, they are judged
+   * once more here, and what was queued for them is brought up to it: someone who saves a record over and over can't
+   * keep another's save from ever finding it as it was read.
+   */
+  private holds(each: Replaced, now: JsonObject | undefined): boolean {
+    const { model, as, by } = each;
+    if (!as || !now) return as === now;
+    const moved = differing(as, now);
+    if (!moved.length) return true;
+    const { ctx } = by[0]!.change;
+    const hidden = this.hidden(model, ctx);
+    // Of a whole record, a store may have its write ready by now, with the hidden values as they were.
+    const ready = by.some(({ change }) => change.kind === "save" && !change.dirty) && moved.some((name) => hidden?.has(name));
+    if (ready || by.some(({ change }) => change.ctx !== ctx)) return false;
+    try {
+      const filter = this.readFilter(model, ctx);
+      if (filter && !filter.match(now)) return false;
+      this.authorizeWrite(model, now, ctx);
+      let [was, is] = [as, now];
+      const updates: Array<() => void> = [];
+      for (const { change, record } of by) {
+        if (!record) continue;
+        [was, is] = [this.merged(change, was), this.merged(change, is)];
+        this.authorizeWrite(model, is, ctx);
+        // (What a hook below has made of a field stays.)
+        const stale = differing(was, is).filter((name) => sameValue(record[name] ?? null, was[name] ?? null));
+        const values = is;
+        updates.push(() => {
+          for (const name of stale) {
+            if (values[name] === undefined) delete record[name];
+            else record[name] = values[name]!;
+          }
+        });
+      }
+      for (const update of updates) update();
+      each.as = now;
+      return true;
+    } catch {
+      return false; // refused, or not to be told here: it is read and judged again
+    }
+  }
+
+  /** `pending` as it is to be written, given the rows it replaces (`authorizeExisting`); throws `PolicyError` to refuse it. */
+  private judge(pending: readonly PendingWrite[], stored: ReadonlyMap<string, JsonObject>): Judged {
+    const judged: Judged = { writes: [], replaced: new Map(), inserted: [], removals: new Map(), gone: [] };
+    const { write, read, hide } = this.policy;
+    const ruled = !!(write || read || hide); // else there is nothing to hold a write to
+    const { insertOnly } = this.inner.capabilities;
+    const made = new Map<string, JsonObject>(); // by row, what the writes before have made of it
+    const keyOf = ({ model, record }: PendingWrite) => `${model}\0${String(record.uuid)}`;
+    const gives = ({ insert }: PendingWrite) => !!insert && insertOnly; // way to a record that is there
+    const saves = new Set(pending.filter((change) => change.kind === "save").map(keyOf));
+    const counted = new Set(pending.filter((change) => !gives(change)).map(keyOf));
+    for (const change of pending) {
+      const { model, ctx } = change;
+      if (change.kind === "check") {
+        judged.writes.push(change);
+        continue;
+      }
+      const uuid = typeof change.record.uuid === "string" ? change.record.uuid : "";
+      const key = keyOf(change);
+      const row = uuid ? stored.get(key) : undefined;
+      // Two spellings of a uuid that a store takes for one name one row.
+      const at = row ? `${model}\0${String(row.uuid)}` : key;
+      const before = made.get(at) ?? row;
+      const note = (record?: JsonObject) => {
+        if (!ruled || !(row || (uuid && !insertOnly)) || (gives(change) && before)) return;
+        const replaced = judged.replaced.get(at);
+        if (replaced) replaced.by.push({ change, record });
+        else judged.replaced.set(at, { model, uuid: row ? String(row.uuid) : uuid, as: row, by: [{ change, record }] });
+      };
+      if (change.kind === "remove") {
+        note();
+        // (What the batch saves of the record is written first, and stays if the removal's condition isn't met.)
+        if (before || saves.has(key)) judged.writes.push(change);
+        else if (change.where && change.unmet === "fail") throw new RemovalConditionError(model, uuid);
+        else if (!change.where) judged.gone.push({ model, record: change.record });
+        judged.removals.set(key, { ctx, row: before });
+        continue;
+      }
+      const record = this.merged(change, before);
+      note(record);
+      if (before && !gives(change)) this.authorizeWrite(model, record, ctx);
+      let { insert } = change;
+      if (uuid && !before && ruled && !change.unchanged) {
+        // It may only insert, then. So may one that would give way, where another write of the batch counts on its record.
+        if (insertOnly && (!insert || counted.has(key))) insert = "fail";
+        if (insert !== change.insert) judged.inserted.push(key);
+      }
+      if (uuid && !(before && gives(change))) made.set(at, record);
+      judged.writes.push({ ...change, record, insert });
+    }
+    return judged;
+  }
+
+  /**
+   * What a save makes of the record it replaces (`before`), whole: a store may write all of it or only the fields named as
+   * changed. The fields hidden from its context (which `save` made sure it doesn't set) take their stored values, so
+   * writing back a record read without them keeps them. A copy: a layer below may change the one it is given, and the
+   * save may have to be made again.
+   */
+  private merged(change: PendingWrite, before: JsonObject | undefined): JsonObject {
+    const { model, dirty } = change;
+    const hidden = this.hidden(model, change.ctx);
+    const sent = new Map(Object.entries(change.record));
+    let fields = sent;
+    if (before && dirty) {
+      fields = new Map([...Object.entries(before), ["uuid", change.record.uuid!]]);
+      for (const name of dirty) {
+        if (sent.get(name) === undefined) fields.delete(name);
+        else fields.set(name, sent.get(name)!);
+      }
+    } else if (before && hidden) {
+      for (const name of hidden) if (before[name] !== undefined) fields.set(name, before[name]!);
+    }
+    const record = copyStored(Object.fromEntries(fields) as JsonObject);
+    if (hidden) for (const field of this.derivedOf(model)) if (hidden.has(field.name)) applyDerived(record, field);
     return record;
   }
 
-  /** Authorize the writes against the rows they replace; returns those rows, keyed `model\0uuid`. */
-  private async authorizeExisting(pending: PendingWrite[]): Promise<Map<string, JsonObject>> {
+  /** Authorize the writes against the rows they replace; returns those rows, keyed `model\0uuid`, the uuid as the write has it. */
+  private async authorizeExisting(pending: readonly PendingWrite[]): Promise<Map<string, JsonObject>> {
     const rows = new Map<string, JsonObject>();
     // One lookup per (model, context): the rows these uuids name, as the store holds them.
     const groups = new Map<string, PendingWrite[]>();
     for (const change of pending) {
-      if (typeof change.record.uuid !== "string" || !change.record.uuid) continue; // a fresh insert
+      if (change.kind === "check" || typeof change.record.uuid !== "string" || !change.record.uuid) continue; // a fresh insert
       // An insert-only write never replaces a stored row (the inner backend refuses or skips it), so
       // there is no stored row to authorize — but only when the inner backend actually honours `insert`.
       if (change.insert && this.inner.capabilities.insertOnly) continue;
       const key = `${change.model}\0${this.contextKey(change.ctx)}`;
-      groups.set(key, [...(groups.get(key) ?? []), change]);
+      const group = groups.get(key);
+      if (group) group.push(change);
+      else groups.set(key, [change]);
     }
     for (const changes of groups.values()) {
       const { model, ctx } = changes[0]!;
-      const uuids = [...new Set(changes.map((change) => String(change.record.uuid)))];
-      const byUuid = { model, where: inList("uuid", uuids).serialize(), order: [], paging: { start: 0 } };
-      const stored = await this.inner.query(byUuid, ctx);
-      for (const row of stored) rows.set(`${model}\0${String(row.uuid)}`, row);
-      if (!stored.length) continue; // none exist yet: all inserts, checked as sent
+      const read = (uuids: Iterable<string>, seen: Expression | null) => {
+        const where = inList("uuid", [...uuids]).serialize();
+        return this.inner.query({ model, where: seen ? narrowed(where, seen) : where, order: [], paging: { start: 0 } }, ctx);
+      };
+      const uuids = new Set(changes.map((change) => String(change.record.uuid)));
+      const there = await read(uuids, null);
+      if (!there.length) continue; // none exist yet: all inserts, checked as sent
       const filter = this.readFilter(model, ctx);
-      const readable = filter ? await this.inner.query({ ...byUuid, where: narrowed(byUuid.where, filter) }, ctx) : stored;
-      const visible = new Set(readable.map((row) => String(row.uuid)));
-      const named = new Set(uuids);
-      for (const row of stored) {
-        const uuid = String(row.uuid);
-        if (!visible.has(uuid)) {
-          throw new PolicyError(`Write to "${model}" denied for the current context: record ${JSON.stringify(uuid)} is not visible to it.`);
-        }
-        this.authorizeWrite(model, row, ctx); // and the row being replaced must be writable, too
-        // A store may take two spellings for one uuid (an ObjectId in capitals). Under the other one the save would
-        // not be known to replace this row, whose hidden values it is without.
-        const isNew = (change: PendingWrite) => change.kind === "save" && !rows.has(`${model}\0${String(change.record.uuid)}`);
-        if (!named.has(uuid) && this.hidden(model, ctx) && changes.some(isNew)) {
-          throw new PolicyError(`Write to "${model}" denied: record ${JSON.stringify(uuid)} has to be saved under its uuid as it is stored.`);
-        }
+      const visible = filter ? await read(uuids, filter) : there;
+      const seen = new Set(visible.map((row) => String(row.uuid)));
+      const unseen = there.map((row) => String(row.uuid)).filter((uuid) => !seen.has(uuid));
+      const [other] = unseen.length ? await read(unseen, null) : []; // (unless it is gone by now)
+      if (other) {
+        const uuid = JSON.stringify(String(other.uuid));
+        throw new PolicyError(`Write to "${model}" denied for the current context: record ${uuid} is not visible to it.`);
       }
+      const found = new Set<string>();
+      const keep = (uuid: string, row: JsonObject) => {
+        found.add(uuid);
+        rows.set(`${model}\0${uuid}`, row);
+      };
+      for (const row of visible) keep(String(row.uuid), row);
+      // A store may take two spellings for one uuid (an ObjectId in capitals). Whether one that wasn't found names a row all
+      // the same, and which, it is asked.
+      const pair = async (spelled: string[]): Promise<void> => {
+        const [row] = spelled.length ? await read(spelled, filter) : [];
+        if (!row) return;
+        if (spelled.length === 1) return keep(spelled[0]!, row);
+        const half = spelled.length >> 1;
+        await pair(spelled.slice(0, half));
+        await pair(spelled.slice(half));
+      };
+      await pair([...uuids].filter((uuid) => !found.has(uuid)));
+      for (const row of visible) this.authorizeWrite(model, row, ctx); // the row being replaced must be writable, too
     }
     return rows;
   }
@@ -590,16 +805,12 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     return key;
   }
 
-  /** Drop the queued writes here and below — without this, a rolled-back write would commit. */
+  /** Drop the writes queued here. None is ever left on the inner backend (`forward`): what is queued there is someone else's. */
   discardPending(): void {
     this.taken();
-    this.inner.discardPending?.();
   }
 
-  /**
-   * The writes queued here, already checked as sent (they aren't checked again when put back). Writes
-   * reach the inner backend only from `persist`, which queues and flushes them in one step.
-   */
+  /** The writes queued here, already checked as sent (they aren't checked again when put back). */
   takePending(): PendingQueue {
     return this.taken() as unknown as PendingQueue;
   }
@@ -609,7 +820,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   }
 
   changes(listener: ChangeListener, ctx: Context): Unsubscribe {
-    return this.inner.changes((event) => {
+    const deliver = (event: ChangeEvent): void => {
       let visible: ChangeEvent | null;
       try {
         visible = this.visible(event, ctx);
@@ -617,7 +828,13 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         return; // the rule denies this listener by throwing: no reason to fail the write it would hear of
       }
       if (visible) listener(visible);
-    }, ctx);
+    };
+    this.listeners.add(deliver);
+    const unsubscribe = this.inner.changes(deliver, ctx);
+    return () => {
+      this.listeners.delete(deliver);
+      unsubscribe();
+    };
   }
 
   /** `event` as `ctx` may see it, or `null`. */
@@ -641,11 +858,15 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     // During an open window the legacy field is the authoritative copy (an older build may have handed the record to
     // someone else through it alone), for this rule as for the read filter.
     const mirrors = this.mirrors.get(model);
-    if (this.policy.write && !this.policy.write(model, mirrors ? authoritative(record, mirrors) : record, ctx)) {
+    if (!mayWrite(this.policy, model, mirrors ? authoritative(record, mirrors) : record, ctx)) {
       throw new PolicyError(`Write to "${model}" denied for the current context.`);
     }
   }
 }
+
+/** The fields in which two records differ, a null one being an absent one: a column can't tell them apart. */
+const differing = (a: JsonObject, b: JsonObject): string[] =>
+  [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((name) => !sameValue(a[name] ?? null, b[name] ?? null));
 
 /**
  * Where a store keeps copies of fields for its own indexes, by path beneath (Mongo: the dates of a TTL index, the
@@ -668,7 +889,7 @@ function requireName(name: unknown): void {
   if (typeof name !== "string") throw new PolicyError(`${JSON.stringify(name)} isn't the name of a model or a field.`);
 }
 
-/** How often a policed patch tries a row that keeps changing under it before giving up. */
+/** How often a policed patch or persist tries a row that keeps changing under it before giving up. */
 const PATCH_ATTEMPTS = 64;
 
 /** Whether a filter holds a semi-join (`related`), which a store answers by reading another model. */

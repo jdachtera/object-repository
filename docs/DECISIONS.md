@@ -69,7 +69,9 @@ own; if that is refused, the next `persist()` fails with it, as it would have wi
   from before `takePending` can't set writes apart: calls that meet there may share a flush, and are all told of it.
 - Two managers over one backend object meet on its queue, and a `persist()` of either stores what both have queued. If it
   is refused, the other manager's next `persist()` is refused too, with the same error. A server's `BackendAdapter` stores a
-  client's writes by themselves, so what the server's own code has queued doesn't go down with them.
+  client's writes by themselves, so what the server's own code has queued doesn't go down with them. A `PolicyBackend` has a
+  queue of its own: what a job has queued on the store beneath neither goes with its writes nor down with them, and
+  isn't told to its callers.
 - In a transaction, a `persist()` the callback doesn't wait for is part of it. A refusal the callback catches doesn't make
   the rest look stored: on MySQL what was refused is taken back whole and the transaction can go on, on Postgres it
   has ended and `transaction()` rejects with that error, and so it does where the writes are only made at the end.

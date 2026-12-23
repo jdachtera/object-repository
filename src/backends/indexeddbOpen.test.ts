@@ -18,7 +18,9 @@ import { withoutAsyncContext } from "../repository/txContext.js";
 import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
 import { SyncBackend } from "../sync/SyncBackend.js";
 import { InMemoryBackend } from "./memory/InMemoryBackend.js";
+import { forgetFlush } from "./util/keptFlush.js";
 import { multiWriteBackend } from "./decorators/MultiWriteBackend.js";
+import { PolicyBackend } from "./decorators/PolicyBackend.js";
 import "fake-indexeddb/auto";
 
 const ctx = SYSTEM_CONTEXT;
@@ -134,7 +136,12 @@ describe("IndexedDB connection lifecycle", () => {
     expect((await readAll(first, "User")).map((row) => row.uuid)).toEqual(["u1", "u2"]);
   });
 
-  it("writes a batch whose persist was blocked, once the retry succeeds", async () => {
+  const policed = (store: Backend) => new PolicyBackend(store, { write: () => true });
+  it.each<[string, (store: Backend) => Backend, boolean]>([
+    ["once the retry succeeds", (store) => store, false],
+    ["once the retry succeeds, through a policy", policed, false],
+    ["unless the failure was final, through a policy", policed, true]
+  ])("writes a batch whose persist was blocked, %s", async (_when, wrap, final) => {
     const name = dbName();
     const holder = await new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open(name, 1);
@@ -143,14 +150,18 @@ describe("IndexedDB connection lifecycle", () => {
       request.onerror = () => reject(request.error);
     });
 
-    const backend = new IndexedDBBackend({ name });
+    const store = new IndexedDBBackend({ name });
+    const backend = wrap(store);
     backend.save("User", { uuid: "u1", name: "Ann" }, ctx);
-    await expect(backend.persist(ctx)).rejects.toThrow(SchemaUpgradeBlockedError);
+    const blocked = await backend.persist(ctx).catch((error: unknown) => error);
+    expect(blocked).toBeInstanceOf(SchemaUpgradeBlockedError);
+    backend.save("User", { uuid: "u2", name: "Bob" }, ctx);
+    if (final) forgetFlush(blocked); // as a transaction does that has rolled back for it
 
     holder.close();
     await new Promise((resolve) => setTimeout(resolve, 10)); // the orphaned open request settles and closes
     await backend.persist(ctx); // the retry the error asks for
-    expect((await readAll(backend, "User")).map((row) => row.uuid)).toEqual(["u1"]);
+    expect((await readAll(store, "User")).map((row) => row.uuid)).toEqual(final ? ["u2"] : ["u1", "u2"]);
   });
 
   it("rebuilds an index redefined under the same name", async () => {

@@ -8,10 +8,21 @@ export interface QueuedRewrite extends PersistedChange {
 
 export const queuedRewrite = (model: string, uuid: Uuid, rewrite: QueuedRewrite["rewrite"]): QueuedRewrite => ({ model, record: { uuid }, rewrite });
 
-/** Split a save queue into its rewrites and the saves proper. */
-export function splitRewrites(queue: readonly PersistedChange[]): { rewrites: QueuedRewrite[]; saves: PersistedChange[] } {
+/** A look at a stored record on a backend's save queue (`CheckingBackend`), taken before the flush writes anything. */
+export interface QueuedCheck extends PersistedChange {
+  check: (stored: JsonObject | undefined) => void;
+}
+
+export const queuedCheck = (model: string, uuid: Uuid, check: QueuedCheck["check"]): QueuedCheck => ({ model, record: { uuid }, check });
+
+/** Split a save queue into its checks, its rewrites and the saves proper. */
+export function splitQueue(
+  queue: readonly PersistedChange[]
+): { checks: QueuedCheck[]; rewrites: QueuedRewrite[]; saves: PersistedChange[] } {
+  const isCheck = (change: PersistedChange): change is QueuedCheck => "check" in change;
   const isRewrite = (change: PersistedChange): change is QueuedRewrite => "rewrite" in change;
-  return { rewrites: queue.filter(isRewrite), saves: queue.filter((change) => !isRewrite(change)) };
+  const saves = queue.filter((change) => !isCheck(change) && !isRewrite(change));
+  return { checks: queue.filter(isCheck), rewrites: queue.filter(isRewrite), saves };
 }
 
 /** The saves and removals a persist's rewrites come to. */

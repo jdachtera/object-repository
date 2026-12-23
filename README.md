@@ -270,6 +270,10 @@ transaction's commit) and written in the same batch, so it is atomic wherever th
 the same persist, has moved to another parent isn't cascaded to. Only a hard removal
 triggers it: soft-deleting keeps the references, since the record can be restored.
 
+A repository applies it over the records it can read, and a remote client is one: its server doesn't check what the
+client removes against its own `onDelete`. Where that has to hold, see
+[Authorization](docs/deployment.md#authorization).
+
 ## Backends, decorators, transports
 
 Each store and layer has its own subpath, so a bundle only includes what it imports.

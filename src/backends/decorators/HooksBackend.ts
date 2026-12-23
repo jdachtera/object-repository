@@ -3,6 +3,7 @@ import type {
   AggregatingBackend,
   Backend,
   ChangeListener,
+  CheckingBackend,
   CountingBackend,
   FieldSpec,
   IndexSpec,
@@ -73,7 +74,8 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
   ) {
     this.capabilities = inner.capabilities;
     passOn(this, inner, OPTIONAL_READS.filter((name) => name !== "count"));
-    passOn(this, inner, ["migrationApplied", "resave"]); // (no hook runs for a save that changes nothing)
+    // (No hook runs for a save that changes nothing, or for a look at what is stored.)
+    passOn(this, inner, ["migrationApplied", "resave", "queueCheck"]);
   }
 
   /** The store's optional reads, each set while the wrapped backend has it. */
@@ -90,6 +92,7 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
   readonly hiddenFields?: FieldHiding["hiddenFields"];
   readonly migrationApplied?: MigrationObservingBackend["migrationApplied"];
   readonly resave?: NonNullable<Backend["resave"]>;
+  readonly queueCheck?: CheckingBackend["queueCheck"];
 
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): void | Promise<void> {
     this.derived.set(model, derivedFields(indexes));

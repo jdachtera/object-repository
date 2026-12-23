@@ -143,7 +143,8 @@ then collide.
 
 A new backend implements `query`, `queryUuids`, `save`, `remove`, `persist`, `changes` and
 `discardPending`, plus `SchemaAwareBackend.registerModel` (the only way unique constraints reach a
-store) and `LeasingBackend` (a compare-and-set for the migration lease). Everything else has a
+store) and `LeasingBackend` (a compare-and-set for the migration lease). `CheckingBackend` (`queueCheck`) lets a
+`PolicyBackend` hold a write to the record it was judged by. Everything else has a
 Repository fallback. `IndexedDBBackend` is the structural template, `MongoBackend` the template for an
 injected cloud client, and `InMemoryBackend` the semantics to match. A new backend joins the
 migration conformance, property and crash suites, the fixture engines list
