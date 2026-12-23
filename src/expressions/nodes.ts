@@ -4,6 +4,7 @@ import type { Expression } from "./Expression.ts";
 import type { ExpressionVisitor } from "./visitor.ts";
 import type { ValueExpr } from "./values.ts";
 import { getPath } from "./path.ts";
+import { TextMap } from "./textKeys.ts";
 
 /** Compare two evaluated JSON values with a comparator (shared by Compare and Expr). */
 export function compareJson(left: JsonValue | undefined, comparator: Comparator, right: JsonValue): boolean {
@@ -75,7 +76,18 @@ function isPlain(v: object): boolean {
 export function compareText(a: string, b: string): number {
   if (a === b) return 0;
   const n = Math.min(a.length, b.length);
-  for (let i = 0; i < n; i++) {
+  let i = 0;
+  // Of texts that are alike for long, the first difference is in the one of two halves that isn't equal, and so on:
+  // the engine compares texts far faster than a loop does.
+  if (n > ALIKE && a.slice(0, ALIKE) === b.slice(0, ALIKE)) {
+    i = ALIKE;
+    for (let end = n; end - i > ALIKE; ) {
+      const half = (i + end) >> 1;
+      if (a.slice(i, half) === b.slice(i, half)) i = half;
+      else end = half;
+    }
+  }
+  for (; i < n; i++) {
     let x = a.charCodeAt(i);
     let y = b.charCodeAt(i);
     if (x === y) continue;
@@ -87,6 +99,9 @@ export function compareText(a: string, b: string): number {
   }
   return a.length < b.length ? -1 : 1;
 }
+
+/** How many characters `compareText` looks at one by one. */
+const ALIKE = 64;
 
 /**
  * Relational comparison over JSON scalars for ordering (`<`, `<=`, `>`, `>=`). Returns `NaN` when the
@@ -195,14 +210,17 @@ function isRecord(value: unknown): value is JsonObject {
 }
 
 /** The members of each list a record was held to, to look a value up in. */
-const members = new WeakMap<In | Nin, ReadonlySet<JsonValue | undefined>>();
+const members = new WeakMap<In | Nin, TextMap<JsonValue | undefined, true>>();
 
 /** Whether a list has a member equal to `value`. A scan asks for each of its records, and a list may be long (a push's uuids). */
 function isListed(value: JsonValue | undefined, list: In | Nin): boolean {
   // An array or object is compared with each; a scalar is equal to the same scalar alone (and NaN not even to that).
   if (typeof value === "object" || Number.isNaN(value)) return list.values.some((member) => jsonEqual(value, member));
   let known = members.get(list);
-  if (!known) members.set(list, (known = new Set(list.values)));
+  if (!known) {
+    members.set(list, (known = new TextMap()));
+    for (const member of list.values) known.set(member, true);
+  }
   return known.has(value);
 }
 
@@ -357,14 +375,17 @@ export class Size implements Expression {
   }
 }
 
-/** What `fold` makes of text: NFKD, without combining marks, lowercased. */
+/**
+ * What `fold` makes of text: NFKD, without combining marks, lowercased. The marks go first as well: normalizing puts a
+ * run of them in order, which takes a time that grows with the square of its length (64 KB of them half a second).
+ */
 export function foldText(value: string): string {
-  return value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
+  return value.replace(/\p{M}+/gu, "").normalize("NFKD").replace(/\p{M}+/gu, "").toLowerCase();
 }
 
 /** ASCII-only lowercasing — A–Z → a–z, everything else untouched (matches stock SQLite `lower()`). */
 export function asciiLower(value: string): string {
-  return value.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  return value.replace(/[A-Z]+/g, (run) => run.toLowerCase());
 }
 
 export class TextMatch implements Expression {
@@ -376,11 +397,18 @@ export class TextMatch implements Expression {
     readonly fold = false
   ) {}
 
+  private folded(text: string): string {
+    return this.fold ? foldText(text) : this.caseInsensitive ? asciiLower(text) : text;
+  }
+
+  /** The text to look for as it is compared: folded once, not for each record. */
+  private needle: string | undefined;
+
   match(record: JsonObject): boolean {
     const value = getPath(record, this.property);
     if (typeof value !== "string") return false;
-    const haystack = this.fold ? foldText(value) : this.caseInsensitive ? asciiLower(value) : value;
-    const needle = this.fold ? foldText(this.value) : this.caseInsensitive ? asciiLower(this.value) : this.value;
+    const haystack = this.folded(value);
+    const needle = (this.needle ??= this.folded(this.value));
     switch (this.mode) {
       case "prefix":
         return haystack.startsWith(needle);

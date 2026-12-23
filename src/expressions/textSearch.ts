@@ -195,7 +195,12 @@ export class TextScorer {
     }
     const byFirst = new Map<string, Array<{ place: number; words: string[] }>>();
     const wordy = terms.map((term, place) => ({ place, words: textWords(term) })).filter(({ words }) => words.length > 0);
-    for (const term of wordy) byFirst.set(term.words[0]!, [...(byFirst.get(term.words[0]!) ?? []), term]);
+    for (const term of wordy) {
+      const first = term.words[0]!;
+      const same = byFirst.get(first);
+      if (same) same.push(term);
+      else byFirst.set(first, [term]);
+    }
     this.needed = this.any ? 1 : wordy.filter(({ place }) => place < this.included).length;
     this.count = (text) => {
       const words = textWords(text);

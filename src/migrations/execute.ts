@@ -35,6 +35,7 @@ import { unchanged, valueAt } from "../backends/util/unchanged.ts";
 import { batches, bytesOf } from "../backends/util/batches.ts";
 import { and, between, eq, inList } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
+import { TextMap } from "../expressions/textKeys.ts";
 import { cmp, field as fieldOf, lit, switchExpr, type ValueExpr } from "../expressions/values.ts";
 import {
   applyDerived,
@@ -618,13 +619,13 @@ export async function assertUniqueBuildable(backend: Backend, op: MigrationOp & 
   if (isModelProbing(backend) && !(await backend.hasModel(op.model))) return;
   if (options.models[op.model]) await reregister(backend, op.model, options, false, typesNow(options));
   const spec: UniqueKeySpec = uniqueKeySpec(op.index);
-  const seen = new Set<string>();
+  const seen = new TextMap<string, true>();
   for await (const page of pageByUuid(backend, op.model, everything(), options.batchSize, options.ctx)) {
     for (const row of page.rows) {
       const key = uniqueKey(row, spec);
       if (key === null) continue;
       if (seen.has(key)) throw new UniqueConstraintError(op.model, spec.fields);
-      seen.add(key);
+      seen.set(key, true);
     }
   }
 }

@@ -623,7 +623,8 @@ async function runPhase(
  * fills again is filled then.
  */
 async function runFills(backend: Backend, applied: JournalRow, resume: ResumePoint, since: MigrationOp[], options: Running): Promise<void> {
-  const wanted = (op: MigrationOp) => withFills([op, ...since], applied.phase, [], {}, false).includes(op);
+  // Nothing but fills: the row comes from the database, and anything else in it was put there by somebody else (`evaluate`).
+  const wanted = (op: MigrationOp) => op.kind === "fillIndex" && withFills([op, ...since], applied.phase, [], {}, false).includes(op);
   const next = applied.ops[resume.op];
   const row = { ...applied, ops: [...applied.ops.slice(0, resume.op), ...applied.ops.slice(resume.op).filter(wanted)] };
   await runPaged(backend, { name: row.name, up: () => {} }, row.ops, row.phase, options, {

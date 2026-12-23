@@ -7,7 +7,7 @@
  */
 import type { JsonObject, JsonValue, SortKey } from "../core/types.ts";
 import { getPath } from "./path.ts";
-import { parseValue } from "./values.ts";
+import { valueReader } from "./values.ts";
 
 /** Whether `key` puts records without a value first. */
 export function nullsFirst(key: SortKey): boolean {
@@ -16,9 +16,7 @@ export function nullsFirst(key: SortKey): boolean {
 
 /** A function reading `key`'s value off a record: the field, or the computed value. */
 export function sortKeyReader(key: SortKey): (record: JsonObject) => JsonValue | undefined {
-  if (!key.expr) return (record) => getPath(record, key.property);
-  const expr = parseValue(key.expr);
-  return (record) => expr.evaluate(record);
+  return key.expr ? valueReader(key.expr) : (record) => getPath(record, key.property);
 }
 
 /**

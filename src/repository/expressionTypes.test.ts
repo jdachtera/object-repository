@@ -130,7 +130,7 @@ describe("a value out of the range an engine computes in", () => {
       return found;
     },
     undefined,
-    { Postgres: "bigint out of range", MySQL: "BIGINT value is out of range", SQLite: "a CAST to INTEGER stops at the ends of the range" }
+    { SQLite: "a CAST to INTEGER stops at the ends of the range" }
   );
 
   onEveryEngine(engines, "tells of no record an access policy hides", async (backend) => {

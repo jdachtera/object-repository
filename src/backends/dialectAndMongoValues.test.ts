@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { postgresDialect as pg, mysqlDialect as my } from "./sql/dialect.js";
+import { castTruncate, postgresDialect as pg, mysqlDialect as my } from "./sql/dialect.js";
 import { compileMongoFilter } from "./mongo/MongoBackend.js";
 import { eq, field, cond, cmp, allOf, anyOf, negate, neg, switchExpr, month, dateToString, concat, coalesce, div, mod } from "../expressions/index.js";
 import type { ValueExpr } from "../expressions/index.js";
@@ -32,8 +32,9 @@ describe("SQL dialect statement builders", () => {
       " LIMIT 18446744073709551615 OFFSET 5",
       " LIMIT 10 OFFSET 5"
     ]);
+    expect(pg.truncate("x")).toBe("trunc(x)");
     // CAST rounds; the CASE steps it back toward zero (pg-mem has no trunc()).
-    expect(pg.truncate("x")).toBe(
+    expect(castTruncate("x")).toBe(
       "(CAST(x AS bigint) - CASE WHEN x >= 0 AND CAST(x AS bigint) > x THEN 1 WHEN x < 0 AND CAST(x AS bigint) < x THEN -1 ELSE 0 END)"
     );
     expect(my.truncate("x")).toBe("truncate(x, 0)");

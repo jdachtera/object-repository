@@ -9,7 +9,7 @@ import { onEveryEngine, useEngines, withD1 } from "../testing/engines.testutil.j
 import { seededRandom } from "../testing/random.testutil.js";
 import { RepositoryManager } from "./RepositoryManager.js";
 import { text } from "../properties/factories.js";
-import { askedTerms, parseTextQuery, typedTextQuery } from "../expressions/textSearch.js";
+import { askedTerms, parseTextQuery, scoreRecords, typedTextQuery } from "../expressions/textSearch.js";
 import { postgresDialect } from "../backends/sql/dialect.js";
 import { SqlBackend, type SqlExecutor } from "../backends/sql/SqlBackend.js";
 import { MongoBackend } from "../backends/mongo/MongoBackend.js";
@@ -262,11 +262,22 @@ describe("parsing", () => {
 
   it("takes no longer for a hostile text than for another of its length", () => {
     const start = performance.now();
-    for (const text of [`a${"!".repeat(200_000)}b`, "<".repeat(200_000), `<a${" ".repeat(200_000)}`, `"${"- ".repeat(100_000)}`, "&a".repeat(100_000)]) {
+    const texts = [
+      `a${"!".repeat(200_000)}b`, "<".repeat(200_000), `<a${" ".repeat(200_000)}`, `"${"- ".repeat(100_000)}`, "&a".repeat(100_000),
+      `${"<_>".repeat(60_000)}a`, `${"&_;".repeat(60_000)}a`, `a${"\u0301\u0327".repeat(50_000)}`
+    ];
+    for (const text of texts) {
       parseTextQuery(text, { match: "any" });
       postgresDialect.fullText!.parsed!.value(askedTerms(text).include, [], true);
     }
     expect(performance.now() - start).toBeLessThan(3_000); // some 0.2 s; minutes if each sign were looked at from each other
+  });
+
+  it("takes phrases that begin with one word as fast as others", () => {
+    const start = performance.now();
+    const query = typedTextQuery(Array.from({ length: 60_000 }, (_, i) => `"a ${i}"`).join(" "));
+    expect(scoreRecords([{ t: "a 7" }], ["t"], query, { matching: "words", match: "any" })).toHaveLength(1);
+    expect(performance.now() - start).toBeLessThan(1_500);
   });
 
   it("keeps the terms as typed for whole words, each once", () => {

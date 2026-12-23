@@ -1,9 +1,10 @@
 import type { Expression } from "./Expression.ts";
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import type { ArithOp, Comparator, DatePart, ValueFn, ValueNode } from "../core/QueryPlan.ts";
-import { compareJson, foldText } from "./nodes.ts";
+import { asciiLower, compareJson, foldText } from "./nodes.ts";
 import { md5Hex } from "./md5.ts";
 import { getPath } from "./path.ts";
+import { ValidationError } from "../properties/schema.ts";
 import { bigintKey, bigintOfKey, isBigintKey } from "../core/bigint.ts";
 import { decimalKeyText, isDecimalKey } from "../core/decimal.ts";
 
@@ -102,12 +103,14 @@ class Neg implements ValueExpr {
 class Concat implements ValueExpr {
   constructor(readonly operands: readonly ValueExpr[]) {}
   evaluate(record: JsonObject): JsonValue {
-    return this.operands
-      .map((operand) => {
-        const value = operand.evaluate(record);
-        return isBigintKey(value) ? bigintOfKey(value).toString() : String(plain(value) ?? "");
-      })
-      .join("");
+    let length = 0;
+    const texts = this.operands.map((operand) => {
+      const value = operand.evaluate(record);
+      const text = isBigintKey(value) ? bigintOfKey(value).toString() : String(plain(value) ?? "");
+      checkLength((length += text.length));
+      return text;
+    });
+    return texts.join("");
   }
   serialize(): ValueNode {
     return { type: "concat", operands: this.operands.map((o) => o.serialize()) };
@@ -134,6 +137,53 @@ function plain(value: JsonValue | undefined): JsonValue | undefined {
   return isDecimalKey(value) ? decimalKeyText(value) : value;
 }
 
+/** The longest text a value expression makes, in UTF-16 units: more than any store is asked to hold in one field. */
+const MAX_TEXT = 4 * 1024 * 1024;
+/** The most text a sort, a group or a set computes for all its records together, and holds at once. */
+const MAX_TEXTS = 256 * 1024 * 1024;
+
+function tooLong(what: string, most: number, advice: string): ValidationError {
+  return new ValidationError([{ message: `${what} more than ${most / 1024 / 1024} million characters of text: ${advice}.` }]);
+}
+
+function checkLength(length: number): void {
+  if (length > MAX_TEXT) throw tooLong("A value expression would make", MAX_TEXT, "join or replace less");
+}
+
+/**
+ * `node`'s value for one record after another, for who holds the values of all of them until the last is read. A text
+ * of the request in it (`concat(<1 MB>, field("uuid"))`) is there for each of them.
+ */
+export function valueReader(node: ValueNode): (record: JsonObject) => JsonValue {
+  const expr = parseValue(node);
+  if (node.type === "field" || node.type === "lit") return (record) => expr.evaluate(record); // the record's own, or one for all
+  let made = 0;
+  return (record) => {
+    const value = expr.evaluate(record);
+    if (typeof value === "string" && (made += value.length) > MAX_TEXTS) {
+      throw tooLong("The values of an expression take", MAX_TEXTS, "filter the records further, or compute shorter ones");
+    }
+    return value;
+  };
+}
+
+/** Where in `text` the character `count` further than the one at `from` begins, in code points. */
+function further(text: string, from: number, count: number): number {
+  let at = from;
+  for (; count > 0 && at < text.length; count--) at += text.codePointAt(at)! > 0xffff ? 2 : 1;
+  return at;
+}
+
+/** `text` with each `find` replaced: its length is worked out before it is made. */
+function replaced(text: string, find: string, by: string): string {
+  const more = by.length - find.length;
+  if (more > 0 && text.length * (by.length / find.length) > MAX_TEXT) {
+    let length = text.length;
+    for (let at = text.indexOf(find); at >= 0; at = text.indexOf(find, at + find.length)) checkLength((length += more));
+  }
+  return text.split(find).join(by);
+}
+
 /**
  * The reference meaning of each `fn`. Text is counted and cut in code points, as every engine's own
  * functions do (`length`, `char_length`, `$strLenCP`): an emoji is one, not two UTF-16 units.
@@ -142,22 +192,29 @@ export function applyFn(name: ValueFn, given: JsonValue | undefined, args: reado
   const value = plain(given);
   switch (name) {
     case "length":
-      return typeof value === "string" ? [...value].length : null;
+      if (typeof value !== "string") return null;
+      let count = 0;
+      for (let at = 0; at < value.length; count++) at = further(value, at, 1);
+      return count;
     case "fold":
-      return typeof value === "string" ? foldText(value) : null;
+      if (typeof value !== "string") return null;
+      const folded = foldText(value); // up to 18 characters of one
+      if (folded.length > value.length) checkLength(folded.length);
+      return folded;
     case "md5":
       return typeof value === "string" ? md5Hex(value) : null;
     case "substr": {
       if (typeof value !== "string") return null;
       const [start, count] = args as [number, number | undefined];
-      return [...value].slice(start, count === undefined || count === null ? undefined : start + count).join("");
+      const from = further(value, 0, start);
+      return value.slice(from, count === undefined || count === null ? undefined : further(value, from, count));
     }
     case "replaceAll":
-      return typeof value === "string" ? value.split(args[0] as string).join(args[1] as string) : null;
+      return typeof value === "string" ? replaced(value, args[0] as string, args[1] as string) : null;
     case "lower":
-      return typeof value === "string" ? value.replace(/[A-Z]/g, (c) => c.toLowerCase()) : null;
+      return typeof value === "string" ? asciiLower(value) : null;
     case "upper":
-      return typeof value === "string" ? value.replace(/[a-z]/g, (c) => c.toUpperCase()) : null;
+      return typeof value === "string" ? value.replace(/[a-z]+/g, (run) => run.toUpperCase()) : null;
     case "toNumber":
     case "toInt": {
       const n = typeof value === "number" ? value : typeof value === "string" && NUMERIC_TEXT.test(value) ? Number(value) : NaN;
@@ -280,6 +337,7 @@ const timezoneNames = new Map<string, string | null>();
 
 /** The name `Intl` has for `timezone` ("Europe/Berlin" for "europe/berlin"); `null` for one it doesn't know. */
 export function timezoneName(timezone: string): string | null {
+  if (timezone.length > 100) return null; // none is as long, and a thousand of a client's would be kept below
   let name = timezoneNames.get(timezone);
   if (name !== undefined) return name;
   try {
@@ -302,6 +360,27 @@ export function checkTimezone(timezone: string | null | undefined): void {
   throw new TypeError(`Unknown timezone ${JSON.stringify(String(timezone).slice(0, 60))}: name one of the IANA database ("Europe/Berlin", "UTC").`);
 }
 
+const formatters = new Map<string, Intl.DateTimeFormat>();
+
+/** The formatter of a timezone's dates: kept, since making one takes ten times as long as using it, for each record. */
+function formatterOf(timezone: string): Intl.DateTimeFormat {
+  const kept = formatters.get(timezone);
+  if (kept) return kept;
+  checkTimezone(timezone);
+  const made = new Intl.DateTimeFormat("en-US", {
+    timeZone: timezone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false
+  });
+  if (formatters.size < 100) formatters.set(timezone, made);
+  return made;
+}
+
 /**
  * Decompose an epoch-ms instant into wall-clock fields, in an IANA `timezone` when given (DST-aware,
  * via `Intl`) or UTC otherwise. This is the single source of truth for `datePart`/`dateToString`, so a
@@ -320,18 +399,8 @@ export function zonedFields(ms: number, timezone?: string): ZonedFields {
       second: d.getUTCSeconds()
     };
   }
-  checkTimezone(timezone);
   const parts: Record<string, string> = {};
-  const fmt = new Intl.DateTimeFormat("en-US", {
-    timeZone: timezone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false
-  });
+  const fmt = formatterOf(timezone);
   for (const p of fmt.formatToParts(new Date(ms))) if (p.type !== "literal") parts[p.type] = p.value;
   const year = Number(parts.year);
   const month = Number(parts.month);
@@ -677,8 +746,23 @@ export const relatedMin = (model: string, value: ValueInput, options: RelatedOn)
 /** The greatest `value` over the records of `model` that reference this one (null where none does); see `relatedCount`. */
 export const relatedMax = (model: string, value: ValueInput, options: RelatedOn): ValueExpr => relatedAggregate("max", model, options, value);
 
+/** The node each expression was parsed from. */
+const sources = new WeakMap<ValueExpr, ValueNode>();
+
+/**
+ * `expr` as a node, the one it was parsed from where it was: `serialize()` makes a new one with all that is in it, which
+ * a compiler that asks at each level, and keeps it until it is done with the levels below, has no memory for.
+ */
+export const nodeOf = (expr: ValueExpr): ValueNode => sources.get(expr) ?? expr.serialize();
+
 /** Rehydrate a value expression from its serialized node (used by `Expression.parse`). */
 export function parseValue(node: ValueNode): ValueExpr {
+  const expr = parsed(node);
+  sources.set(expr, node);
+  return expr;
+}
+
+function parsed(node: ValueNode): ValueExpr {
   switch (node.type) {
     case "outer":
       return new Outer(node.path);

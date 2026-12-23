@@ -9,6 +9,7 @@ import type { NearestOptions } from "./nearest.ts";
 import { field, parseValue, type ValueExpr } from "../expressions/values.ts";
 import { nullsFirst } from "../expressions/order.ts";
 import { computeWindow } from "../expressions/windowReduce.ts";
+import { TextKeys, TextMap } from "../expressions/textKeys.ts";
 import { parseMongoFilter, type MongoFilter } from "../expressions/mongoFilter.ts";
 import { liveQuery } from "./liveQuery.ts";
 import { AGGREGATORS, type AggregateExpr, type Aggregators } from "./aggregate.ts";
@@ -380,11 +381,12 @@ export class QueryCollection<T> {
   /** Distinct values of a field, in first-seen order. */
   async distinct<K extends keyof T>(key: K): Promise<T[K][]> {
     const seen = new Set<unknown>();
+    const keys = new TextKeys();
     const values: T[K][] = [];
     for (const row of await this.fetchAll()) {
       const value = row[key];
       // A Date, an array or an object is an instance of its own in each record: told apart by what it holds.
-      const same = isValueObject(value) ? `\0${JSON.stringify(value)}` : value;
+      const same = isValueObject(value) ? `\0${keys.of(JSON.stringify(value))}` : typeof value === "string" ? keys.of(value) : value;
       if (!seen.has(same)) {
         seen.add(same);
         values.push(value);
@@ -600,8 +602,7 @@ export class QueryCollection<T> {
     for (let depth = 0; frontier.length > 0; depth++) {
       for (const record of frontier) out.push({ record, depth });
       if (depth >= maxDepth) break;
-      const keys = new Map(frontier.flatMap((row) => joinKeys(this.source, row, local)).map((key) => [key.id, key.value]));
-      const values = [...keys.values()];
+      const { values } = byId<T>(frontier.flatMap((row) => joinKeys(this.source, row, local)));
       const next: T[] = [];
       for (let at = 0; at < values.length; at += JOIN_BATCH) {
         for (const row of await step.filter(inList(remote, values.slice(at, at + JOIN_BATCH) as Comparand[])).list()) {
@@ -690,22 +691,18 @@ export class QueryCollection<T> {
   }
 
   /** This collection's records whose `property` is one of `keys` (deduplicated), by key id, in batches. */
-  private async matching(property: string, keys: readonly JoinKey[]): Promise<Map<string, T[]>> {
-    const unique = new Map(keys.map((key) => [key.id, key.value]));
-    const byKey = new Map<string, T[]>();
-    const values = [...unique.values()];
+  private async matching(property: string, keys: readonly JoinKey[]): Promise<TextMap<string, T[]>> {
+    const { found, values } = byId<T>(keys);
     for (let at = 0; at < values.length; at += JOIN_BATCH) {
       const rows = await this.filter(inList(property, values.slice(at, at + JOIN_BATCH) as Comparand[])).list();
       for (const row of rows) {
         for (const key of joinKeys(this.source, row, property)) {
-          if (!unique.has(key.id)) continue;
-          const list = byKey.get(key.id) ?? [];
-          if (list[list.length - 1] !== row) list.push(row);
-          byKey.set(key.id, list);
+          const list = found.get(key.id);
+          if (list && list[list.length - 1] !== row) list.push(row);
         }
       }
     }
-    return byKey;
+    return found;
   }
 
   /** Shared engine for all the group-by variants (the repository pushes down or reduces stored rows). */
@@ -879,6 +876,18 @@ const JOIN_BATCH = 1000;
 interface JoinKey {
   value: unknown;
   id: string;
+}
+
+/** The values of `keys`, each once, and a list for what is found of each, by its id. */
+function byId<T>(keys: readonly JoinKey[]): { values: unknown[]; found: TextMap<string, T[]> } {
+  const values: unknown[] = [];
+  const found = new TextMap<string, T[]>();
+  for (const { id, value } of keys) {
+    if (found.has(id)) continue;
+    found.set(id, []);
+    values.push(value);
+  }
+  return { values, found };
 }
 
 /**

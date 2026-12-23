@@ -26,9 +26,11 @@ import { OVERFLOW_COLUMN, encodeValue, jsonText, type SqlDialect } from "./diale
 import { asciiLower } from "../../expressions/nodes.ts";
 import { applyFn, parseValue } from "../../expressions/values.ts";
 import { hasNode, holdsData } from "../../expressions/names.ts";
+import { textGrowth } from "../../expressions/textGrowth.ts";
 import { conjuncts } from "../util/scan.ts";
 import { formatVector, parseVector, vectorDimensions } from "../../core/vector.ts";
-import { applied, arithFragment, truncated, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand, valueKind } from "./valueSql.ts";
+import { applied, arithFragment, coalesceFragment, compareFragment, concatFragment, double, negFragment, truncated } from "./valueSql.ts";
+import { nullability, numericOperand, valueKind } from "./valueSql.ts";
 
 export interface SqlFrag {
   sql: string;
@@ -528,6 +530,68 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
  * is taken as a column.
  */
 export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  const outermost = allowed === 0;
+  if (outermost) {
+    if (textGrowth(node) > MAX_GROWTH) return null;
+    allowed = allowance(node);
+  }
+  try {
+    const compiled = compileNode(node, d, columns);
+    return compiled && sizeOf(compiled) <= allowed ? compiled : null;
+  } finally {
+    if (outermost) allowed = 0;
+  }
+}
+
+/**
+ * How large the SQL of the value expression that is being compiled may get, its parameters included; 0 while none is.
+ * A fragment that names its operand twice (a divisor, both sides of a comparison) is there twice with everything
+ * the operand is computed from, so that a dozen of them in one another, a few hundred bytes, made a statement that
+ * no database gets through. So each fragment is measured as it is put together, and one that has grown far beyond
+ * the expression isn't sent: the records are read and the expression is computed here, once for each.
+ */
+let allowed = 0;
+
+/**
+ * How many times as long as what it is made of a database may make a text (`textGrowth`). It has no bound of its own for
+ * one, SQLite makes it within this process, and in memory there is one (`applyFn`).
+ */
+const MAX_GROWTH = 20;
+
+/** What any expression may take, and what each of its nodes adds. (MySQL folds case with 26 `REPLACE`s.) */
+const BASE_SIZE = 10_000;
+const NODE_SIZE = 700;
+
+function allowance(node: ValueNode): number {
+  let size = BASE_SIZE;
+  const add = (part: unknown): void => {
+    if (typeof part === "string") size += 3 * part.length;
+    else if (Array.isArray(part)) part.forEach(add);
+    else if (typeof part === "object" && part !== null) {
+      size += NODE_SIZE;
+      Object.values(part).forEach(add);
+    }
+  };
+  add(node);
+  return size;
+}
+
+const sizeOf = ({ sql, params }: SqlFrag): number =>
+  params.reduce<number>((size, param) => size + (typeof param === "string" ? param.length : 1), sql.length);
+
+/** The operands compiled, or `null` where one can't be, or they are too large together (`allowed`). */
+function compileAll(nodes: readonly ValueNode[], compile: (node: ValueNode) => SqlFrag | null): SqlFrag[] | null {
+  const parts: SqlFrag[] = [];
+  let size = 0;
+  for (const node of nodes) {
+    const part = compile(node);
+    if (!part || (size += sizeOf(part)) > allowed) return null;
+    parts.push(part);
+  }
+  return parts;
+}
+
+function compileNode(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
   const value = (operand: ValueNode) => compileValue(operand, d, columns);
   // A column, and what is computed from it, has one type: a value that is now a number and now text has none.
   if (valueKind(node, (path) => columns?.get(path)) === "mixed") return null;
@@ -552,38 +616,37 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       if (isBigintKey(node.value as unknown) || isDecimalKey(node.value as unknown)) return null; // no column holds a key
       return { sql: "?", params: [node.value] };
     case "arith": {
-      const ps = node.operands.map((operand) => numberValue(operand, d, columns));
-      if (ps.some((p) => !p)) return null;
+      const ps = compileAll(node.operands, (operand) => numberValue(operand, d, columns));
+      if (!ps?.length) return null;
       // Only a binary division/modulo pushes down (the shared assembler guards a zero divisor); a
       // longer chain scans (rare). Null-coercion + the divide guard live in `valueSql` so this stays
       // in exact parity with the SQLite compiler and the in-memory reference.
       if ((node.op === "/" || node.op === "%") && ps.length !== 2) return null;
-      if (node.op === "&" || node.op === "|" || node.op === "^") return d.bitwise === false ? null : bitwiseFragment(node.op, ps as SqlFrag[], d);
-      return arithFragment(node.op, ps as SqlFrag[], d.truncate, d.name === "mysql" ? "1e0" : "1.0");
+      const whole = node.operands.map((operand) => isWhole(operand, columns));
+      if (node.op === "&" || node.op === "|" || node.op === "^") return d.bitwise === false ? null : bitwiseFragment(node.op, ps, whole, d);
+      return arithFragment(node.op, ps, d, whole.every(Boolean));
     }
     case "neg": {
       const i = numberValue(node.operand, d, columns);
       return i && negFragment(i);
     }
     case "concat": {
-      const ps = node.operands.map((operand) => textValue(operand, d, columns));
-      if (ps.some((p) => !p)) return null;
-      return concatFragment(ps as SqlFrag[], (sqls) => d.concat(sqls));
+      const ps = compileAll(node.operands, (operand) => textValue(operand, d, columns));
+      return ps && concatFragment(ps, (sqls) => d.concat(sqls));
     }
     case "coalesce": {
-      const ps = node.operands.map(value);
-      if (ps.some((p) => !p)) return null;
-      return coalesceFragment(ps as SqlFrag[]);
+      const ps = compileAll(node.operands, value);
+      return ps && coalesceFragment(ps);
     }
     case "vcompare":
       return compileComparison(node.op, node.left, node.right, d, columns);
     case "vand":
     case "vor": {
-      const ps = node.operands.map((operand) => compileTruth(operand, d, columns));
-      if (ps.some((p) => !p)) return null;
+      const ps = compileAll(node.operands, (operand) => compileTruth(operand, d, columns));
+      if (!ps) return null;
       if (ps.length === 0) return { sql: node.type === "vand" ? "TRUE" : "FALSE", params: [] };
       const join = node.type === "vand" ? " AND " : " OR ";
-      return { sql: `(${ps.map((p) => p!.sql).join(join)})`, params: ps.flatMap((p) => p!.params) };
+      return { sql: `(${ps.map((p) => p.sql).join(join)})`, params: ps.flatMap((p) => p.params) };
     }
     case "vnot": {
       const i = compileTruth(node.operand, d, columns);
@@ -598,28 +661,27 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       };
     }
     case "switch": {
-      const params: JsonValue[] = [];
-      const whens: string[] = [];
-      for (const branch of node.branches) {
-        const w = compileTruth(branch.when, d, columns);
-        const t = value(branch.then);
-        if (!w || !t) return null;
-        params.push(...w.params, ...t.params);
-        whens.push(`WHEN ${w.sql} THEN ${t.sql}`);
-      }
-      const e = value(node.otherwise);
-      if (!e) return null;
-      params.push(...e.params);
-      return { sql: `CASE ${whens.join(" ")} ELSE ${e.sql} END`, params };
+      const tests = compileAll(node.branches.map((branch) => branch.when), (when) => compileTruth(when, d, columns));
+      const values = tests && compileAll(node.branches.map((branch) => branch.then), value);
+      const e = values && value(node.otherwise);
+      if (!tests || !values || !e) return null;
+      return {
+        sql: `CASE ${tests.map((test, i) => `WHEN ${test.sql} THEN ${values[i]!.sql}`).join(" ")} ELSE ${e.sql} END`,
+        params: [...tests.flatMap((test, i) => [...test.params, ...values[i]!.params]), ...e.params]
+      };
     }
     case "fn": {
       if (node.operand.type === "lit") {
         const constant = workedOut(node);
         return constant.type === "lit" && constant.value === null ? null : value(constant); // Postgres sums no bare NULL
       }
-      const operand = value(node.operand);
+      let operand = value(node.operand);
       if (!operand) return null;
       const { fn } = node;
+      // A text column can still hold another type on SQLite, whose `length(5)` is 1 and `lower(5)` '5'.
+      if (d.name === "sqlite" && node.operand.type === "field" && textOperand(node.operand, columns)) {
+        operand = { sql: `CASE typeof(${operand.sql}) WHEN 'text' THEN ${operand.sql} END`, params: [] };
+      }
       if (fn === "length" || fn === "substr" || fn === "replaceAll" || fn === "md5") {
         if (!textOperand(node.operand, columns)) return null;
         return applied(operand, (sql) => d.stringFn?.(fn, sql, node.args ?? []));
@@ -664,6 +726,14 @@ function textValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string,
   const kind = valueKind(node, (path) => columns?.get(path));
   if (kind === "boolean" || (kind === "number" && (d.name === "postgres" || numericKind(node, columns) !== "integer"))) return null;
   return compileValue(node, d, columns);
+}
+
+/** Whether a value expression is a 64-bit integer (or null) on every row, to the engine as well. */
+function isWhole(node: ValueNode, columns?: ReadonlyMap<string, string>): boolean {
+  if (node.type === "arith" && node.op === "%") return node.operands.every((operand) => isWhole(operand, columns));
+  if (node.type === "arith") return "&|^".includes(node.op);
+  if ((node.type === "fn" && node.fn === "length") || (node.type === "lit" && node.value === null)) return true;
+  return numericKind(node, columns) === "integer";
 }
 
 /** Whether the text `node` gives comes from a text column, whose collation it is then compared by. */
@@ -1049,25 +1119,29 @@ function compileBigintIn(kind: "in" | "nin", property: string, values: JsonValue
 
 /**
  * A bitwise operator over operands as signed 64-bit integers, folded left — the reference's `bitwise`.
- * Each operand is coalesced to 0 and truncated toward zero, then cast: Postgres's operators need
- * `bigint` (XOR is `#` there), MySQL's return `BIGINT UNSIGNED` (cast back to signed), and SQLite has no
- * XOR (`(a | b) - (a & b)`).
+ * Each operand is coalesced to 0 and cast: Postgres's operators need `bigint` (XOR is `#` there), MySQL's return
+ * `BIGINT UNSIGNED` (cast back to signed), and SQLite has no XOR (`(a | b) - (a & b)`). One that isn't a `whole` number
+ * is truncated toward zero, and past 64 bits wrapped as the reference wraps it, where the cast would fail the
+ * statement on Postgres: less 2^64 as often as it takes (exact in doubles, which are multiples of it out there).
  */
-function bitwiseFragment(op: "&" | "|" | "^", parts: SqlFrag[], d: SqlDialect): SqlFrag {
-  const int = (part: SqlFrag): SqlFrag => {
+function bitwiseFragment(op: "&" | "|" | "^", parts: SqlFrag[], whole: boolean[], d: SqlDialect): SqlFrag | null {
+  const type = d.name === "postgres" ? "bigint" : d.name === "mysql" ? "SIGNED" : "INTEGER";
+  const int = (part: SqlFrag, i: number): SqlFrag => {
     const coalesced = { sql: `COALESCE(${part.sql}, 0)`, params: part.params };
-    // Postgres: the dialect's truncation is already a bigint (and pg-mem has no `trunc(integer)`).
-    if (d.name === "postgres") return truncated(coalesced, d.truncate);
-    if (d.name === "mysql") return { sql: `CAST(truncate(${coalesced.sql}, 0) AS SIGNED)`, params: coalesced.params };
-    return { sql: `CAST(${coalesced.sql} AS INTEGER)`, params: coalesced.params };
+    if (whole[i] || d.name === "sqlite") return { sql: `CAST(${coalesced.sql} AS ${type})`, params: part.params };
+    const wrap = (x: string) => `${x} - 18446744073709551616e0 * ceil(floor(${x} / 9223372036854775808e0) / 2)`;
+    const wrapped = truncated(truncated(double(coalesced, d), wrap), d.truncate);
+    return { sql: `CAST(${wrapped.sql} AS ${type})`, params: wrapped.params };
   };
-  const pair = (a: SqlFrag, b: SqlFrag): SqlFrag => {
-    const params = [...a.params, ...b.params];
-    if (d.name === "postgres") return { sql: `(${a.sql} ${op === "^" ? "#" : op} ${b.sql})`, params };
-    if (d.name === "mysql") return { sql: `CAST((${a.sql} ${op} ${b.sql}) AS SIGNED)`, params };
-    if (op !== "^") return { sql: `(${a.sql} ${op} ${b.sql})`, params };
-    return { sql: `((${a.sql} | ${b.sql}) - (${a.sql} & ${b.sql}))`, params: [...params, ...params] };
-  };
-  const [first, ...rest] = parts.map(int);
-  return rest.reduce(pair, first!);
+  let result = int(parts[0]!, 0);
+  for (let i = 1; i < parts.length; i++) {
+    const next = int(parts[i]!, i);
+    const params = [...result.params, ...next.params];
+    if (d.name === "postgres") result = { sql: `(${result.sql} ${op === "^" ? "#" : op} ${next.sql})`, params };
+    else if (d.name === "mysql") result = { sql: `CAST((${result.sql} ${op} ${next.sql}) AS SIGNED)`, params };
+    else if (op !== "^") result = { sql: `(${result.sql} ${op} ${next.sql})`, params };
+    else result = { sql: `((${result.sql} | ${next.sql}) - (${result.sql} & ${next.sql}))`, params: [...params, ...params] };
+    if (sizeOf(result) > allowed) return null;
+  }
+  return result;
 }

@@ -60,6 +60,7 @@ import { applyPatch, sameValue } from "../../repository/patch.ts";
 import { PatchContentionError } from "../../repository/returning.ts";
 import { compileAggregate, compileOrder, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, leftToMemory, longestList, mayFail, sortableColumn, supersetOf, type SqlFrag } from "./compile.ts";
 import {
+  castTruncate,
   encodeValue,
   jsonText,
   fieldTypeOfColumn,
@@ -71,10 +72,12 @@ import {
   MYSQL_PREFIXED_TYPES,
   OVERFLOW_COLUMN,
   physicalIndexName,
+  postgresDialect,
   type IndexKey,
   type VectorColumnType,
   type SqlDialect
 } from "./dialect.ts";
+import { checkPaired } from "../util/inlineSql.ts";
 import { DuplicateTries } from "../util/duplicateTries.ts";
 import { RemovalConditions, unmet as unmetRemoval } from "../util/removals.ts";
 import { RemovalConditionError } from "../../core/errors.ts";
@@ -1314,8 +1317,8 @@ export class SqlBackend
     const where = cols ? compileWhere(plan.where, dialect, cols) : null;
     const order = cols ? compileOrder(plan.order, dialect, cols) : plan.order.length ? null : { sql: "", params: [] };
     if (where && order) {
-      const sql = dialect.finalize(`SELECT ${this.selected(plan)} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}` + order.sql + this.pagingClause(plan));
-      const rows = await this.exec.run(sql, coerce([...where.params, ...order.params]));
+      const sql = `SELECT ${this.selected(plan)} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}` + order.sql + this.pagingClause(plan);
+      const rows = await this.exec.run(...statement(dialect, sql, [...where.params, ...order.params]));
       return this.project(rows.map((r) => this.decodeRow(plan.model, r)), plan.project);
     }
     // Scan fallback: read what the compilable part of the filter narrows to, and evaluate the whole
@@ -1532,8 +1535,8 @@ export class SqlBackend
         ...(vector.version >= 8 ? { "hnsw.iterative_scan": "relaxed_order" } : {})
       };
       const distance = dialect.vector!.distance(vector.schema, column, type, dimensions, search.metric);
-      const sql = dialect.finalize(`SELECT *, ${distance} AS "__distance" ${matching} ORDER BY "__distance"${dialect.paging(search.limit, 0)}`);
-      const params = coerce([query, ...where.params]);
+      const nearest = `SELECT *, ${distance} AS "__distance" ${matching} ORDER BY "__distance"${dialect.paging(search.limit, 0)}`;
+      const [sql, params] = statement(dialect, nearest, [query, ...where.params]);
       const hits = scored(await (this.exec.runWith ? this.exec.runWith(settings, sql, params) : this.exec.run(sql, params)));
       // HNSW filters what it found, so a strict filter can leave fewer than match.
       if (hits.length >= search.limit) return hits;
@@ -1552,12 +1555,14 @@ export class SqlBackend
       const sql =
         `SELECT *, CASE WHEN ${suspect} THEN NOT ${inRange(norm)} ELSE FALSE END AS "__outside" FROM (SELECT *, ${distance} AS "__distance" ${matching}${condition} OFFSET 0) "__near" ` +
         `ORDER BY "__outside" DESC, "__distance", ${dialect.column("uuid")}${dialect.paging(search.limit, 0)}`;
-      return this.exec.run(dialect.finalize(sql), coerce([query, ...where.params]));
+      return this.exec.run(...statement(dialect, sql, [query, ...where.params]));
     };
     const rows = await exact();
     if (rows[0]?.__outside !== true) return scored(rows);
     // Some stored vectors are outside it: those are scored here, and only the others in the database.
-    const outside = await this.exec.run(dialect.finalize(`SELECT * ${matching} AND NOT ${inRange(norm)}${dialect.paging(MAX_OUTSIDE + 1, 0)}`), coerce(where.params));
+    const outside = await this.exec.run(
+      ...statement(dialect, `SELECT * ${matching} AND NOT ${inRange(norm)}${dialect.paging(MAX_OUTSIDE + 1, 0)}`, where.params)
+    );
     return outside.length > MAX_OUTSIDE ? null : scored([...outside, ...(await exact(` AND ${inRange(norm)}`))]);
   }
 
@@ -1735,12 +1740,11 @@ export class SqlBackend
     const match = phrases(include, asked.match === "any" ? " OR " : " AND ") + (exclude.length ? ` NOT ${phrases(exclude, " OR ")}` : "");
     const q = (name: string) => this.dialect.column(name);
     const [t, f] = [q("__t"), q(table)];
-    const sql = this.dialect.finalize(
+    const sql =
       `SELECT ${t}.*, -bm25(${f}) AS ${q("__score")} FROM ${f} JOIN (SELECT rowid AS ${q("__rowid")}, * FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}) ${t} ` +
         `ON ${t}.${q("__rowid")} = ${f}.rowid WHERE ${f} MATCH ? ORDER BY ${q("__score")} DESC, ${t}.${q("uuid")} ASC` +
-        this.pagingClause(plan)
-    );
-    const rows = await this.exec.run(sql, coerce([...where.params, match]));
+        this.pagingClause(plan);
+    const rows = await this.exec.run(...statement(this.dialect, sql, [...where.params, match]));
     return rows.map((raw) => {
       const { __score: score, __rowid: _rowid, ...row } = raw;
       return { row: this.decodeRow(plan.model, row), score: Number(score) };
@@ -1772,12 +1776,11 @@ export class SqlBackend
     if (include.length + exclude.length === 0) return null;
     const { condition, score } = fullTextSearch(fullText, columns, config, query, include, exclude, asked.match === "any") ?? {};
     if (!condition || !score) return null;
-    const sql = dialect.finalize(
+    const sql =
       `SELECT *, ${score.sql} AS "__score" FROM ${dialect.ref(plan.model)} WHERE ${where.sql} AND ${condition.sql}` +
         ` ORDER BY "__score" DESC, ${dialect.column("uuid")} ASC` +
-        this.pagingClause(plan)
-    );
-    const rows = await this.exec.run(sql, coerce([...score.params, ...where.params, ...condition.params]));
+        this.pagingClause(plan);
+    const rows = await this.exec.run(...statement(dialect, sql, [...score.params, ...where.params, ...condition.params]));
     return rows.map((raw) => {
       const { __score: score, ...row } = raw;
       return { row: this.decodeRow(plan.model, row), score: Number(score) };
@@ -1820,12 +1823,11 @@ export class SqlBackend
     const select = [...lnames.map((c, i) => `${l}.${q(c)} AS ${q(`l${i}`)}`), ...rnames.map((c, i) => `${r}.${q(c)} AS ${q(`r${i}`)}`)].join(", ");
     const { start, end } = left.paging;
     const page = [`${l}.${ln} > ${Math.max(0, Math.floor(start))}`, ...(end !== undefined ? [`${l}.${ln} <= ${Math.max(0, Math.floor(end))}`] : [])].join(" AND ");
-    const sql = dialect.finalize(
+    const sql =
       `SELECT ${select} FROM ${numbered(left.model, lo.keys, lw.sql, ln)} ${l} ` +
         `${kind === "left" ? "LEFT JOIN" : "JOIN"} ${numbered(right.model, ro.keys, rw.sql, rn)} ${r} ON ${r}.${q(on.remote)} = ${l}.${q(on.local)} ` +
-        `WHERE ${page} ORDER BY ${l}.${ln} ASC, ${r}.${rn} ASC`
-    );
-    const rows = await this.exec.run(sql, coerce([...lo.params, ...lw.params, ...ro.params, ...rw.params]));
+        `WHERE ${page} ORDER BY ${l}.${ln} ASC, ${r}.${rn} ASC`;
+    const rows = await this.exec.run(...statement(dialect, sql, [...lo.params, ...lw.params, ...ro.params, ...rw.params]));
     const side = (row: Record<string, unknown>, names: string[], prefix: string) => Object.fromEntries(names.map((c, i) => [c, row[`${prefix}${i}`]]));
     return rows.map((row) => {
       const rightRow = side(row, rnames, "r");
@@ -1866,7 +1868,7 @@ export class SqlBackend
     const t = dialect.ref(plan.model);
     const q = (name: string) => dialect.column(name);
     const [walk, id, depth, w, p, n, m] = ["__walk", "__id", "__depth", "__w", "__p", "__n", "__m"].map(q) as [string, string, string, string, string, string, string];
-    const sql = dialect.finalize(
+    const sql =
       `WITH RECURSIVE ${walk}(${id}, ${depth}) AS (` +
         `SELECT ${q("uuid")}, 0 FROM ${t} WHERE ${start.sql} ` +
         `UNION SELECT ${n}.${q("uuid")}, ${w}.${depth} + 1 FROM ${walk} ${w} ` +
@@ -1875,9 +1877,8 @@ export class SqlBackend
         `WHERE ${w}.${depth} < ?) ` +
         `SELECT ${t}.*, ${m}.${depth} AS ${depth} FROM ${t} ` +
         `JOIN (SELECT ${id}, MIN(${depth}) AS ${depth} FROM ${walk} GROUP BY ${id}) ${m} ON ${t}.${q("uuid")} = ${m}.${id} ` +
-        `ORDER BY ${[`${m}.${depth} ASC`, ...order.keys, `${t}.${q("uuid")} ASC`].join(", ")}`
-    );
-    const rows = await this.exec.run(sql, coerce([...start.params, ...next.params, bound, ...order.params]));
+        `ORDER BY ${[`${m}.${depth} ASC`, ...order.keys, `${t}.${q("uuid")} ASC`].join(", ")}`;
+    const rows = await this.exec.run(...statement(dialect, sql, [...start.params, ...next.params, bound, ...order.params]));
     return rows.map((raw) => {
       const { __depth, ...row } = raw;
       return { row: this.decodeRow(plan.model, row), depth: Number(__depth) };
@@ -1945,7 +1946,9 @@ export class SqlBackend
     const narrowed = superset && compileWhere(superset, dialect, cols);
     const columns = this.selected({ model, project: cols && needed });
     const rows = narrowed
-      ? await this.exec.run(dialect.finalize(`SELECT ${columns} FROM ${this.dialect.ref(model)} WHERE ${narrowed.sql}`), coerce(narrowed.params))
+      ? await this.exec.run(
+        ...statement(dialect, `SELECT ${columns} FROM ${this.dialect.ref(model)} WHERE ${narrowed.sql}`, narrowed.params)
+      )
       : await this.exec.run(`SELECT ${columns} FROM ${this.dialect.ref(model)}`, []);
     this.scanned({ model, where, narrowed: !!narrowed, rows: rows.length });
     return rows.map((r) => this.decodeRow(model, r));
@@ -1968,8 +1971,8 @@ export class SqlBackend
     const dialect = this.withRelated(await this.readDialect(plan), plan.model);
     const where = this.schemas.has(plan.model) ? compileWhere(plan.where, dialect, this.columnTypes(plan.model)) : null;
     if (where) {
-      const sql = dialect.finalize(`SELECT COUNT(*) AS n FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}`);
-      const row = (await this.exec.run(sql, coerce(where.params)))[0] as { n: unknown } | undefined;
+      const sql = `SELECT COUNT(*) AS n FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}`;
+      const row = (await this.exec.run(...statement(dialect, sql, where.params)))[0] as { n: unknown } | undefined;
       return row ? Number(row.n) : 0;
     }
     const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
@@ -1986,10 +1989,8 @@ export class SqlBackend
     const repeatKeys = !!this.dialect.collation && plan.groupBy.length > 0 && (await this.alterDialect()) !== this.dialect;
     const agg = cols ? compileAggregate(plan, dialect, cols, repeatKeys) : null;
     if (where && agg) {
-      const sql = dialect.finalize(
-        `SELECT ${agg.columns} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}${agg.groupBy}`
-      );
-      const rows = await this.exec.run(sql, coerce([...agg.params, ...where.params, ...agg.groupParams]));
+      const sql = `SELECT ${agg.columns} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}${agg.groupBy}`;
+      const rows = await this.exec.run(...statement(dialect, sql, [...agg.params, ...where.params, ...agg.groupParams]));
       return rows.map((row) => ({
         key: plan.groupBy.map((_, i) => {
           const value = row[`g${i}`] as JsonValue;
@@ -2023,8 +2024,8 @@ export class SqlBackend
     const ranked = `SELECT *, ${win.columns} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}`;
     // `topPerGroup`: the rows past the cut never leave the store.
     const kept = plan.keep ? plan.functions.findIndex((fn) => fn.name === plan.keep!.name) : -1;
-    const sql = dialect.finalize(kept >= 0 ? `SELECT * FROM (${ranked}) ranked WHERE w${kept} <= ${Number(plan.keep!.max)}` : ranked);
-    const rows = await this.exec.run(sql, coerce([...win.params, ...where.params]));
+    const sql = kept >= 0 ? `SELECT * FROM (${ranked}) ranked WHERE w${kept} <= ${Number(plan.keep!.max)}` : ranked;
+    const rows = await this.exec.run(...statement(dialect, sql, [...win.params, ...where.params]));
     return rows.map((r) => {
       const decoded = this.decodeRow(plan.model, r);
       plan.functions.forEach((fn, i) => (decoded[fn.name] = Number(r[`w${i}`] ?? 0)));
@@ -2233,7 +2234,9 @@ export class SqlBackend
         if (filter && !exec.batchOnly && uuids.length * 2 + filter.params.length <= this.maxParams) {
           const { sql, params } = this.meeting(group, uuids);
           const matching = `SELECT ${key} AS uuid FROM ${this.dialect.ref(model)} WHERE ${sql} ORDER BY ${key}`;
-          const rows = await exec.run(this.dialect.finalize(this.dialect.name === "sqlite" ? matching : `${matching} FOR UPDATE`), params);
+          const rows = await exec.run(
+            ...statement(this.dialect, this.dialect.name === "sqlite" ? matching : `${matching} FOR UPDATE`, params)
+          );
           const met = new Set(rows.map((row) => String(row.uuid)));
           for (const change of chunk) settle(change, met.has(uuidOf(change)) || unmetRemoval(change));
           continue;
@@ -2261,23 +2264,24 @@ export class SqlBackend
    * alone: a database is free to compute it on others first, and a failure over one would tell of a record that
    * whoever removes these may not be able to read.
    */
-  private meeting({ where, filter }: RemovalGroup, uuids: readonly string[]): { sql: string; params: unknown[] } {
+  private meeting({ where, filter }: RemovalGroup, uuids: readonly string[]): SqlFrag {
     const named = `${this.dialect.column("uuid")} IN (${uuids.map(() => "?").join(", ")})`;
-    if (!this.failsApart({ where })) return { sql: `${named} AND (${filter!.sql})`, params: coerce([...uuids, ...filter!.params]) };
-    return { sql: `${named} AND CASE WHEN ${named} THEN (${filter!.sql}) ELSE FALSE END`, params: coerce([...uuids, ...uuids, ...filter!.params]) };
+    if (!this.failsApart({ where })) return { sql: `${named} AND (${filter!.sql})`, params: [...uuids, ...filter!.params] };
+    return { sql: `${named} AND CASE WHEN ${named} THEN (${filter!.sql}) ELSE FALSE END`, params: [...uuids, ...uuids, ...filter!.params] };
   }
 
   /** Make the removals their own statements decide (`judgeRemovals`); those that remove nothing go into `kept`. */
   private async removeConditionally(exec: SqlExecutor, { byStatement, asRead }: JudgedRemovals, kept: Set<PersistedChange>, settled: Array<Promise<unknown>>): Promise<void> {
     const key = this.dialect.column("uuid");
     /** Run a statement now, or with the batch: its rows then come once that has run. */
-    const run = async (sql: string, params: unknown[], then: (rows: Record<string, unknown>[]) => void): Promise<void> => {
-      if (!exec.queue) return then(await exec.run(this.dialect.finalize(sql), params));
-      const queued = exec.queue(this.dialect.finalize(sql), params).then(then);
+    const run = async (sql: string, params: JsonValue[], then: (rows: Record<string, unknown>[]) => void): Promise<void> => {
+      const whole = statement(this.dialect, sql, params);
+      if (!exec.queue) return then(await exec.run(...whole));
+      const queued = exec.queue(...whole).then(then);
       queued.catch(() => {}); // a failed batch fails the persist itself
       settled.push(queued);
     };
-    const remove = (changes: readonly PersistedChange[], where: string, params: unknown[]) =>
+    const remove = (changes: readonly PersistedChange[], where: string, params: JsonValue[]) =>
       run(`DELETE FROM ${this.dialect.ref(changes[0]!.model)} WHERE ${where} RETURNING ${key}`, params, (rows) => {
         const gone = new Set(rows.map((row) => String(row.uuid)));
         for (const change of changes) if (!gone.has(String(change.record.uuid))) kept.add(change);
@@ -2291,7 +2295,7 @@ export class SqlBackend
     }
     for (const [change, row] of asRead) {
       const same = this.columns(change.model).map((column) => `${this.dialect.column(column)} IS ?`).join(" AND ");
-      const params = coerce(this.encodeRow(change.model, row) as JsonValue[]);
+      const params = this.encodeRow(change.model, row) as JsonValue[];
       // A batch can't be left half way: where the row has changed, this statement fails, and takes all of it down.
       const check = `SELECT json(CASE WHEN EXISTS (SELECT 1 FROM ${this.dialect.ref(change.model)} WHERE ${same}) THEN '1' ELSE '{' END)`;
       if (change.unmet === "fail") await run(check, params, () => {});
@@ -2438,7 +2442,9 @@ export class SqlBackend
     if (!where || assignments.length === 0) return null;
     const sql = `UPDATE ${this.dialect.ref(model)} SET ${assignments.map((a) => a.sql).join(", ")} WHERE ${where.sql} RETURNING *`;
     try {
-      const rows = await this.exec.run(this.dialect.finalize(sql), coerce([...assignments.flatMap((a) => a.params), ...where.params] as JsonValue[]));
+      const rows = await this.exec.run(
+        ...statement(this.dialect, sql, [...assignments.flatMap((a) => a.params), ...where.params] as JsonValue[])
+      );
       return rows.map((row) => this.decodeRow(model, row));
     } catch (error) {
       throw this.uniqueViolation(error) ?? error;
@@ -2470,7 +2476,9 @@ export class SqlBackend
           `WHERE ${this.dialect.column("uuid")} = ? AND ${changed.map((i) => `${this.dialect.column(columns[i]!)} IS ?`).join(" AND ")} RETURNING *`;
         let rows: Record<string, unknown>[];
         try {
-          rows = await this.exec.run(this.dialect.finalize(sql), coerce([...changed.map((i) => next[i]), uuid, ...changed.map((i) => old[i])] as JsonValue[]));
+          rows = await this.exec.run(
+            ...statement(this.dialect, sql, [...changed.map((i) => next[i]), uuid, ...changed.map((i) => old[i])] as JsonValue[])
+          );
         } catch (error) {
           throw this.uniqueViolation(error) ?? error;
         }
@@ -2998,7 +3006,7 @@ export class SqlBackend
     const serialized = JSON.stringify(plan);
     // Nor `substr` (the string functions).
     const foldsCase = !!this.dialect.collation && (!!this.dialect.caseFold || !!this.dialect.stringFn) && FOLDS_CASE.test(serialized);
-    // Nor bitwise operators, nor `jsonb_typeof` / `#>` (the JSON tests).
+    // Nor bitwise operators and `trunc`, nor `jsonb_typeof` / `#>` (the JSON tests).
     const bitwise = !!this.dialect.collation && BITWISE.test(serialized);
     const json = !!this.dialect.collation && !!this.dialect.json && JSON_TEST.test(serialized);
     // Nor a collation in an expression.
@@ -3465,7 +3473,7 @@ export class SqlBackend
         for (const batch of batches(tuples, batchSize, d.anyOf ? Number.POSITIVE_INFINITY : MAX_BATCH_LENGTH, lengthOf)) {
           const keys = keyPredicate(batch);
           const found = `SELECT uuid FROM ${d.ref(model)} WHERE ${listed ? "" : `${notIn.sql} AND `}${keys.sql} AND ${scope.sql}${listed ? "" : " LIMIT 1"}`;
-          const rows = await exec.run(d.finalize(found), coerce([...(listed ? [] : notIn.params), ...keys.params, ...scope.params]));
+          const rows = await exec.run(...statement(d, found, [...(listed ? [] : notIn.params), ...keys.params, ...scope.params]));
           if (rows.some((row) => !listed || !freed.has(String(row.uuid)))) throw new UniqueConstraintError(model, fields);
         }
       }
@@ -3586,6 +3594,16 @@ function finishAggregate(op: string, finish: "values" | "ratio" | "text" | undef
   if (nums.length === 0) return 0;
   const sum = compensatedSum(nums);
   return op === "avg" ? sum / nums.length : sum;
+}
+
+/**
+ * A statement put together from compiled fragments, as the executor takes it. Its placeholders and values are counted:
+ * mysql2 writes the values into the text itself and drops those left over, so one too many early in a statement would
+ * put every later one in the place of another without a word, an access policy's with it.
+ */
+function statement(dialect: SqlDialect, sql: string, params: JsonValue[]): [sql: string, params: unknown[]] {
+  checkPaired(sql, params);
+  return [dialect.finalize(sql), coerce(params)];
 }
 
 /** Coerce filter params to driver-bindable values (booleans → 1/0, objects → JSON text). */
@@ -3819,6 +3837,7 @@ function withoutCollation(dialect: SqlDialect): SqlDialect {
     fullText: undefined, // no `tsvector`: search is the portable one
     vector: undefined, // no pgvector
     bitwise: false,
+    truncate: dialect.truncate === postgresDialect.truncate ? castTruncate : dialect.truncate, // no `trunc`
     collation: undefined
   };
 }
@@ -3918,8 +3937,8 @@ const TEXT_LITERAL = /"type":"lit","value":"/;
 /** A serialized plan that folds case or cuts text (`lower`/`upper`, the string functions). */
 const FOLDS_CASE = /"type":"fn","fn":"(lower|upper|length|substr|replaceAll|md5)"/;
 
-/** A serialized plan with a bitwise operator (`bitAnd`/`bitOr`/`bitXor`). */
-const BITWISE = /"type":"arith","op":"[&|^]"/;
+/** A serialized plan with a bitwise operator (`bitAnd`/`bitOr`/`bitXor`), or one that cuts a number's fraction off (`mod`, `toInt`). */
+const BITWISE = /"type":"arith","op":"[&|^%]"|"fn":"toInt"/;
 
 /** A serialized plan with a JSON test (`exists`/`size`/`contains`). */
 const JSON_TEST = /"type":"(exists|size|contains)"/;

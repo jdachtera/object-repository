@@ -14,7 +14,8 @@ export const DECIMAL_MAX_PRECISION = 34;
 /** The most fraction digits: MySQL's DECIMAL keeps at most 30. */
 export const DECIMAL_MAX_SCALE = 30;
 
-const KEY = /^\u0000d(\d\d)(\d+)$/;
+/** One digit more than the precision. No longer: a key may come from a client, and each use reads the digits. */
+const KEY = /^\u0000d(\d\d)(\d{2,35})$/;
 const TEXT = /^([+-])?(\d+)(?:\.(\d+))?$/;
 
 /** A decimal field's stored type tag, `decimal(<precision>,<scale>)`, carrying both into DDL and migrations. */
@@ -55,8 +56,12 @@ export function decimalUnits(value: unknown, precision: number, scale: number): 
   if (!match) return `Expected a decimal, got ${JSON.stringify(value)}`;
   const [, sign, whole, fraction = ""] = match;
   if (fraction.length > scale) return `Expected at most ${scale} decimal places, got ${JSON.stringify(text)}`;
-  const units = BigInt(whole! + fraction.padEnd(scale, "0"));
-  if (units >= 10n ** BigInt(precision)) return `Expected at most ${precision} digits (${precision - scale} before the point), got ${JSON.stringify(text)}`;
+  // Told by their number, before they are read: a million digits are half a second of work.
+  const digits = whole!.replace(/^0+/, "");
+  if (digits.length > precision - scale) {
+    return `Expected at most ${precision} digits (${precision - scale} before the point), got ${JSON.stringify(text)}`;
+  }
+  const units = BigInt(digits + fraction.padEnd(scale, "0"));
   return sign === "-" ? -units : units;
 }
 
@@ -121,7 +126,20 @@ export function ownDecimalKey(text: string): string | null {
 }
 
 /** Plain decimal digits without the zeros a fraction ends in. */
-const withoutZeros = (text: string): string => (text.includes(".") ? text.replace(/\.?0+$/, "") : text);
+const withoutZeros = (text: string): string => (text.includes(".") && text.endsWith("0") ? trimmed(text) : text);
+
+/**
+ * A fraction without the zeros it ends in, nor a point nothing follows. By a loop: `/0+$/` starts again at every zero of
+ * a run that doesn't end the text, so `1e-80000` took it half a minute.
+ */
+function trimmed(text: string): string {
+  let end = text.length;
+  while (text[end - 1] === "0") end--;
+  return text.slice(0, text[end - 1] === "." ? end - 1 : end);
+}
+
+/** The largest exponent written out, either way: Decimal128's go from -6176 to 6111, and no `decimal()` holds as much. */
+const MAX_EXPONENT = 6200;
 
 /** Text in exponent form (`1.2E+3`, as Decimal128 or a float prints) as plain decimal digits. */
 export function plainDecimal(text: string): string {
@@ -130,10 +148,11 @@ export function plainDecimal(text: string): string {
   const [, sign, whole = "", fraction = "", exponentText] = match;
   const exponent = Number(exponentText);
   const digits = whole + fraction;
+  if (!digits || Math.abs(exponent) > MAX_EXPONENT) return text; // no decimal, as whoever reads it says
   const point = whole.length + exponent;
-  if (point <= 0) return `${sign}0.${"0".repeat(-point)}${digits}`.replace(/0+$/, "").replace(/\.$/, "");
+  if (point <= 0) return trimmed(`${sign}0.${"0".repeat(-point)}${digits}`);
   if (point >= digits.length) return `${sign}${digits}${"0".repeat(point - digits.length)}`;
-  return `${sign}${digits.slice(0, point)}.${digits.slice(point)}`.replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
+  return trimmed(`${sign}${digits.slice(0, point)}.${digits.slice(point)}`);
 }
 
 /** The SQL-side text of a key (`decimal(p,s)` columns bind and read canonical text). */

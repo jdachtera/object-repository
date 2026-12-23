@@ -49,7 +49,7 @@ export function bigintKeyOf(value: unknown): string | null {
   if (isBigintKey(value)) return value;
   if (typeof value === "bigint" || typeof value === "number") return bigintKey(value);
   // (`5.00`: a later build has made the column one of amounts, and this one still reads it.)
-  if (typeof value === "string" && /^-?\d+(\.0+)?$/.test(value)) return bigintKey(BigInt(value.split(".")[0]!));
+  if (typeof value === "string" && /^-?\d{1,40}(\.0+)?$/.test(value)) return bigintKey(BigInt(value.split(".")[0]!));
   if (typeof value === "object" && typeof (value as { toBigInt?: unknown }).toBigInt === "function") return bigintKey((value as { toBigInt(): bigint }).toBigInt());
   throw new TypeError(`Not a 64-bit integer: ${String(value)}`);
 }

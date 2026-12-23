@@ -56,6 +56,15 @@ for application-level gaps.
   pushed down on SQLite, Postgres, MySQL and Mongo (4.4 or later for `replaceAll`) over a text value.
   `md5(value)` hashes text's UTF-8 bytes to 32 lowercase hex digits, pushed down on Postgres and MySQL
   and computed in memory elsewhere.
+- **How much an expression may make:** in memory, a text of 4 million characters, and 256 million for all the
+  records of a sort or a grouping together; past that it fails with a `ValidationError`. One that could make a text
+  more than twenty times as long as what it is made of (`replaceAll` within `replaceAll`, one field joined to
+  itself again and again) isn't left to a SQL database, and more than a hundred times a client is refused
+  (`INVALID_REQUEST`). Nor
+  is one left to it whose SQL would double with every level (a remainder by a remainder by …): it is computed in
+  memory over the rows the rest of the filter reads. `onScan` reports both.
+- **Arithmetic is in doubles** on every engine, as in JavaScript: `mul(field("n"), field("m"))` past 2^63 is a large
+  number, not an error of the database. (Of `float()` fields a result past 1.8e308 is still one on Postgres and MySQL.)
 - **Ranking window functions:** `windowed({ partitionBy }, w => ({ r: w.rank() }))` with
   `rowNumber`/`rank`/`denseRank`, pushed down as `ROW_NUMBER()/RANK()/DENSE_RANK() OVER (…)` on SQL.
 - **Top-N per group:** `sort("createdAt", true).topPerGroup(3, { partitionBy: "author" })`, the first
@@ -123,7 +132,7 @@ a declared index names.)
 A `json()` field is stored as an opaque string, so a dotted path can't traverse it. Declare the field
 `embedded()` instead and `eq("paymentMethod.details.status", "active")` works on every engine, as does a
 dotted patch key: `patch(id, { "paymentMethod.details.status": set("void") })` writes inside the value
-(the Mongo facade still refuses a dotted `$set`, §5).
+(the Mongo facade still refuses a dotted `$set`, §5). `__proto__` is refused as a part of such a key.
 
 ### 4. Array-index and array-of-subdocs paths
 `'items.0'` and `'items.sku'` don't resolve. Through a declared `array()` field such a path is refused,

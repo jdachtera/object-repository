@@ -337,6 +337,18 @@ async function evaluateAs(
     decision.later.contract = later();
     if (!decision.contractResume) decision.owed = withFills(decision.owed, "contract", decision.later.contract, layouts, columnar);
   });
+  for (const { name, status, cursor, ops } of rows.values()) {
+    const fills = status === "applied" ? decodeFills(cursor) : null;
+    const strange = fills && ops.slice(fills.op).find((op) => op.kind !== "fillIndex");
+    if (!strange) continue;
+    blockers.push({
+      code: "JOURNAL_INCONSISTENT",
+      migration: name,
+      message:
+        `The journal says "${name}" has been applied, and that ${strange.kind} is still to be run for it. The library leaves only ` +
+        "the filling of indexes for later, so it didn't write that: find out who changed the journal, and clear the row's cursor."
+    });
+  }
   // Of a table this application doesn't define nothing can be filled: left to a build that does.
   const fillable = (op: MigrationOp) => !columnar || !("model" in op) || layouts[op.model] !== undefined;
   const unfilled = [...rows.values()]
