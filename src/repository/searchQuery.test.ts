@@ -242,6 +242,35 @@ describe("the engine's text index", () => {
     for (const plan of plans) expect(plan).toMatch(/Bitmap Index Scan on "?sq_docs_words/);
   });
 
+  on(["Postgres"], "ranks for many words by how often a text has each, not by how near they are to one another", async (backend) => {
+    const words = Array.from({ length: 64 }, (_, i) => `w${i}`);
+    const page = (times: number) => Array.from({ length: times }, () => words.join(" ")).join(" ");
+    const texts = { often: page(255), "often too": page(254), seldom: words.join(" "), "one missing": words.slice(1).join(" ") };
+    const { ranked } = await open(backend, texts);
+    const start = performance.now();
+    expect(await ranked(words.join(" "))).toEqual(["often", "often too", "seldom"]);
+    expect(await ranked(`"${words.join(" ")}"`, "any")).toEqual(["often", "often too", "seldom"]);
+    expect(performance.now() - start).toBeLessThan(3_000); // some 0.3 s; as many seconds for each long text when every place was compared
+  });
+
+  onEveryEngine(engines, "takes a query of hundreds of phrases as it takes one, without taking a text apart for each", async (backend) => {
+    const words = Array.from({ length: 400 }, (_, i) => `w${i}`);
+    const rest = Array.from({ length: 12_000 }, (_, i) => `x${i}`).join(" ");
+    const forth = `${words.join(" ")} ${rest}`;
+    const { search } = await open(backend, { forth, back: [...words].reverse().join(" "), other: `${words[0]} ${words[1]}` });
+    const phrases = (from: number, to: number, sign = "") =>
+      words.slice(from, to).map((word, i) => `${sign}"${word} ${words[from + i + 1]}"`).join(" ");
+    const start = performance.now();
+    const found = [
+      await search(phrases(0, 30)),
+      await search(`${words[0]} ${phrases(0, 399, "-")}`),
+      await search(`${words[0]} ${phrases(1, 399, "-")}`),
+      await search(phrases(1, 399), "any")
+    ];
+    expect(performance.now() - start).toBeLessThan(3_000); // on Postgres some 10 ms for each phrase, field and record before
+    return found;
+  });
+
   on(["Postgres"], "of a dialect with a rank of its own is asked as it always was", async (backend) => {
     await open(backend, TITLES);
     const { fullText } = postgresDialect;
