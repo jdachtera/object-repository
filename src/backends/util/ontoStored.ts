@@ -50,8 +50,10 @@ export const namesFields = (change: PersistedChange): boolean => change.dirty !=
 function withFields(record: JsonObject, from: JsonObject, fields: readonly string[]): JsonObject {
   const next = { ...record };
   for (const field of fields) {
-    if (from[field] === undefined) delete next[field];
-    else next[field] = from[field];
+    // (Its own: a field may be named as something every object answers to, `constructor` say, and be gone from the record.)
+    const value = Object.prototype.hasOwnProperty.call(from, field) ? from[field] : undefined;
+    if (value === undefined) delete next[field];
+    else next[field] = value;
   }
   return next;
 }
