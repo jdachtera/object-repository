@@ -757,37 +757,39 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     }
     for (const changes of groups.values()) {
       const { model, ctx } = changes[0]!;
-      const filter = this.readFilter(model, ctx);
-      const read = (uuids: string[], seen: Expression | null) => {
-        const where = inList("uuid", uuids).serialize();
+      const read = (uuids: Iterable<string>, seen: Expression | null) => {
+        const where = inList("uuid", [...uuids]).serialize();
         return this.inner.query({ model, where: seen ? narrowed(where, seen) : where, order: [], paging: { start: 0 } }, ctx);
       };
+      const uuids = new Set(changes.map((change) => String(change.record.uuid)));
+      const there = await read(uuids, null);
+      if (!there.length) continue; // none exist yet: all inserts, checked as sent
+      const filter = this.readFilter(model, ctx);
+      const visible = filter ? await read(uuids, filter) : there;
+      const seen = new Set(visible.map((row) => String(row.uuid)));
+      const unseen = there.map((row) => String(row.uuid)).filter((uuid) => !seen.has(uuid));
+      const [other] = unseen.length ? await read(unseen, null) : []; // (unless it is gone by now)
+      if (other) {
+        const uuid = JSON.stringify(String(other.uuid));
+        throw new PolicyError(`Write to "${model}" denied for the current context: record ${uuid} is not visible to it.`);
+      }
       const found = new Set<string>();
       const keep = (uuid: string, row: JsonObject) => {
         found.add(uuid);
         rows.set(`${model}\0${uuid}`, row);
       };
-      const uuids = new Set(changes.map((change) => String(change.record.uuid)));
-      const visible = await read([...uuids], filter);
       for (const row of visible) keep(String(row.uuid), row);
-      const unfound = () => [...uuids].filter((uuid) => !found.has(uuid));
-      if (visible.some((row) => !uuids.has(String(row.uuid)))) {
-        // A store may take two spellings for one uuid (an ObjectId in capitals). Which row the other one names, it is asked.
-        const pair = async (spelled: string[]): Promise<void> => {
-          const [row] = await read(spelled, filter);
-          if (!row) return;
-          if (spelled.length === 1) return keep(spelled[0]!, row);
-          const half = spelled.length >> 1;
-          await pair(spelled.slice(0, half));
-          await pair(spelled.slice(half));
-        };
-        await pair(unfound());
-      }
-      const [other] = filter && unfound().length ? await read(unfound(), null) : [];
-      if (other) {
-        const uuid = JSON.stringify(String(other.uuid));
-        throw new PolicyError(`Write to "${model}" denied for the current context: record ${uuid} is not visible to it.`);
-      }
+      // A store may take two spellings for one uuid (an ObjectId in capitals). Whether one that wasn't found names a row all
+      // the same, and which, it is asked.
+      const pair = async (spelled: string[]): Promise<void> => {
+        const [row] = spelled.length ? await read(spelled, filter) : [];
+        if (!row) return;
+        if (spelled.length === 1) return keep(spelled[0]!, row);
+        const half = spelled.length >> 1;
+        await pair(spelled.slice(0, half));
+        await pair(spelled.slice(half));
+      };
+      await pair([...uuids].filter((uuid) => !found.has(uuid)));
       for (const row of visible) this.authorizeWrite(model, row, ctx); // the row being replaced must be writable, too
     }
     return rows;

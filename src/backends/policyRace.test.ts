@@ -172,7 +172,7 @@ for (const [shape, send] of Object.entries(fresh)) {
 
 onEveryEngine(engines, "a record created meanwhile that the caller may write is saved over, as ever", async (store) => {
   const { secured, put, between, rows, flush } = await open(store, []);
-  between.push(async () => {}, () => put({ ...mine, suspended: true }));
+  between.push(() => put({ ...mine, suspended: true }));
   save()(secured, sent);
   const outcome = await flush();
   expect(await rows()).toMatchObject({ m: { name: "mallory", suspended: true } });
@@ -180,15 +180,26 @@ onEveryEngine(engines, "a record created meanwhile that the caller may write is 
 });
 
 onEveryEngine(engines, "a record removed meanwhile comes back as the caller's own, without what was hidden from it", async (store) => {
-  const { secured, between, rows, flush } = await open(store, [{ ...mine, suspended: true }]);
-  between.push(async () => {
-    store.remove(model, { uuid: "m" }, system);
-    await store.persist(system);
-  });
-  save()(secured, sent);
-  const outcome = await flush();
-  const { m } = await rows();
-  expect([outcome, m!.name, m!.suspended ?? null]).toEqual([["saved m"], "mallory", null]);
+  const { secured, put, between, rows, flush } = await open(store, []);
+  for (const at of [0, 1]) {
+    await put({ ...mine, suspended: true });
+    between.push(...Array.from({ length: at }, () => async () => {}), async () => {
+      store.remove(model, { uuid: "m" }, system);
+      await store.persist(system);
+    });
+    save()(secured, sent);
+    const outcome = await flush();
+    const { m } = await rows();
+    expect([at, outcome, m!.name, m!.suspended ?? null]).toEqual([at, ["saved m"], "mallory", null]);
+  }
+});
+
+it("a caller that may add records and read none adds one", async () => {
+  const secured = new PolicyBackend(new InMemoryBackend(), { read: () => { throw new Error("not for you"); }, write: () => true });
+  secured.save(model, { ...sent }, mallory);
+  expect((await secured.persist(mallory)).saved).toHaveLength(1);
+  secured.save(model, { ...sent }, mallory);
+  await expect(secured.persist(mallory)).rejects.toThrow("not for you");
 });
 
 onEveryEngine(engines, "the caller's own create() of a record that is there is refused as ever, whatever goes with it", async (store) => {
@@ -303,16 +314,16 @@ describe("through the layers a store may be wrapped in", () => {
       const { secured, put, between, rows, flush } = await open(store, [{ ...mine, internal: 1 }], wrap);
       save()(secured, sent);
       expect(await flush()).toEqual(["saved m"]);
-      between.push(() => put({ ...mine, internal: 1, locked: true }));
+      between.push(async () => {}, () => put({ ...mine, internal: 1, locked: true })); // after the second read, the last
       save()(secured, sent);
       expect(await flush()).toBe("FORBIDDEN");
       await put({ ...mine, internal: 1 });
-      between.push(() => put({ ...mine, internal: 1, suspended: true }));
+      between.push(async () => {}, () => put({ ...mine, internal: 1, suspended: true }));
       save()(secured, sent);
       expect(await flush()).toEqual(["saved m"]);
       // (A hook runs on the record as it was sent, though the save had to be made again.)
       expect((await rows()).m).toMatchObject({ suspended: true, name: name === "HooksBackend" ? "mallory!" : "mallory" });
-      between.push(async () => {}, () => put({ ...mine, uuid: "x", tenant: "b", email: "x@x" }));
+      between.push(() => put({ ...mine, uuid: "x", tenant: "b", email: "x@x" }));
       save()(secured, { ...sent, uuid: "x", email: "y@x" });
       expect(await flush()).toBe("FORBIDDEN");
       expect((await rows()).x).toMatchObject({ tenant: "b" });
@@ -353,10 +364,10 @@ onEveryEngine(engines, "a record is as it was judged whatever kinds of values it
   await secured.persist(mallory);
   secured.save("prj_thing", { uuid: "t", tenant: "a", name: "named" }, mallory, ["name"]);
   const { saved } = await secured.persist(mallory);
-  expect([reads, saved[0]!.record, await read()]).toEqual([2, { ...before, name: "named" }, { ...before, name: "named" }]);
+  expect([reads, saved[0]!.record, await read()]).toEqual([4, { ...before, name: "named" }, { ...before, name: "named" }]);
   secured.remove("prj_thing", { uuid: "t" }, mallory);
   await secured.persist(mallory);
-  expect([reads, await read()]).toEqual([3, undefined]);
+  expect([reads, await read()]).toEqual([6, undefined]);
   return null;
 }, 120_000, {
   D1: "node:sqlite, which stands in for D1, refuses to read the integer past 2^53 that D1 rounds",
@@ -412,6 +423,13 @@ describe("a record named by another spelling of its uuid", () => {
           }
           // Two saves of it, each under a spelling of its own, are two saves of one record.
           await reset();
+          if (engine !== "Postgres") { // (where one statement can't write a row twice)
+            secured.save(kept, { ...sent, uuid: uuids[0]!, visibility: "shared" }, mallory, ["visibility"]);
+            secured.save(kept, { ...sent, uuid, confidential: false }, mallory, ["confidential"]);
+            expect(await persisted()).toBeInstanceOf(Array);
+            expect(await rows()).toMatchObject([{ visibility: "shared", confidential: false, suspended: true }]);
+            await reset();
+          }
           secured.save(kept, { ...sent, uuid: uuids[0]! }, mallory, ["name"]);
           secured.save(kept, { ...sent, uuid, visibility: "public" }, mallory, ["visibility"]);
           expect([uuid, await persisted()]).toEqual([uuid, "FORBIDDEN"]);
@@ -487,14 +505,14 @@ for (const [through, wrap] of Object.entries({
     secured.changes(({ record }) => record?.email === "new@x" && heard.push(record), mallory);
     secured.save(model, { ...sent, email: "new@x" }, mallory, ["email"]);
     secured.save(model, { ...sent, email: "new@x", confidential: true, spare: 1 }, mallory, ["confidential", "spare"]);
-    expect([await flush(), reads]).toEqual([["saved m"], 1]);
+    expect([await flush(), reads]).toEqual([["saved m"], 2]); // judged by what the first two reads found, and written over a third
     const { m } = await rows();
-    const theirs = { name: "1", suspended: true, note: "x", ...(through === "hooks" ? { visibility: "shared" } : {}) };
+    const theirs = { name: "2", suspended: false, note: "x", ...(through === "hooks" ? { visibility: "shared" } : {}) };
     expect(m).toEqual({ ...mine, uuid: undefined, ...theirs, spare: 1, email: "new@x", confidential: true });
     const { suspended: _hidden, ...seen }: JsonObject = { ...m, uuid: "m" };
     expect(heard.at(-1)).toEqual(seen); // what is told of it is what is stored
     // A whole record is all the caller's but for what is hidden from it, and that has moved: it is made again.
-    between.splice(1);
+    between.splice(2);
     secured.save(model, { ...sent, name: "whole" }, mallory);
     expect(await flush()).toEqual(["saved m"]);
     expect((await rows()).m).toMatchObject({ name: "whole", suspended: false });
