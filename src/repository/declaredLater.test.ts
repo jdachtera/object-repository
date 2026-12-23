@@ -5,11 +5,15 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";
-import { bigint, boolean, date, decimal, float, integer, json, nullable, text, vector } from "../properties/factories.js";
-import { eq } from "../expressions/builders.js";
-import { set, unset } from "./patch.js";
+import { array, bigint, boolean, date, decimal, float, integer, json, nullable, text, vector } from "../properties/factories.js";
+import { relationToOne } from "../properties/factories.js";
+import { all, eq } from "../expressions/builders.js";
+import { inc, set, unset } from "./patch.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
-import { onEveryEngine, useEngines } from "../testing/engines.testutil.js";
+import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
+import { D1Backend } from "../backends/sqlite/D1Backend.js";
+import { FakeD1 } from "../testing/fakeD1.testutil.js";
+import { onEveryEngine, useEngines, withD1 } from "../testing/engines.testutil.js";
 import { SYSTEM_CONTEXT, type JsonObject, type JsonValue } from "../core/types.js";
 import type { Backend } from "../core/Backend.js";
 import { BackendAdapter } from "../transport/BackendAdapter.js";
@@ -17,6 +21,7 @@ import { InProcessTransport } from "../transport/InProcessTransport.js";
 import { RemoteBackend } from "../transport/RemoteBackend.js";
 
 const engines = useEngines("dlt_");
+withD1(engines);
 
 /** Each kind of field, a value of it, and values that are none. */
 const LATER = {
@@ -126,6 +131,70 @@ onEveryEngine(engines, "a field that is cleared stays so, whatever was stored un
   return null;
 });
 
+onEveryEngine(engines, "what was stored before its field was declared stays, whichever other field is written", async (backend) => {
+  const manager = (...names: string[]) => {
+    const orm = new RepositoryManager({ backend });
+    orm.define({ name: "dlt_user", properties: { name: text() } });
+    const own = { role: nullable(text()), code: text(), tags: array<string>(), at: date(), size: bigint(), far: float() };
+    const later = { ...own, label: text(), list: json() };
+    const now = Object.fromEntries(Object.entries(later).filter(([name]) => names.includes(name)));
+    const properties = { n: integer(), owner: relationToOne({ model: "dlt_user" }), ...now };
+    return { orm, tasks: orm.define({ name: "dlt_task", properties: properties as unknown as { n: ReturnType<typeof integer> } & typeof later }) };
+  };
+  await manager().orm.ready();
+  const writes: Record<string, (tasks: ReturnType<typeof manager>["tasks"], uuid: string) => Promise<unknown>> = {
+    "a field cleared": async (tasks, uuid) => {
+      const task = (await tasks.get(uuid))!;
+      task.role = null;
+      return tasks.save(task).persist();
+    },
+    "one unset": (tasks, uuid) => tasks.patch(uuid, { role: unset() }),
+    "a relation set": (tasks, uuid) => tasks.patch(uuid, { owner: "u2" } as never),
+    "a relation saved": async (tasks, uuid) => {
+      const task = (await tasks.get(uuid))! as unknown as { owner: unknown };
+      task.owner = { uuid: "u2", name: "Bob" };
+      return tasks.save(task as never).persist();
+    },
+    "a field nobody declared": (tasks, uuid) => tasks.patch(uuid, { free: 2 } as never),
+    "of several records": (tasks, uuid) => tasks.patchWhere(eq("uuid", uuid), { owner: "u2", n: inc(1) } as never)
+  };
+  for (const uuid of ["u1", "u2"]) backend.save("dlt_user", { uuid, name: uuid === "u1" ? "Ann" : "Bob" }, SYSTEM_CONTEXT);
+  // (`label` and `list` are none of their field's, and stay what they are.)
+  const stored = { n: 1, owner: "u1", role: "admin", code: "x", tags: ["t"], at: 5, size: "12", far: 1e300, label: 7, list: [1, 2], free: 1 };
+  for (const uuid of Object.keys(writes)) backend.save("dlt_task", { uuid, ...stored }, SYSTEM_CONTEXT);
+  await backend.persist(SYSTEM_CONTEXT);
+
+  const declared = ["role", "code", "tags", "at", "size", "far", "label", "list"];
+  for (const [uuid, write] of Object.entries(writes)) {
+    const { orm, tasks } = manager(...declared);
+    await orm.ready();
+    await write(tasks, uuid);
+  }
+  const { orm, tasks } = manager(...declared);
+  await orm.ready();
+  const now = await tasks.all().sort("uuid").list();
+  const shown = now.map((task) => {
+    const { uuid, role, code, tags, at, size, far, label, list } = task;
+    return [uuid, role ?? null, code, tags, at, size, far, label, list];
+  });
+  const roleOf = (uuid: string) => (["a field cleared", "one unset"].includes(uuid) ? null : "admin");
+  const others = ["x", ["t"], new Date(5), 12n, 1e300, 7, undefined];
+  expect(shown).toEqual(Object.keys(writes).sort().map((uuid) => [uuid, roleOf(uuid), ...others]));
+  expect(await tasks.all().filter(all()).count()).toBe(Object.keys(writes).length);
+
+  // One that another process has cleared since doesn't come back with a write of somebody who still shows it.
+  const [stale, other] = [manager(...declared), manager(...declared)];
+  await Promise.all([stale.orm.ready(), other.orm.ready()]);
+  const seen = (await stale.tasks.get("a relation set"))!;
+  const cleared = (await other.tasks.get("a relation set"))!;
+  cleared.code = undefined as never;
+  await other.tasks.save(cleared).persist();
+  backend.save("dlt_task", { uuid: "a relation set", ...stored, owner: "u1", code: seen.code }, SYSTEM_CONTEXT, ["owner"]);
+  await backend.persist(SYSTEM_CONTEXT);
+  expect((await manager(...declared).tasks.get("a relation set"))!.code).toBeUndefined();
+  return now.map((task) => [task.uuid, task.n]);
+});
+
 describe("a value that is none of its field's", () => {
   it("is shown once the store holds one that is, also in the instance at hand", async () => {
     const backend = new InMemoryBackend();
@@ -141,6 +210,58 @@ describe("a value that is none of its field's", () => {
     const codec = { encode: (value: string) => value, decode: () => { throw new Error("mine"); } };
     (docs.properties.later as unknown as { codec: unknown }).codec = codec;
     await expect(docs.all().list()).rejects.toThrow("mine");
+  });
+});
+
+onEveryEngine(engines, "a field whose value was stored in another form is no edit: it goes with what is written since", async (backend) => {
+  await new RepositoryManager({ backend }).define({ name: "dlt_form", properties: { n: integer() } }).all().count();
+  const stored = { price: 1, count: "12", at: "2024-01-01T00:00:00.000Z" };
+  for (const uuid of ["cleared", "patched"]) backend.save("dlt_form", { uuid, n: 1, ...stored }, SYSTEM_CONTEXT);
+  await backend.persist(SYSTEM_CONTEXT);
+  const manager = async () => {
+    const orm = new RepositoryManager({ backend });
+    const forms = orm.define({ name: "dlt_form", properties: { n: integer(), price: decimal({ scale: 2 }), count: bigint(), at: date() } });
+    await orm.ready();
+    return forms;
+  };
+  const forms = await manager();
+  const held = await forms.all().sort("uuid").list();
+  const shown = () => held.map(({ price, count, at }) => [price ?? null, count === undefined ? null : Number(count), at?.getTime() ?? null]);
+  const seen: unknown[] = [shown()];
+  await forms.patch("cleared", { price: unset(), count: unset(), at: unset() });
+  await forms.patch("patched", { price: "5.00", count: 7n, at: new Date(5) });
+  seen.push(shown());
+  for (const form of held) forms.save(Object.assign(form, { n: 2 }));
+  await forms.persist();
+  seen.push((await (await manager()).all().sort("uuid").list()).map(({ n, price }) => [n, price ?? null]));
+  const was = ["1.00", 12, Date.parse(stored.at)];
+  expect(seen).toEqual([[was, was], [[null, null, null], ["5.00", 7, 5]], [[2, null], [2, "5.00"]]]);
+  return seen;
+});
+
+describe("a value of a field that is unique by now", () => {
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+  const stores = { SQLite: () => new SQLiteBackend(new DatabaseSync(":memory:")), D1: () => new D1Backend(new FakeD1(new DatabaseSync(":memory:"))) };
+  it.each(Object.entries(stores))("refuses no write of something else, though another record has it too [%s]", async (_name, open) => {
+    const backend = open();
+    const manager = async (...unique: true[]) => {
+      const orm = new RepositoryManager({ backend });
+      orm.define({ name: "User", properties: { name: text() } });
+      const properties = { owner: relationToOne({ model: "User" }), ...(unique.length ? { login: text({ unique: true }) } : {}) };
+      const accounts = orm.define({ name: "Account", properties: properties as { owner: typeof properties.owner; login: ReturnType<typeof text> } });
+      await orm.ready();
+      return accounts;
+    };
+    await manager();
+    backend.save("Account", { uuid: "a", login: "admin" }, SYSTEM_CONTEXT);
+    await backend.persist(SYSTEM_CONTEXT);
+    const accounts = await manager(true);
+    await accounts.create({ uuid: "b", login: "admin" });
+    expect(await accounts.patchWhere(all(), { owner: "u1" } as never)).toBe(2);
+    expect(await accounts.patchWhere(all(), { owner: "u2" } as never)).toBe(2);
+    const now = await (await manager(true)).all().sort("uuid").select({ uuid: true, login: true });
+    expect(now.map(({ login }) => login)).toEqual(["admin", "admin"]);
+    expect(await accounts.all().filter(eq("login", "admin")).listUuids()).toEqual(["b"]); // whose it is
   });
 });
 

@@ -139,8 +139,10 @@ export class QueryCache<T> {
     const length = lengthOf(record) + PER_RECORD;
     this.heard.set(uuid, length);
     this.heardLength += length;
+    if (this.heardLength <= MOST_HEARD) return;
+    // (Several at once: to find the first key of a map that has lost those before it takes a time that goes by how many.)
     for (const oldest of this.heard.keys()) {
-      if (this.heardLength <= MOST_HEARD) break;
+      if (this.heardLength <= MOST_HEARD * 0.9) break;
       this.deleteBaseline(oldest);
       this.forgotten ??= new Uint8Array(FORGOTTEN_BITS / 8);
       const bit = bitOf(oldest);

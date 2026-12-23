@@ -72,6 +72,14 @@ export function isForeign(property: Scalar, stored: JsonValue): boolean {
 }
 
 /**
+ * What a save writes of the value that is read from `stored`: stored before the field was declared, an amount may stand there as a
+ * number, or a date as a text.
+ */
+export function asSaved(property: Scalar, stored: JsonValue): JsonValue {
+  return hasOwnForm(property) && !isForeign(property, stored) ? (property.encode(read(property, stored) as never) as JsonValue) : stored;
+}
+
+/**
  * The JSON type every stored value of the top-level field `path` has: the uuid, or a declared scalar of
  * a built-in type. `undefined` where it isn't fixed — an `array()`/`embedded()`/custom `scalar()`
  * field, a relation, a dotted path, an undeclared field.
@@ -281,13 +289,16 @@ export function foldNoValue(node: ExpressionNode): ExpressionNode | null {
       const predicate = foldNoValuesIn(node.predicate);
       return predicate === node.predicate ? null : { ...node, predicate };
     }
+    case "expr":
+      if (![node.left, node.right].some((side) => side.type === "lit" && isNoValue(side.value))) return null;
+      return node.comparator === "!=" ? { type: "all" } : { type: "or", expressions: [] };
     default:
       return null;
   }
 }
 
-/** `foldNoValue` for each comparison of an element's predicate, which no other pass goes into. */
-function foldNoValuesIn(node: ExpressionNode): ExpressionNode {
+/** `foldNoValue` for each comparison of a filter: of an element's predicate, or an access rule, which no other pass goes into. */
+export function foldNoValuesIn(node: ExpressionNode): ExpressionNode {
   if (node.type === "and" || node.type === "or") {
     const expressions = node.expressions.map(foldNoValuesIn);
     return expressions.some((child, i) => child !== node.expressions[i]) ? { type: node.type, expressions } : node;

@@ -106,6 +106,42 @@ describe.each(MODES)("a record this device's store refuses [%s]", (mode) => {
     expect(await b.sync()).toBe("synced");
     expect(await b.rows()).toEqual({ n1: "one", n2: "two" });
   });
+
+  it("isn't taken for one where the store has room for little: all of it comes once there is more", async () => {
+    const { target, remote } = serve(mode);
+    await target.push([other(mode, "n1", { title: "one" }), other(mode, "n2", { title: "x".repeat(5_000) }), other(mode, "n3", { title: "three" })], ctx);
+    const local = new InMemoryBackend();
+    const [save, persist] = [local.save.bind(local), local.persist.bind(local)];
+    let [room, size] = [4_000, 0];
+    local.save = (...args) => ((size += JSON.stringify(args[1]).length), save(...args));
+    local.persist = (context: Context) => {
+      const fits = size <= room;
+      size = 0;
+      if (fits) return persist(context);
+      local.discardPending!();
+      return Promise.reject(new Error("the disk is full"));
+    };
+    const b = device(remote, mode, local);
+    expect([await b.sync(), await b.sync()]).toEqual(["undefined: the disk is full", "undefined: the disk is full"]);
+    room = Infinity;
+    expect(await b.sync()).toBe("synced");
+    expect(Object.keys(await b.rows()).sort()).toEqual(["n1", "n2", "n3"]);
+    expect((await local.query(plan("_sync_state"), ctx)).map(({ uuid }) => uuid)).not.toContain("tried");
+  });
+});
+
+describe.each(MODES)("a value of another kind that another build has sent [%s]", (mode) => {
+  it("is taken with its record, reads as absent, and stays what it is", async () => {
+    const { target, remote } = serve(mode);
+    await target.push([other(mode, "n2", { title: "two", n: { not: "a number" } })], ctx);
+    const b = device(remote, mode);
+    expect(await b.sync()).toBe("synced");
+    const note = (await b.notes.get("n2"))!;
+    expect(note.title).toBe("two");
+    await b.notes.patch("n2", { title: "2" });
+    expect(await b.sync()).toBe("synced");
+    expect((await target.latest("Note", "n2", ctx))!.record).toMatchObject({ title: "2", n: { not: "a number" } });
+  });
 });
 
 describe.each(MODES)("a model this device's store has no place for [%s]", (mode) => {

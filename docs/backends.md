@@ -145,6 +145,9 @@ const orm = new RepositoryManager({ backend: new PostgresBackend(new Pool({ conn
   sort over it runs in memory. Declare a column for a field you sort or range over. A text in such a value that was
   cut inside an emoji is stored with U+FFFD for the half character, as the driver writes it in a text column (on
   MySQL and SQLite too).
+  What records hold under a field's name from before it was declared stays in `_extra` (on MySQL and SQLite too): reads
+  show it, filters and sorts take the field for empty. A record's goes into the column when the field is written, or
+  `_extra` is: with a relation, an undeclared field or a field that is cleared.
 
 ## MySQL
 

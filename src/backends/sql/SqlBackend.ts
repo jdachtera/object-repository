@@ -63,7 +63,7 @@ import { batches, lengthOf } from "../util/batches.ts";
 import { fieldPathsOf, isOver, renameInIndex } from "../util/indexFields.ts";
 import { applyPatch, sameValue } from "../../repository/patch.ts";
 import { PatchContentionError } from "../../repository/returning.ts";
-import { columnTakes } from "../../core/columnTakes.ts";
+import { columnKeeps, columnTakes } from "../../core/columnTakes.ts";
 import { compileAggregate, compileOrder, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, leftToMemory, longestList, mayFail, sortableColumn, supersetOf, type SqlFrag } from "./compile.ts";
 import {
   castTruncate,
@@ -1372,9 +1372,14 @@ export class SqlBackend
    * no number that is past a double's range, or on Postgres too close to zero for one. Any user can store such a value, and
    * would end everybody's list. Not in a transaction of Postgres's, which is over with the first statement that fails.
    */
-  private async attempt([sql, params]: [sql: string, params: unknown[]]): Promise<Record<string, unknown>[] | null> {
+  private attempt([sql, params]: [sql: string, params: unknown[]]): Promise<Record<string, unknown>[] | null> {
+    return this.orInMemory(() => this.exec.run(sql, params));
+  }
+
+  /** `attempt` for a read of several statements. */
+  private async orInMemory<T>(read: () => Promise<T>): Promise<T | null> {
     try {
-      return await this.exec.run(sql, params);
+      return await read();
     } catch (error) {
       const { errno, code } = (error ?? {}) as { errno?: unknown; code?: unknown };
       if (this.dialect.name === "mysql" && (REFUSED_ERRNOS.has(errno) || REFUSED_CODES.has(code))) return null;
@@ -1539,7 +1544,11 @@ export class SqlBackend
   }
 
   /** The records nearest to a vector, by pgvector (`VectorSearchingBackend`). */
-  async vectorSearch(plan: QueryPlan, search: VectorSearch, _ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null> {
+  vectorSearch(plan: QueryPlan, search: VectorSearch, _ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null> {
+    return this.orInMemory(() => this.searchVectors(plan, search));
+  }
+
+  private async searchVectors(plan: QueryPlan, search: VectorSearch): Promise<Array<{ row: JsonObject; score: number }> | null> {
     if (this.dialect.name !== "postgres") return null;
     await this.ensure(plan.model);
     if (!this.schemas.has(plan.model)) return null;
@@ -1827,8 +1836,8 @@ export class SqlBackend
       `SELECT *, ${score.sql} AS "__score" FROM ${dialect.ref(plan.model)} WHERE ${where.sql} AND ${condition.sql}` +
         ` ORDER BY "__score" DESC, ${dialect.column("uuid")} ASC` +
         this.pagingClause(plan);
-    const rows = await this.exec.run(...statement(dialect, sql, [...score.params, ...where.params, ...condition.params]));
-    return rows.map((raw) => {
+    const rows = await this.attempt(statement(dialect, sql, [...score.params, ...where.params, ...condition.params]));
+    return rows && rows.map((raw) => {
       const { __score: score, ...row } = raw;
       return { row: this.decodeRow(plan.model, row), score: Number(score) };
     });
@@ -1917,11 +1926,12 @@ export class SqlBackend
     let bound = step.maxDepth ?? Infinity;
     if (!Number.isFinite(bound)) {
       const reached = `WITH RECURSIVE ${walk}(${id}) AS (${from} UNION SELECT ${n}.${q("uuid")} FROM ${walk} ${w} ${nextOf}) SELECT COUNT(*) AS n FROM ${walk}`;
-      const [row] = await this.exec.run(...statement(dialect, reached, [...start.params, ...next.params])).catch((error: unknown) => {
+      const counted = await this.attempt(statement(dialect, reached, [...start.params, ...next.params])).catch((error: unknown) => {
         if ((error as { errno?: unknown } | null)?.errno === MYSQL_RECURSION_LIMIT) return [{ n: Infinity }];
         throw error;
       });
-      bound = Number((row as { n: unknown } | undefined)?.n ?? 0);
+      if (!counted) return null;
+      bound = Number(counted[0]?.n ?? 0);
     }
     bound = Math.max(0, Math.floor(bound));
     if (dialect.name === "mysql" && bound >= 1000) return null; // cte_max_recursion_depth
@@ -2004,10 +2014,13 @@ export class SqlBackend
     const narrowed = superset && compileWhere(superset, dialect, cols);
     const columns = this.selected({ model, project: cols && needed });
     const rows = narrowed
-      ? await this.exec.run(
-        ...statement(dialect, `SELECT ${columns} FROM ${this.dialect.ref(model)} WHERE ${narrowed.sql}`, narrowed.params)
-      )
+      ? await this.attempt(statement(dialect, `SELECT ${columns} FROM ${this.dialect.ref(model)} WHERE ${narrowed.sql}`, narrowed.params))
       : await this.exec.run(`SELECT ${columns} FROM ${this.dialect.ref(model)}`, []);
+    if (!rows) {
+      const narrower: ExpressionNode = dialect.arithmetic === false ? { type: "all" } : where;
+      const read = await this.scanRows({ model, where: narrower }, needed, withoutArithmetic(dialect), cols);
+      return scan(read, { model, where, order: [], paging: { start: 0 } }); // a caller that has compiled the filter whole goes by it
+    }
     this.scanned({ model, where, narrowed: !!narrowed, rows: rows.length });
     return rows.map((r) => this.decodeRow(model, r));
   }
@@ -2518,7 +2531,16 @@ export class SqlBackend
    * reading it again when another writer got in between.
    */
   private async patchWithoutTransaction(model: string, plan: QueryPlan, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
-    const written = (await this.patchInOneStatement(model, plan, ops)) ?? (await this.patchByCompareAndSet(model, plan, ops, ctx));
+    let written = (await this.patchInOneStatement(model, plan, ops)) ?? (await this.patchByCompareAndSet(model, plan, ops, ctx));
+    // A field that was cleared by its column alone still stands in the overflow, if it was stored before it had one.
+    const cleared = Object.entries(ops).filter(([, op]) => op.kind === "unset" || (op.kind === "set" && op.value === null));
+    const left = written.filter((record) => cleared.some(([name]) => (record[name] ?? null) !== null)).map((record) => String(record.uuid));
+    if (left.length) {
+      const those: QueryPlan = { ...plan, where: { type: "in", property: "uuid", values: left } };
+      const again = await this.patchByCompareAndSet(model, those, Object.fromEntries(cleared), ctx);
+      const rewritten = new Map(again.map((record) => [record.uuid, record]));
+      written = written.map((record) => rewritten.get(record.uuid) ?? record);
+    }
     for (const record of written) this.emit({ model, uuid: String(record.uuid), kind: "saved", record: asStored(record) });
     return written.length;
   }
@@ -2564,8 +2586,10 @@ export class SqlBackend
         if (scan([before], plan).length === 0) break; // no longer matches
         const after = structuredClone(before);
         applyPatch(after, ops);
-        const old = this.encodeRow(model, before);
-        const next = this.encodeRow(model, after);
+        // (As it stands there, where a field can be in the overflow that has a column by now: `movedFields`.)
+        const isRaw = (column: string) => column === OVERFLOW_COLUMN || (stored[column] ?? null) === null;
+        const old = this.encodeRow(model, before).map((value, i) => (isRaw(columns[i]!) ? (stored[columns[i]!] ?? null) : value));
+        const next = this.encodeRow(model, after, [...Object.keys(ops), ...columns.filter((column) => !isRaw(column))]);
         const changed = columns.map((_, i) => i).filter((i) => i > 0 && !sameEncoded(old[i], next[i]));
         if (changed.length === 0) {
           written.push(after);
@@ -2732,10 +2756,13 @@ export class SqlBackend
             // A row that is there takes `updateColumns` alone, but the server looks at every value. One of a field nobody
             // declares is read as a number, and rounded past 2^53 it may be out of its own column's range.
             const kept = (i: number) => locked && updateColumns !== undefined && !updateColumns.includes(columns[i]!);
-            const passes = (value: unknown, i: number) =>
-              typeof value === "number" && Math.abs(value) > Number.MAX_SAFE_INTEGER && kept(i) ? 0 : value;
-            const params = chunk.flatMap((c) => this.encodeRow(model, c.record).map(passes));
-            await exec.run(this.dialect.upsertMany(model, columns, chunk.length, updateColumns), params);
+            const isPast = (value: unknown) => typeof value === "number" && Math.abs(value) > Number.MAX_SAFE_INTEGER;
+            const rows = chunk.map((c) => this.encodeRow(model, c.record, updateColumns));
+            const moved = await this.namedInOverflow(exec, model, chunk, this.movedFields(model, columns, updateColumns, rows));
+            const upsert = this.dialect.upsertMany(model, columns, chunk.length, updateColumns);
+            const sets = moved.map(({ name, held }) => `${this.dialect.column(name)} = ${held(`excluded.${this.dialect.column(name)}`)}, `);
+            const params = rows.flatMap((row) => row.map((value, i) => (isPast(value) && kept(i) ? 0 : value)));
+            await exec.run(sets.length ? upsert.replace(" DO UPDATE SET ", (set) => set + sets.join("")) : upsert, params);
           }
         }
       }
@@ -2844,6 +2871,48 @@ export class SqlBackend
 
   }
 
+  /**
+   * The declared fields that a write of the overflow, though not of their columns, moves into these. One stored before it had a
+   * column stands in the overflow, which is written without it: each such write lost what the record held there. Those that
+   * a row of `rows` (`encodeRow`) has a value for, with its place among `columns` and what its column holds then: what it
+   * does, or where that is nothing, and the overflow names the field, the value `given`.
+   */
+  private movedFields(
+    model: string,
+    columns: readonly string[],
+    updateColumns: readonly string[] | undefined,
+    rows: readonly unknown[][]
+  ): Array<{ name: string; at: number; held: (given: string) => string }> {
+    if (!updateColumns?.includes(OVERFLOW_COLUMN)) return [];
+    const own = (column: string) => `${this.dialect.ref(model)}.${this.dialect.column(column)}`;
+    const overflow = `CAST(${own(OVERFLOW_COLUMN)} AS ${this.dialect.name === "mysql" ? "CHAR" : "TEXT"})`;
+    return columns.flatMap((name, at) => {
+      if (name === "uuid" || updateColumns.includes(name) || rows.every((row) => row[at] === null)) return [];
+      // (Its name as JSON writes a key. One within a value there does no harm.)
+      const held = (given: string) => `COALESCE(${own(name)}, CASE WHEN ${overflow} LIKE '%"${name}":%' THEN ${given} END)`;
+      return [{ name, at, held }];
+    });
+  }
+
+  /**
+   * Of `moved`, on SQLite, those that the overflow of one of these records names: it writes the indexes of a column that an
+   * update assigns anew, and searches a `text` one's words again, though it is given the value it has. Elsewhere all of them.
+   */
+  private async namedInOverflow<Field extends { name: string }>(
+    exec: SqlExecutor,
+    model: string,
+    chunk: readonly PersistedChange[],
+    moved: Field[]
+  ): Promise<Field[]> {
+    if (this.dialect.name !== "sqlite" || !moved.length) return moved;
+    if (exec.batchOnly) return moved.filter(({ name }) => this.overflown.get(model)?.has(name)); // (nothing is read in a batch)
+    const named = moved.map(({ name }, i) => `MAX(${this.dialect.column(OVERFLOW_COLUMN)} LIKE '%"${name}":%') AS f${i}`).join(", ");
+    const uuids = chunk.map((change) => String(change.record.uuid));
+    const marks = uuids.map(() => "?").join(", ");
+    const [found] = await exec.run(`SELECT ${named} FROM ${this.dialect.ref(model)} WHERE uuid IN (${marks})`, uuids);
+    return moved.filter((_, i) => Number(found?.[`f${i}`] ?? 0) === 1);
+  }
+
   /** Update a run of existing rows in one statement, in the order they were queued. */
   private async updateMySqlRun(
     exec: SqlExecutor,
@@ -2855,16 +2924,22 @@ export class SqlBackend
     const setColumns = updateColumns ?? columns.filter((column) => column !== "uuid");
     if (!setColumns.length || !updates.length) return;
     // One statement for the whole chunk, keyed by uuid: `col = CASE uuid WHEN ? THEN ? … END`.
-    const rows = updates.map((change) => ({ uuid: String(change.record.uuid), values: this.encodeRow(model, change.record) }));
+    const rows = updates.map(({ record }) => ({ uuid: String(record.uuid), values: this.encodeRow(model, record, updateColumns) }));
     const params: unknown[] = [];
-    const sets = setColumns.map((column) => {
+    const given = (column: string) => {
       const index = columns.indexOf(column);
       const cases = rows.map((row) => {
         params.push(row.uuid, row.values[index]);
         return "WHEN ? THEN ?";
       });
-      return `${this.dialect.column(column)} = CASE \`uuid\` ${cases.join(" ")} END`;
-    });
+      return `CASE \`uuid\` ${cases.join(" ")} END`;
+    };
+    // (Before the others: an assignment sees what those before it have written.)
+    const moved = this.movedFields(model, columns, updateColumns, rows.map(({ values }) => values));
+    const sets = [
+      ...moved.map(({ name, held }) => `${this.dialect.column(name)} = ${held(given(name))}`),
+      ...setColumns.map((column) => `${this.dialect.column(column)} = ${given(column)}`)
+    ];
     params.push(...rows.map((row) => row.uuid), ...rows.map((row) => row.uuid));
     // MySQL checks a unique index row by row, in the order the UPDATE visits the rows — the primary
     // key's unless told otherwise: the queue's order instead.
@@ -3395,9 +3470,15 @@ export class SqlBackend
       if (index.unique || this.dialect.name !== "postgres" || !(await this.nativePartialIndexes()))
         return this.createIndexOnce(model, index.name, name, create(name));
       // Any user can have stored a value that is too long for it, while the field had no index. That must not stop every
-      // query of the model, nor abort a transaction this runs in.
+      // query of the model, nor abort a transaction this runs in: there the database itself has to pass over it. Not
+      // elsewhere, for a role may be refused a `DO` block.
+      const isInside = this.isScoped || (await this.exec.transactionOpen?.().catch(() => true));
       const orNone = `DO $index$ BEGIN ${create(name)}; EXCEPTION WHEN program_limit_exceeded THEN NULL; END $index$`;
-      await this.createIndexOnce(model, index.name, name, orNone);
+      try {
+        await this.createIndexOnce(model, index.name, name, isInside ? orNone : create(name));
+      } catch (error) {
+        if ((error as { cause?: { code?: unknown } }).cause?.code !== "54000") throw error; // program_limit_exceeded
+      }
       if ((await this.indexNames(model))?.has(name) !== false) return;
       this.unbuilt.add(name);
       this.notice(
@@ -3617,16 +3698,22 @@ export class SqlBackend
 
   /**
    * Decompose a record into column values: scalars typed, everything else JSON in `_extra`, a declared field's value that is
-   * none of its column's among it (`columnTakes`).
+   * none of its column's among it (`columnTakes`). With `written`, the columns that are, a field that isn't one of them may stand in
+   * the overflow already (`movedFields`): it stays there where its column would make another value of it, or a unique index could
+   * refuse it, and with it a write that is of something else.
    */
-  private encodeRow(model: string, record: JsonObject): unknown[] {
+  private encodeRow(model: string, record: JsonObject, written?: readonly string[]): unknown[] {
     const fields = this.fields(model);
     const known = new Set(["uuid", ...fields.map((f) => f.name)]);
     const values: unknown[] = [String(record.uuid)];
     const extra: JsonObject = {};
+    const there = written && this.overflown.get(model);
+    const unique = new Set(there && this.indexes.get(model)?.flatMap((index) => (index.unique ? index.fields.map((field) => field.path) : [])));
     for (const f of fields) {
       const value = record[f.name] as JsonValue | undefined;
-      const isTaken = columnTakes(f.type, value);
+      const isNamed = !written || written.includes(f.name) || value === null || value === undefined;
+      const staysThere = !isNamed && (!columnKeeps(f.type, value) || (unique.has(f.name) && there!.has(f.name)));
+      const isTaken = !staysThere && columnTakes(f.type, value);
       values.push(isTaken ? encodeValue(f.type, value, this.dialect) : null);
       if (!isTaken) extra[f.name] = value!;
     }

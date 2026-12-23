@@ -6,7 +6,8 @@
 import { expect } from "vitest";
 import { onEveryEngine, useEngines } from "../testing/engines.testutil.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
-import { float, integer, text } from "../properties/factories.js";
+import { SYSTEM_CONTEXT } from "../core/types.js";
+import { array, bigint, embedded, float, integer, text, vector } from "../properties/factories.js";
 import { add, and, bitAnd, bitOr, div, eq, existsIn, field, gt, lt, mod, mul, neg, sub, toInt, type ValueExpr } from "../expressions/index.js";
 
 const engines = useEngines("api_");
@@ -68,6 +69,30 @@ onEveryEngine(engines, "a group key past the exact integers is a number, that an
   return [sum, whole];
 });
 
+onEveryEngine(engines, "a sum of bigint() values past 64 bits is exact, and a record with something else there fails nobody's", async (backend) => {
+  const before = new RepositoryManager({ backend });
+  before.define({ name: "api_bigs", properties: { g: integer() } });
+  await before.ready();
+  // Stored before `n` was declared.
+  for (const [uuid, n] of Object.entries({ x: 1.5, y: "abc", z: { a: 1 } })) backend.save("api_bigs", { uuid, g: 2, n }, SYSTEM_CONTEXT);
+  await backend.persist(SYSTEM_CONTEXT);
+  const orm = new RepositoryManager({ backend });
+  const rows = orm.define({ name: "api_bigs", properties: { g: integer(), n: bigint() } });
+  await orm.ready();
+  const most = 2n ** 63n - 1n;
+  const values = [[1, most], [1, most], [2, 5n], [3, -most], [3, 7n]] as const;
+  for (const [i, [g, n]] of values.entries()) await rows.create({ uuid: `r${i}`, g, n });
+  const groups = await rows.all().groupBy("g", (a) => ({ sum: a.sum("n"), least: a.min("n"), most: a.max("n") }));
+  const told = groups.sort((a, b) => a.key! - b.key!).map(({ key, sum, least, most }) => [key, ...[sum, least, most].map(String)]);
+  expect(told).toEqual([
+    [1, String(2n * most), String(most), String(most)],
+    [2, "5", "5", "5"],
+    [3, String(7n - most), String(-most), "7"]
+  ]);
+  expect((await rows.all().aggregate((a) => ({ sum: a.sum("n") }))).sum).toBe(most + 12n);
+  return told;
+}, undefined, { "Postgres (pg-mem)": "pg-mem hands a 64-bit integer over as a rounded number" });
+
 onEveryEngine(engines, "a float past what a double holds, or too close to zero, fails no read over what is computed from it", async (backend) => {
   const orm = new RepositoryManager({ backend });
   const rows = orm.define({ name: "api_floats", properties: { n: integer(), f: float() } });
@@ -102,4 +127,50 @@ onEveryEngine(engines, "a float past what a double holds, or too close to zero, 
   expect(uuids(referenced)).toEqual(["r2"]);
   expect(await rows.removeWhere(gt(mul(f, f), 5))).toBe(4);
   return { ...answers, left: uuids(await rows.all().list()) };
+});
+
+onEveryEngine(engines, "nor a read that no statement answers whole: a sort by a path or a list, a search, a tree", async (backend) => {
+  const orm = new RepositoryManager({ backend });
+  const rows = orm.define({
+    name: "api_notes",
+    properties: {
+      f: float(),
+      body: text(),
+      parent: text({ index: true }),
+      meta: embedded<{ k: string }>(),
+      tags: array<string>(),
+      near: vector({ dimensions: 2 })
+    },
+    indexes: [{ name: "words", fields: ["body"], text: true }]
+  });
+  await orm.ready();
+  for (const [uuid, f, parent] of [["a", 1, ""], ["b", 2, "a"], ["c", 1e308, "a"], ["d", 3, "c"]] as const) {
+    rows.save(rows.createInstance({ uuid, f, parent, body: "a red fox", meta: { k: uuid }, tags: [uuid], near: [f > 2 ? 1 : 0.5, 1] }));
+  }
+  await rows.persist();
+  const large = gt(mul(field("f"), 10), 15);
+  const matching = rows.all().filter(large);
+  const uuids = (list: Array<{ uuid: string }>) => list.map(({ uuid }) => uuid);
+  const tree = await rows.all().filter(eq("uuid", "a")).recurse({ uuid: "parent" }, { where: large });
+  const answers = {
+    path: uuids(await matching.sort(field("meta.k")).list()),
+    list: uuids(await matching.sort("tags").slice(0, 2).list()),
+    page: uuids((await matching.sort("tags").page({ limit: 2 })).items),
+    most: await matching.aggregate((a) => ({ count: a.count(), last: a.maxText(field("meta.k")) })),
+    ranks: (await matching.sort("tags").windowed({}, (w) => ({ at: w.rowNumber() }))).map(({ uuid, at }) => `${uuid}${at}`).sort(),
+    search: uuids((await matching.search("fox", { fields: ["body"], index: "words" })).map(({ record }) => record)).sort(),
+    nearest: uuids((await matching.nearest("near", [1, 1], { limit: 3 })).map(({ record }) => record)),
+    tree: tree.map(({ record, depth }) => `${record.uuid}${depth}`)
+  };
+  expect(answers).toEqual({
+    path: ["b", "c", "d"],
+    list: ["b", "c"],
+    page: ["b", "c"],
+    most: { count: 3, last: "d" },
+    ranks: ["b1", "c2", "d3"],
+    search: ["b", "c", "d"],
+    nearest: ["c", "d", "b"],
+    tree: ["a0", "b1", "c1", "d2"]
+  });
+  return answers;
 });

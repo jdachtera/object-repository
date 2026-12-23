@@ -1,5 +1,7 @@
 import type { Context, JsonObject } from "../../core/types.ts";
 import type { Expression } from "../../expressions/Expression.ts";
+import { parse } from "../../expressions/parse.ts";
+import { foldNoValuesIn } from "../../repository/storedForm.ts";
 import type { AccessPolicy } from "../decorators/PolicyBackend.ts";
 
 /**
@@ -11,10 +13,18 @@ export function mayWrite(policy: AccessPolicy, model: string, record: JsonObject
   return !policy.write || !!settled("write", model, policy.write(model, record, ctx));
 }
 
-/** The filter `read` answers with; `null` for none. */
+/**
+ * The filter `read` answers with; `null` for none. What the context doesn't hold (`eq("owner", ctx.identity?.id)` for somebody
+ * who isn't signed in) is compared as in a repository's filter: it is nobody's, not that of the records without an owner.
+ */
 export function readRule(policy: AccessPolicy, model: string, ctx: Context): Expression | null {
   const filter = policy.read ? settled("read", model, policy.read(model, ctx)) : null;
-  if (filter === null || typeof (filter as Partial<Expression> | undefined)?.serialize === "function") return filter;
+  if (filter === null) return null;
+  if (typeof (filter as Partial<Expression> | undefined)?.serialize === "function") {
+    const node = filter.serialize();
+    const folded = foldNoValuesIn(node);
+    return folded === node ? filter : parse(folded);
+  }
   throw mistaken("read", model, filter, "a filter, or null where all of the model may be read");
 }
 

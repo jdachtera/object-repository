@@ -222,8 +222,9 @@ authenticated: give `ws` a `maxPayload` (its default is 100 MiB), `attachStreamS
 a Next.js route, a command) stands where the adapter does, and what the types say of `req.body` is a promise nobody
 keeps. What `create`, `patch` and `upsert` refuse by themselves: a value that isn't one of its field, a uuid that isn't
 text, an object that has the shape of a patch op, a key with `__proto__` in it, a patch of the uuid. A comparison with a value
-of another kind, with NaN (`Number(req.query.max)`) or with `undefined` matches nothing (`neq` and `notInList`, everything). The rest is
-yours to say:
+of another kind, with NaN (`Number(req.query.max)`) or with `undefined` matches nothing (`neq` and `notInList`, everything). An
+access rule's does so too: `read: (_, ctx) => eq("owner", ctx.identity?.id)` shows nothing to somebody who isn't signed in, and
+not the records without an owner. The rest is yours to say:
 
 ```ts
 const Edit = z.object({ title: z.string().max(200), body: z.string() });   // the fields a caller may set, and no other
