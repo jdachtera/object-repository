@@ -90,6 +90,7 @@ import { RemovalConditionError } from "../../core/errors.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, uniqueScope, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { compileIndexPredicate, partialIndexWhere } from "./indexPredicate.ts";
 import { indexDifferences, type StoredIndex } from "./indexDefinition.ts";
+import { partOfAnother } from "./resilience.ts";
 import { SAVEPOINT } from "./sharedConnection.ts";
 import { IndexConflictError } from "../../migrations/errors.ts";
 import { mapUniqueError, type UniqueIndexInfo } from "../sqlite/uniqueError.ts";
@@ -2142,7 +2143,8 @@ export class SqlBackend
     const saves = runs.flatMap((run) => run.saves);
     // Provision tables/indexes (DDL) *before* the transaction: MySQL implicitly commits on DDL, so a
     // CREATE inside the tx would break its atomicity. The writes then run as one atomic unit.
-    for (const model of new Set([...checks, ...rewrites, ...queued, ...removed].map((c) => c.model))) await this.ensure(model);
+    const models = [...new Set([...checks, ...rewrites, ...queued, ...removed].map((c) => c.model))];
+    let fields = await this.ensureAll(models);
 
     // An "ignore" insert another writer's row beat is known only from its statement's result, which a
     // batch-only driver (D1) hands back once the batch has run.
@@ -2182,6 +2184,14 @@ export class SqlBackend
           await write();
           break;
         } catch (error) {
+          // Another manager has defined one of the models with other fields since: the write named columns that are only being
+          // made. It was taken back, and is made again once they are there.
+          const isTakenBack = this.exec.batchOnly || (this.exec.transaction && !partOfAnother.has(error as object));
+          if (isTakenBack && attempt < PATCH_ATTEMPTS && models.some((model, i) => !sameFields(fields[i]!, this.fields(model)))) {
+            fields = await this.ensureAll(models);
+            rewritten = { saved: [], removed: [] };
+            continue;
+          }
           // A batch taken back because a row it checks or rewrites was written since it was read (`holdAsRead`) is made again.
           const [read] = [...checks, ...rewrites];
           if (!read || !this.exec.batchOnly || !/malformed JSON/i.test(String(error))) throw error;
@@ -3151,6 +3161,15 @@ export class SqlBackend
       );
     }
     return pending;
+  }
+
+  /** Provision `models` for a write, as they are declared by the time all of them are: the fields each table has columns for. */
+  private async ensureAll(models: readonly string[]): Promise<FieldSpec[][]> {
+    for (;;) {
+      const fields = models.map((model) => this.fields(model));
+      for (const model of models) await this.ensure(model);
+      if (models.every((model, i) => sameFields(fields[i]!, this.fields(model)))) return fields;
+    }
   }
 
   /**

@@ -51,6 +51,7 @@ async function serve(store: Backend, stack: (store: Backend) => Backend) {
   store.save(model, { uuid: "slow b", tenant: "b", balance: 100 }, system);
   await store.persist(system);
   let pause = async () => {};
+  let widened: Promise<unknown> | undefined; // the table has the window's columns: not after the next test has begun
   const commands: CommandMap = {
     transfer: {
       handler: async ({ from, to, amount }: { from: string; to: string; amount: number }, ctx) => {
@@ -95,6 +96,7 @@ async function serve(store: Backend, stack: (store: Backend) => Backend) {
         const window = { name: text(), title: text({ mirrors: "name", deprecatedSince: 2 }) };
         const accounts = orm.define({ name: model, properties: { ...properties, ...window } });
         accounts.save(accounts.createInstance({ uuid, tenant: String(ctx.scope?.tenant), balance: 9000 }));
+        widened = orm.ready();
         throw new CommandError("NO_FUNDS", "Not enough money.");
       }
     },
@@ -118,12 +120,12 @@ async function serve(store: Backend, stack: (store: Backend) => Backend) {
     const rows = await store.query({ model, where: { type: "all" }, order: [], paging: { start: 0 } }, system);
     return Object.fromEntries(rows.map((row) => [row.uuid, row.balance]));
   };
-  return { server, call, stored, pauseAt: (wait: () => Promise<void>) => void (pause = wait) };
+  return { server, call, stored, widened: () => widened, pauseAt: (wait: () => Promise<void>) => void (pause = wait) };
 }
 
 for (const [name, stack] of Object.entries(stacks)) {
   onEveryEngine(engines, `a command that saves and then refuses has stored nothing: ${name}`, async (store) => {
-    const { server, call, stored, pauseAt } = await serve(store, stack);
+    const { server, call, stored, pauseAt, widened } = await serve(store, stack);
     const seen = [await call("transfer", { from: "a1", to: "a2", amount: 5000 }, "a")];
     seen.push(await call("open", { uuid: "b2", tenant: "mine" }, "b"), await stored());
     // While it waits for something between its writes and its refusal, too, and whoever persists by then.
@@ -147,6 +149,7 @@ for (const [name, stack] of Object.entries(stacks)) {
     await new Promise((resolve) => setTimeout(resolve, 5));
     pauseAt(async () => {});
     await server.accounts.persist();
+    await widened();
     expect(await call("transfer", { from: "a1", to: "a2", amount: 20 }, "a")).toBe("done");
     expect(await call("split", { from: "a1", to: "a2", amount: 10 }, "a")).toBe("done");
     seen.push(await stored());
