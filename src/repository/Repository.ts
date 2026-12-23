@@ -283,6 +283,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         }
       });
       this.pending.confirm(this.holder, event.uuid, (write) => {
+        if (event.kind === "removed") return false; // a save that waits brings it back
         const fields = new Set([...Object.keys(write.record), ...Object.keys(next ?? {})]);
         return !next || [...fields].every((name) => !writes(write, name) || this.sameStored(name, write.record[name], next[name]));
       });

@@ -176,6 +176,29 @@ describe("a flush of one manager that takes along what another has queued", () =
     expect([row!.n, await rows(store)]).toEqual([2, ["0", "a", "b", "c"]]);
   });
 
+  it("is waited for, and told of, though the record has been written and removed by somebody else since it was queued", async () => {
+    const store = new Slow();
+    const [one, two] = [await open(store), define(store)];
+    const write = async (uuid: string) => {
+      one.save(uuid);
+      await two.items.create({ uuid, key: uuid, n: 0 });
+      await two.items.removeWhere(eq("uuid", uuid));
+      two.save(`beside ${uuid}`, uuid === "b" ? "taken" : undefined);
+    };
+    await write("a");
+    store.waits = [20];
+    const flushing = two.items.persist();
+    expect([await one.items.removeWhere(eq("uuid", "a")), await told(flushing), await rows(store)]).toEqual([1, ["ok"], ["0", "beside a"]]);
+    await write("b");
+    expect(await told(two.items.persist(), one.items.persist(), one.items.persist())).toEqual(["UniqueConstraintError", "UniqueConstraintError", "ok"]);
+    // The same as somebody else has stored of it: then nothing is lost with the flush.
+    one.save("c");
+    await two.items.create({ uuid: "c", key: "c", n: 0 });
+    two.save("x", "taken");
+    expect(await told(two.items.persist(), one.items.persist())).toEqual(["UniqueConstraintError", "ok"]);
+    expect(await rows(store)).toEqual(["0", "beside a", "c"]);
+  });
+
   it("doesn't wait for one that waits for it, however they meet", async () => {
     const store = new Slow();
     const managers = [await open(store), define(store), define(new HooksBackend(store, {}))];

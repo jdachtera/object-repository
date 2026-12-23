@@ -141,7 +141,7 @@ export class PendingWrites {
 
   /** Whether `holder` has a write to `uuid` queued and not yet stored. */
   has(holder: InstanceHolder, uuid: Uuid): boolean {
-    return this.unstored().some((writes) => writes.get(holder)?.has(uuid));
+    return this.unstored().some((writes) => writes.get(holder)?.has(uuid) && !writes.get(holder)!.get(uuid)?.isStored);
   }
 
   /** Whether a flush under way carries a write of `holder` to `uuid`. */
@@ -152,7 +152,7 @@ export class PendingWrites {
 
   /** The saves of `uuid` the store may still take on top of `baseline`, the record it last said to hold. */
   outstanding(holder: InstanceHolder, uuid: Uuid, baseline: JsonObject): QueuedWrite[] {
-    const found = this.unstored().flatMap((writes) => writes.get(holder)?.get(uuid) ?? []);
+    const found = this.unstored().flatMap((writes) => writes.get(holder)?.get(uuid) ?? []).filter((write) => !write.isStored);
     const failed = this.failed.get(holder)?.get(uuid)?.write;
     if (failed?.baseline === baseline) found.push(failed); // else it has been read, or told of, since
     for (const tx of this.transactions) found.push(...tx.outstanding(holder, uuid, baseline));
@@ -160,15 +160,13 @@ export class PendingWrites {
   }
 
   /**
-   * The store holds `record` for `uuid` (its change event): if that is what the queued write says, another
-   * caller of the backend has flushed it, and a later failure no longer concerns it.
+   * The store holds something else for `uuid` now (its change event). Where that is what the queued write says (`isStored`),
+   * another caller has stored it, and a later failure no longer concerns it: until the record is changed again.
    */
   confirm(holder: InstanceHolder, uuid: Uuid, isStored: (write: QueuedWrite) => boolean): void {
     for (const { writes } of [...this.asides, this.current]) {
-      const queued = writes.get(holder);
-      if (!queued?.has(uuid)) continue;
-      const write = queued.get(uuid);
-      if (!write || isStored(write)) queued.delete(uuid);
+      const write = writes.get(holder)?.get(uuid);
+      if (write) write.isStored = !write.insert && isStored(write);
     }
   }
 
@@ -198,7 +196,8 @@ export class PendingWrites {
    */
   handOver(isTold: boolean): Batch | undefined {
     const part = this.current;
-    if (part.isEmpty) return undefined; // stored since (`confirm`)
+    if (part.size === 0 && part.removals.length === 0) return undefined;
+    const { isStored } = part; // by somebody else: it goes along all the same, and has its turn
     this.current = new Batch(this);
     // Not on the queue: saves held back, and what is still to follow from the removals.
     this.current.removals.push(...part.removals.splice(0));
@@ -213,7 +212,7 @@ export class PendingWrites {
       void this.exclusive(async () => {
         resolve();
         const refused = await outcome;
-        if (refused) this.refuse(refused.reason);
+        if (refused && !isStored) this.refuse(refused.reason);
       });
     });
     return part;
@@ -373,7 +372,7 @@ export class PendingWrites {
     this.landed(batch);
     const refused = reason instanceof UniqueConstraintError || reason instanceof ReferenceRestrictError;
     if (!refused && batch.writes.size > 0) this.rememberFailed(batch.writes);
-    for (const [holder, queued] of batch.writes) for (const uuid of queued.keys()) holder.forget(uuid);
+    for (const [holder, queued] of batch.writes) for (const [uuid, write] of queued) if (!write?.isStored) holder.forget(uuid);
     for (const undo of this.undo.splice(0).reverse()) undo();
   }
 
@@ -381,7 +380,7 @@ export class PendingWrites {
     const at = ++this.failures;
     for (const [holder, queued] of writes) {
       for (const [uuid, write] of queued) {
-        if (!write?.baseline) continue; // a later save of it is written whole anyway
+        if (!write?.baseline || write.isStored) continue; // a later save of it is written whole anyway
         const failed = this.failed.get(holder) ?? new Map<Uuid, { write: QueuedWrite; at: number }>();
         this.failed.set(holder, failed);
         const before = failed.get(uuid)?.write;

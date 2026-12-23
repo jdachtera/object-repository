@@ -11,6 +11,8 @@ export interface QueuedWrite {
   insert?: InsertMode;
   /** The repository's write baseline before it (of several, before the first). */
   baseline: JsonObject | undefined;
+  /** Whether the store holds just that already, by the last change event of the record (`PendingWrites.confirm`). */
+  isStored?: boolean;
 }
 
 /** An identity map the tracker keeps in step with its writes (one per repository). */
@@ -84,9 +86,9 @@ export class Batch {
     for (const write of writes) write();
   }
 
-  /** Whether nothing is in it that a flush would store. */
-  get isEmpty(): boolean {
-    return this.removals.length === 0 && [...this.writes.values()].every((writes) => writes.size === 0);
+  /** Whether nothing would be lost with it: all of it is known to be stored. */
+  get isStored(): boolean {
+    return this.removals.length === 0 && [...this.writes.values()].every((writes) => [...writes.values()].every((write) => write?.isStored));
   }
 
   /** Have it carry what `later` does too, which was queued after it. */
