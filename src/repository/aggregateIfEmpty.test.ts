@@ -44,6 +44,23 @@ async function scenario(backend: Backend) {
   return { none, nulls, all, groups };
 }
 
+// A report whose columns its user picks, before any is picked: there is nothing to select, which is no SQL.
+describe("no reduction asked for", () => {
+  onEveryEngine(engines, "is an empty answer, for all records, for groups and beside each record", async (backend) => {
+    const rows = new RepositoryManager({ backend }).define({ name: "ife_plain", properties: { team: text(), n: integer() } });
+    const answers = async () => [
+      await rows.all().aggregate(() => ({})),
+      await rows.all().groupByMany([], () => ({})),
+      (await rows.all().groupBy("team", () => ({}))).map(({ key }) => key).sort(),
+      (await rows.all().windowed({ partitionBy: "team" }, () => ({}))).map(({ uuid }) => uuid).sort()
+    ];
+    const before = await answers();
+    for (const [uuid, team] of [["a", "x"], ["b", "x"], ["c", "y"]]) rows.save(rows.createInstance({ uuid, team, n: 1 }));
+    await rows.persist();
+    return [before, await answers()];
+  });
+});
+
 describe("aggregates with { ifEmpty: null }", () => {
   onEveryEngine(engines, "reduce nothing to null", scenario);
 

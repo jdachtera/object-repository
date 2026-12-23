@@ -2048,6 +2048,8 @@ export class SqlBackend
   }
 
   async aggregate(plan: AggregatePlan, _ctx: Context): Promise<AggregateResultRow[]> {
+    // Nothing to select, which is an error, or on Postgres an answer for each record: of all of them there is one, and it is empty.
+    if (!plan.groupBy.length && !plan.aggregates.length) return [{ key: [], values: {} }];
     await this.ensure(plan.model);
     let dialect = await this.readDialect(plan);
     const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
@@ -2085,7 +2087,7 @@ export class SqlBackend
    */
   async window(plan: WindowPlan, _ctx: Context): Promise<JsonObject[] | null> {
     await this.ensure(plan.model);
-    if (!this.schemas.has(plan.model)) return null;
+    if (!this.schemas.has(plan.model) || !plan.functions.length) return null;
     // pg-mem (the Postgres engine without collations) has no `OVER`: ranked in memory.
     if (this.dialect.collation && (await this.alterDialect()) !== this.dialect) return null;
     const dialect = await this.readDialect(plan);

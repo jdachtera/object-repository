@@ -1,4 +1,5 @@
 import { bigintKey, bigintOfKey, isBigintKey } from "../core/bigint.ts";
+import { isPlain } from "../core/copy.ts";
 import { decimalKey, decimalOfKey, decimalUnits, isDecimalKey } from "../core/decimal.ts";
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import type { PatchOp } from "../core/Backend.ts";
@@ -81,8 +82,46 @@ function isPatchOp(field: string, value: unknown): value is PatchOp {
 /** Value equality for array ops — `===` for scalars, structural for objects/arrays. Also used for
  *  dirty-field diffing (`Repository.changedFields`), where a field may be absent on either side. */
 export function sameValue(a: JsonValue | undefined, b: JsonValue | undefined): boolean {
-  return a === b || comparable(a) === comparable(b);
+  return isAlike(a, b) ?? comparable(a) === comparable(b);
 }
+
+/**
+ * Whether two values have the same JSON, as far as going through them side by side tells; `undefined` where it doesn't (NaN is
+ * null in JSON, and an undefined field isn't there). A save compares each field of its record several times, almost all with
+ * their equals: to write a document of 100 KB out twice for each would take most of the time of storing its new title.
+ */
+function isAlike(a: unknown, b: unknown, depth = 0): boolean | undefined {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {
+    return isPlainScalar(a) && isPlainScalar(b) ? false : undefined;
+  }
+  if (depth > MAX_DEPTH) return undefined;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      const alike = isAlike(a[i], b[i], depth + 1);
+      if (!alike) return alike;
+    }
+    return true;
+  }
+  if (!isPlain(a) || !isPlain(b)) return undefined;
+  const names = Object.keys(a);
+  const others = Object.keys(b);
+  if (names.length !== others.length) return undefined;
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i]!;
+    const alike = name === others[i] ? isAlike((a as JsonObject)[name], (b as JsonObject)[name], depth + 1) : undefined;
+    if (!alike) return alike;
+  }
+  return true;
+}
+
+/** How deep `isAlike` goes. JSON goes deeper before it runs out of stack. */
+const MAX_DEPTH = 200;
+
+/** Whether nothing but itself has the JSON of `value`. */
+const isPlainScalar = (value: unknown): boolean =>
+  value === null || typeof value === "string" || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value));
 
 function comparable(value: JsonValue | undefined): string | undefined {
   try {

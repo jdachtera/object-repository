@@ -15,7 +15,7 @@ export function copyStored<T>(value: T): T {
 }
 
 /** Whether an object has no class: its prototype is none, or one that has none itself (`Object.prototype`, of any realm). */
-function isPlain(value: object): boolean {
+export function isPlain(value: object): boolean {
   const prototype = Object.getPrototypeOf(value) as object | null;
   return prototype === null || Object.getPrototypeOf(prototype) === null;
 }
