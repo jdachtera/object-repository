@@ -304,6 +304,7 @@ export class BackendAdapter implements TransportAdapter {
           }
           // `null` is "not here": the client then searches by reads. So it is for a `match` this server doesn't know.
           if (!isTextSearching(this.backend) || !(match === undefined || match === "all" || match === "any")) return ok(null);
+          if (match === "any" && !this.backend.textMatchesAny) return ok(null);
           const hits = await this.backend.textSearch({ model, where, order: [], paging }, index, query, ctx, match ? { match } : {});
           return hits ? this.capped(hits) : ok(null);
         }

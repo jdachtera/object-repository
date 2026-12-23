@@ -84,11 +84,12 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
   readonly recurse?: RecursingBackend["recurse"];
   readonly textSearch?: TextSearchingBackend["textSearch"];
   readonly textScoresSpanTable?: boolean;
+  readonly textMatchesAny?: boolean;
   readonly vectorSearch?: VectorSearchingBackend["vectorSearch"];
   readonly raw?: RawQueryable["raw"];
   readonly hiddenFields?: FieldHiding["hiddenFields"];
   readonly migrationApplied?: MigrationObservingBackend["migrationApplied"];
-  readonly resave?: Backend["resave"];
+  readonly resave?: NonNullable<Backend["resave"]>;
 
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): void | Promise<void> {
     this.derived.set(model, derivedFields(indexes));

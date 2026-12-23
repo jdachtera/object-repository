@@ -1144,14 +1144,20 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (isMultiPatching(backend) && written.every(stored)) {
       if (this.scoped || !isTransactional(backend) || !backend.capabilities.transactions) return this.patchAsRead(backend, where, ops, seen);
       // A backend, or a layer, from before 3.0.0 with transactions: together there too, by the store itself where it is reached.
-      return backend.transaction(async (tx) => {
+      const snapshot = { stale: false };
+      const together = backend.transaction(async (tx) => {
         const flush = async (queue: () => void) => {
           queue();
           return { result: await tx.persist(this.ctx) };
         };
         if (isRewriting(tx)) return (await this.rewriteRows(tx, where, ops, flush, { seen, only })).length;
-        return this.patchAsRead(tx as Backend & MultiPatchingBackend, where, ops, seen);
+        return this.patchAsRead(tx as Backend & MultiPatchingBackend, where, ops, seen, snapshot);
       }, this.ctx);
+      // MySQL shows a transaction its records as they were when it began, however often they are read: begin anew without one.
+      return together.catch((error: unknown) => {
+        if (snapshot.stale) return this.patchAsRead(backend, where, ops, seen);
+        throw error;
+      });
     }
     const rows = await this.rowsToPatch(backend, where);
     this.noteBaselines(rows.map((row) => String(row.uuid)), seen);
@@ -1242,12 +1248,16 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * Several records go in one call where the backend tells which it has written (`patchMany`'s `written`: a server
    * does), each with its own values, told apart by the uuid; elsewhere each is a call. So a call that fails (a
    * unique key, a lost connection) leaves the ones before it patched, and its error says how many (`patched`).
+   *
+   * In a transaction, whose reads may be of a `snapshot`, it ends at a record that isn't found though it is as it was
+   * read, and sets `stale`: that may be what the snapshot shows, not what the record is.
    */
   private async patchAsRead(
     backend: Backend & MultiPatchingBackend,
     where: ExpressionNode,
     ops: Record<string, PatchOp>,
-    seen?: Map<Uuid, JsonObject | undefined>
+    seen?: Map<Uuid, JsonObject | undefined>,
+    snapshot?: { stale: boolean }
   ): Promise<number> {
     const written = this.patchedFields(ops);
     const reads = this.fieldsRead(ops);
@@ -1287,12 +1297,16 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         rows = await this.rowsToPatch(backend, and(parse(where), inList("uuid", moved)).serialize());
         for (const row of rows) {
           const uuid = String(row.uuid);
-          if (last.get(uuid) === JSON.stringify(row)) unfound.set(uuid, (unfound.get(uuid) ?? 0) + 1);
-          else unfound.delete(uuid);
+          if (last.get(uuid) !== JSON.stringify(row)) unfound.delete(uuid);
+          else unfound.set(uuid, (unfound.get(uuid) ?? 0) + 1);
+          if (snapshot && unfound.has(uuid)) {
+            snapshot.stale = true;
+            throw new PatchContentionError(this.modelName, attempt, "patch", true);
+          }
         }
       }
     } catch (error) {
-      throw changed > 0 ? partlyPatched(error, changed, total) : error;
+      throw changed > 0 && !snapshot ? partlyPatched(error, changed, total) : error;
     }
     return changed;
   }
@@ -2031,7 +2045,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * filter, best first (`TextSearchingBackend`); `null` where the backend has none for it.
    */
   async runTextSearch(plan: QueryPlan, index: string, query: string, options?: ReadOptions, search?: TextSearchOptions): Promise<Array<{ record: InferModel<P>; score: number }> | null> {
-    if (!isTextSearching(this.backend)) return null;
+    if (!isTextSearching(this.backend) || (search?.match === "any" && !this.backend.textMatchesAny)) return null;
     plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) };
     const hits = await this.backend.textSearch(await this.effectivePlan(plan), index, query, this.ctx, search);
     if (!hits) return null;

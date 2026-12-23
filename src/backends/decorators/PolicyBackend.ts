@@ -159,7 +159,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         return rows && rows.map((row) => this.strip(row, hidden));
       };
     }
-    passOn(this, inner, ["textScoresSpanTable", "migrationApplied"]);
+    passOn(this, inner, ["textScoresSpanTable", "textMatchesAny", "migrationApplied"]);
     // Judged as any save: where it settles a conflict, the record is written over the server's.
     if (inner.resave) {
       this.resave = (model, record, ctx) => {
@@ -176,8 +176,8 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         const spec = this.indexesOf(plan.model)?.find((candidate) => candidate.name === index);
         if (!spec && hidden) return null; // no telling what it covers
         this.refuseHidden(plan.model, spec?.fields.map((field) => field.path) ?? [], hidden);
-        // Its scores would tell how common the words are among the records the filter leaves out.
-        if (inner.textScoresSpanTable && this.readFilter(plan.model, ctx)) return null;
+        // Its scores would tell how common the words are among the records the filter leaves out, or may do.
+        if (inner.textScoresSpanTable !== false && this.readFilter(plan.model, ctx)) return null;
         const hits = await inner.textSearch(readable, index, query, ctx, options);
         return hits && hits.map((hit) => ({ ...hit, row: this.strip(hit.row, hidden) }));
       };
@@ -198,8 +198,9 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   readonly window?: WindowingBackend["window"];
   readonly textSearch?: TextSearchingBackend["textSearch"];
   readonly textScoresSpanTable?: boolean;
+  readonly textMatchesAny?: boolean;
   readonly migrationApplied?: MigrationObservingBackend["migrationApplied"];
-  readonly resave?: Backend["resave"];
+  readonly resave?: NonNullable<Backend["resave"]>;
   readonly vectorSearch?: VectorSearchingBackend["vectorSearch"];
 
   /** Set when the wrapped store patches in place (`policedPatch`). */

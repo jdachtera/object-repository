@@ -37,6 +37,7 @@ export const OPTIONAL_READS = [
   "recurse",
   "textSearch",
   "textScoresSpanTable",
+  "textMatchesAny",
   "vectorSearch",
   "raw",
   "hiddenFields"

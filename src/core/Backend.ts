@@ -480,11 +480,17 @@ export function isRelatedPushdown(backend: object): backend is RelatedPushdownBa
  */
 export interface TextSearchingBackend {
   /**
-   * Set where a score depends on records outside the plan's filter (SQLite's `bm25` weighs a word by how
+   * Whether a score depends on records outside the plan's filter (SQLite's `bm25` weighs a word by how
    * rare it is in the whole table). Under a read filter a `PolicyBackend` then answers `null`, since the
-   * scores would tell something about the records the filter leaves out.
+   * scores would tell something about the records the filter leaves out. So it does where this isn't said: `false`
+   * has to be.
    */
   readonly textScoresSpanTable?: boolean;
+  /**
+   * Set where `textSearch` heeds its `options`. A backend or a layer from before 3.0.0 has it without them, and would
+   * answer for every word of the query where any of them is asked for: it isn't asked for that, and `search` is portable.
+   */
+  readonly textMatchesAny?: boolean;
   /** `null` for a `match` it doesn't know, too. */
   textSearch(plan: QueryPlan, index: string, query: string, ctx: Context, options?: TextSearchOptions): Promise<Array<{ row: JsonObject; score: number }> | null>;
 }
@@ -680,7 +686,7 @@ export interface RewritingBackend {
    * How many rewrites one `persist()` had better hold, where it has to make all of them again once a record of one was
    * written meanwhile (D1): many at once would be a long while in which that can happen. Unset: any number.
    */
-  readonly rewritesPerPersist?: number;
+  readonly rewritesPerPersist?: number | undefined;
   /** Set where a persist writes its rewrites in a step of their own (Mongo): they stay when the rest of it is refused. */
   readonly rewritesApart?: boolean;
 }

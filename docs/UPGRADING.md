@@ -98,13 +98,19 @@ What an application on 3.0.0-rc.9 meets:
   2.0.0 and on every release candidate up to rc.9 (CHANGELOG, Security). Nothing changes for the library's
   own clients: a server now answers `INVALID_REQUEST` to a plan, filter, sort key, aggregate or patch it
   can't rebuild from its known keys.
+- **`define()` refuses more**, so an application can fail at its start:
+  - a property whose name starts with `__`, which is for the library's own fields now. Give the property another
+    name and what is stored too: `m.renameField("Item", "__mine", "mine", "text")`.
+  - two different indexes of one name on a model. Two unnamed ones over the same fields have one name as well (one
+    descending or with a `where`, say), and a partial or TTL index can have the name of a `unique: true` property. Give
+    one of them a `name`: on SQL only the first was built so far.
 - **A declared `unique` index named like a field that also has `index: true`** was built without `unique` on
-  SQL and Mongo, and so was a field changed from `index: true` to `unique: true` on SQL. The first start of
-  3.0 builds the unique index in the place of the plain one; writes to the table wait meanwhile. Look for
-  duplicates beforehand (`SELECT email, count(*) FROM users GROUP BY email HAVING count(*) > 1`): where
-  records share a value, the plain index stays on SQL and `onProvisionError` hears of it at each start until
-  they are removed; on Mongo the model's writes fail until then. For a large table see
-  [backends.md](backends.md).
+  SQL, and so was a field changed from `index: true` to `unique: true`. The first start of 3.0 builds the unique
+  index in the place of the plain one; writes to the table wait meanwhile. Look for duplicates beforehand
+  (`SELECT email, count(*) FROM users GROUP BY email HAVING count(*) > 1`): where records share a value, the plain
+  index stays and `onProvisionError` hears of it at each start until they are removed. On Mongo, where rc.9 refused
+  the writes of a model with such a plain index, 3.0 replaces it too, and refuses them only while records share a
+  value. For a large table see [backends.md](backends.md).
 - **Indexes that differ from their declaration** are reported through `onProvisionError`, with the migration
   to write (`dropIndex`, then `addIndex`). A migration's `addIndex` that finds another index of its name
   fails with `IndexConflictError` (`INDEX_CONFLICT`); it counted as applied before.
@@ -123,6 +129,11 @@ What an application on 3.0.0-rc.9 meets:
 - **Searches:** a query has words, "phrases" and -exclusions and no other operator on any engine. On
   Postgres `or` was one: use `search(query, { match: "any" })`. Scores of Postgres searches with an
   exclusion or a hyphenated word differ from before.
+- **Searches through a layer:** behind `PolicyBackend`, `HooksBackend`, `multiWriteBackend`, `SyncBackend` or a
+  `RemoteBackend`, `search(query, { index })` goes through the store's own text index now, as it always did on the
+  store itself. It finds whole words there and no longer parts of them: "refund" doesn't find "refunds" on SQLite, nor
+  on Postgres unless the index has a `language` that knows both, and on Postgres "creme" doesn't find "crème". Leave
+  `index` out to search as before.
 - **Mongo:** a save of a whole record replaces the document. Fields other programs keep in it, which the
   repository has not read, are gone then.
 - **Arrays on Mongo:** a comparison on a field nobody declared, or an `embedded()` one, is with a stored array
@@ -145,10 +156,13 @@ What an application on 3.0.0-rc.9 meets:
 - **Retype to a wider decimal only after every build older than 3.0.0 is gone:** such a build fails on the
   decimal places it doesn't expect. A rollback whose `down` retypes a field back to a narrower type is
   refused; roll forward with a new field instead.
-- **Sync:** a replica gets one more reserved local model, `_sync_state`, and the keys of `_sync_base`
-  changed; both are taken care of when it is opened. A save over a `SyncBackend` reaches the local store when
-  it is persisted (or by the next `reconcile()`), not before. A client on rc.9 doesn't know `reset`: with
-  `compact({ keepRemovalsMs })` it keeps a record whose removal was dropped before it pulled it.
+- **Sync:** a replica gets one more reserved local model, `_sync_state`, and the keys of `_sync_base` changed;
+  both are taken care of when it is opened. A build on rc.9 that opens the replica again (a release rolled back,
+  a tab still open) doesn't know the new keys: in based mode, an edit 3.0 made and hadn't pushed comes to
+  `onConflict` there, with the version it was made from, and is held (not on SQLite, where rc.9 forgets an open
+  conflict at its next start). A save over a `SyncBackend` reaches the local store when it is persisted (or by
+  the next `reconcile()`), not before. A client on rc.9 doesn't know `reset`: with `compact({ keepRemovalsMs })`
+  it keeps a record whose removal was dropped before it pulled it.
 - **Sync and unique indexes:** on a replica, a change that doesn't fit one waits instead of making
   `reconcile()` reject; pass `onUniqueConflict` to hear of it. On a server whose `beforeCommit` writes to a
   table with a unique key, a record that breaks it comes back in `rejected` as `UNIQUE_CONSTRAINT`, and the hook
@@ -171,6 +185,12 @@ What an application on 3.0.0-rc.9 meets:
   filled at the first start. On Mongo, one built by rc.9 reads a record's `language` field as the language of the
   text; a model with such a field is told so through `onProvisionError`: drop the index and add it again in a
   migration.
+
+- **Types:** some unions have new members, which an exhaustive `switch` or a `Record` over them has to name:
+  `StoredType` (`vector(…)`), `MigrationOp` (`fillIndex`), `MigrationBlockerCode` and `MigrationWarningCode`
+  (`CONTRACT_OVERTAKEN`), `ContractAction` (`settled`) and `WireMethod` (`textSearch`, `vectorSearch`).
+- **A backend, decorator or dialect of your own** goes on compiling and working: see
+  [Custom backends](#custom-backends) for what it can take part in.
 
 ### Columns a release candidate's `retypeField` left behind
 
@@ -314,6 +334,13 @@ are plain objects now, and can't be restored.
   in the flush. What isn't removed is left out of `PersistResult.removed`, or with `unmet: "fail"` fails the flush
   with a `RemovalConditionError`. `removeWhere()` relies on it: a backend that ignores the arguments removes a record
   another writer has changed since it was read. Decorators forward them.
+- Without `queueRewrite` (`RewritingBackend`), a patch the store can't compute is written with `patchMany`, only while the
+  record is as it was read, and tried again otherwise; several records may then be patched in part. A decorator
+  that has nothing to do with a write forwards it.
+- `textSearch` has a fifth argument, `{ match }`. A backend that heeds it, and a decorator that passes it on, says so
+  with `textMatchesAny: true`; without that, `match: "any"` is searched the portable way. `textScoresSpanTable: false`
+  says that its scores depend on nothing but the record: only then does a `PolicyBackend` with a read rule use it.
+- `registerModel` may be given an index with `vector`: leave it out where you have no vector search.
 - `resave(model, record, ctx)`, optional, is told of a save in which nothing changed: the repository no longer
   writes one. `SyncBackend` has it (a save settles a conflict in based mode), so a decorator of your own over a
   `SyncBackend` forwards it.

@@ -116,8 +116,8 @@ export interface MongoCollection {
   find(filter: MongoFilter, options?: MongoFindOptions): MongoCursor;
   countDocuments(filter: MongoFilter): Promise<number>;
   aggregate(pipeline: object[]): MongoCursor;
-  createIndex(keys: Record<string, unknown>, options?: object): Promise<unknown>;
-  bulkWrite(operations: object[], options?: MongoWriteOptions): Promise<unknown>;
+  createIndex(keys: Record<string, any>, options?: object): Promise<unknown>;
+  bulkWrite(operations: readonly object[], options?: MongoWriteOptions): Promise<unknown>;
   updateOne(filter: MongoFilter, update: object, options?: { upsert?: boolean }): Promise<unknown>;
   updateMany(filter: MongoFilter, update: object): Promise<unknown>;
   /** Needed only by a migration's `dropIndex`; the real driver's `Collection` has it. */
@@ -701,6 +701,9 @@ export class MongoBackend
   }
 
   private readonly decimal128?: Decimal128Class;
+  /** `$text` scores a document by itself. */
+  readonly textScoresSpanTable = false;
+  readonly textMatchesAny = true;
 
   constructor(database: MongoDatabase, identity: MongoIdentity = UUID_IDENTITY, options: MongoBackendOptions = {}) {
     this.db = database;

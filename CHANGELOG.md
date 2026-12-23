@@ -43,8 +43,8 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   replica refuses, with the uuids of both records.
 - For backends, decorators and sync targets of one's own, all optional: `Backend.resave()`, a condition on
   `Backend.remove()` (`where`, `unmet`, `RemovalConditionError`), `queueRewrite` (`RewritingBackend`: a
-  queued write computed from the record as it stands when it is written), `SyncTarget.standing()` and
-  `SyncPullOptions.merged`.
+  queued write computed from the record as it stands when it is written), `textMatchesAny` (`TextSearchingBackend`:
+  `textSearch` heeds `match`), `SyncTarget.standing()` and `SyncPullOptions.merged`.
 - `migrate(migrations, { settleContracts: ["0001_drop_nick"] })` gives up a contract an earlier run left
   owed: it is recorded as done and never run. `plan()` warns when a release would drop a field or model the
   build still declares (`SCHEMA_STILL_DECLARED`), and of a contract a later migration has overtaken
@@ -415,6 +415,7 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 - SQLite: a table first made by a read inside your own transaction is made again after its ROLLBACK ("no
   such table" before). Several `SQLiteBackend`s over one database handle take turns; their writes failed
   when they met.
+- Mongo: `new MongoBackend(client.db("app"))` compiles with the driver's own types; it needed a cast.
 - A record saved twice in one `persist()` no longer keeps its first value of a unique field from other
   records, in memory. Mongo without transactions: a refused `persist()` that moved unique values between
   records is undone completely.
