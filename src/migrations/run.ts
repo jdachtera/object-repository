@@ -38,7 +38,8 @@ import {
   type MigrationJournal,
   type SchemaState
 } from "./journal.ts";
-import { downOps, isWidening, withFills } from "./ops.ts";
+import { downOps, isWidening, withFills, withStoredPredicates, type Layouts } from "./ops.ts";
+import { namedPaths } from "../expressions/names.ts";
 import { everything, pageByUuid } from "./paging.ts";
 import { isOver, renameInIndex } from "../backends/util/indexFields.ts";
 import {
@@ -420,14 +421,26 @@ function rollbackRefusal(
 
 /** What a run did to the store's registrations, for `restoreRegistrations`. Indexes are named `model\0name`. */
 interface Registrations {
-  /** The layouts as the application declares them (the run's `models` follow the ops as they run). */
-  declared: Readonly<NonNullable<RunnerOptions["models"]>>;
   /** The models a pass registered with a reduced index set. */
   registered: Set<string>;
   /** Unique indexes an op of this run has built: see `ExecuteOptions.built`. */
   built: Set<string>;
   /** Unique indexes a contract owes, which are that contract's to build (`WindowState.isWithheld`). */
   withheld: Set<string>;
+  /** The models as the application declares them, before the run's steps change `options.models` (`followLayout`). */
+  declared: Readonly<Layouts>;
+}
+
+/**
+ * The indexes of `indexes` that can be built on `model` as the run has left it: not one that reads a field a step has
+ * dropped. A SQL store would build that over the value it keeps in JSON of a field without a column, and the index would
+ * stay, under the declared one's name, once a later step has added the field again.
+ */
+function withoutDropped(model: string, indexes: readonly IndexSpec[], { declared }: Registrations, models: Layouts | undefined): IndexSpec[] {
+  const now = new Set((models?.[model]?.fields ?? []).map(({ name }) => name));
+  const dropped = new Set((declared[model]?.fields ?? []).map(({ name }) => name).filter((name) => !now.has(name)));
+  const read = (index: IndexSpec) => [...index.fields.map(({ path }) => path), ...namedPaths(index.where)];
+  return dropped.size ? indexes.filter((index) => !read(index).some((path) => dropped.has(path.split(".")[0]!))) : [...indexes];
 }
 
 const uniqueIndexesOf = (ops: MigrationOp[]): string[] =>
@@ -496,6 +509,9 @@ async function restoreRegistrations(backend: Backend, registrations: Registratio
         );
       }
       const waits = ({ name }: IndexSpec) => withheld.has(`${model}\0${name}`) && !built.has(`${model}\0${name}`);
+      // A plain index a step added under the name of one the application declares unique by now: that one is in force.
+      const unique = new Map((registrations.declared[model]?.indexes ?? []).filter((index) => index.unique && !waits(index)).map((index) => [index.name, index]));
+      indexes = withoutDropped(model, indexes.map((index) => (index.unique ? index : (unique.get(index.name) ?? index))), registrations, options.models);
       await backend.registerModel(model, indexes.filter((index) => !(index.unique && waits(index))), fields);
     } catch {
       // see above
@@ -717,7 +733,9 @@ async function executeOps(
   hooks: PageHooks | ((index: number) => PageHooks)
 ): Promise<void> {
   for (let index = resume?.op ?? 0; index < ops.length; index++) {
-    const op = ops[index]!;
+    const declared = ops[index]!;
+    const types = "model" in declared ? typesAfter(options, ops, index, declared.model) : new Map<string, string>();
+    const op = withStoredPredicates(declared, types);
     const { checkpoint, heartbeat, beforePage, holdLease, recordLowered, completed } = typeof hooks === "function" ? hooks(index) : hooks;
     let after = resume && index === resume.op ? resume.after : null;
     let cursor = "";
@@ -733,7 +751,7 @@ async function executeOps(
       after,
       ...("model" in op
         ? {
-            typesAfter: typesAfter(options, ops, index, op.model),
+            typesAfter: types,
             indexesNow: indexesNow(options, ops, index, op.model)
           }
         : {}),
@@ -876,7 +894,7 @@ function indexesNow(options: Running, ops: MigrationOp[], index: number, model: 
     if (op.kind === "addIndex" && op.model === model) later.add(op.index.name);
     if (op.kind === "dropIndex" && op.model === model) later.add(op.index);
   }
-  return (options.models?.[model]?.indexes ?? []).filter((spec) => !later.has(spec.name));
+  return withoutDropped(model, options.models?.[model]?.indexes ?? [], options, options.models).filter((spec) => !later.has(spec.name));
 }
 
 /** Take an op that has been applied, in this run or an interrupted one before it, into account for those after it. */

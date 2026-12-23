@@ -17,6 +17,8 @@ import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { withoutAsyncContext } from "../repository/txContext.js";
 import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
 import { SyncBackend } from "../sync/SyncBackend.js";
+import { InMemoryBackend } from "./memory/InMemoryBackend.js";
+import { multiWriteBackend } from "./decorators/MultiWriteBackend.js";
 import "fake-indexeddb/auto";
 
 const ctx = SYSTEM_CONTEXT;
@@ -276,6 +278,55 @@ describe("a transaction whose commit fails because the database couldn't open", 
     expect(await names(backend)).toEqual(["Ann"]);
     await backend.reconcile(ctx);
     expect((await remote.pull(null, ctx)).changes.map((change) => change.record?.name)).toEqual(["Ann"]);
+  });
+
+  describe("over a multi-write backend", () => {
+    /** Two stores, of which the first can't be opened until it is let go. */
+    async function both() {
+      const { store, release } = await blocked();
+      const second = new InMemoryBackend();
+      const orm = new RepositoryManager({ backend: multiWriteBackend({ primary: store, secondaries: [second] }) });
+      const users = orm.define({ name: "User", properties: { name: text() } });
+      const save = (name: string) => void users.save(users.createInstance({ uuid: name, name }));
+      return { orm, users, save, release, stored: async () => [await names(store), await names(second)] };
+    }
+
+    it("a persist that fails so is written by the next one, to every store", async () => {
+      const { orm, users, save, release, stored } = await both();
+      save("a");
+      await expect(users.persist()).rejects.toThrow(SchemaUpgradeBlockedError);
+      await release();
+      save("b");
+      await orm.transaction(async () => save("c")); // takes what others have queued aside, and puts it back
+      expect(await stored()).toEqual([["c"], ["c"]]);
+      await users.persist();
+      expect(await stored()).toEqual([["a", "b", "c"], ["a", "b", "c"]]);
+      save("d");
+      await users.persist();
+      expect(await stored()).toEqual([["a", "b", "c", "d"], ["a", "b", "c", "d"]]);
+    });
+
+    it("a transaction that fails so is rolled back in every store", async () => {
+      const { orm, users, save, release, stored } = await both();
+      await expect(orm.transaction(async () => save("a"))).rejects.toThrow(SchemaUpgradeBlockedError);
+      await release();
+      save("b");
+      await users.persist();
+      expect(await stored()).toEqual([["b"], ["b"]]);
+    });
+
+    it("what is dropped before the next persist is dropped for every store", async () => {
+      const { store, release } = await blocked();
+      const second = new InMemoryBackend();
+      const backend = multiWriteBackend({ primary: store, secondaries: [second] });
+      backend.save("User", { uuid: "a", name: "a" }, ctx);
+      await expect(backend.persist(ctx)).rejects.toThrow(SchemaUpgradeBlockedError);
+      await release();
+      backend.discardPending!();
+      backend.save("User", { uuid: "b", name: "b" }, ctx);
+      await backend.persist(ctx);
+      expect([await names(store), await names(second)]).toEqual([["b"], ["b"]]);
+    });
   });
 
   it("leaves the writes of a persist that waited for the same open", async () => {

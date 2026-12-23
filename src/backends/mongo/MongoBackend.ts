@@ -43,6 +43,7 @@ import { collectValues, reduceAggregatePlan } from "../../expressions/aggregateR
 import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
 import { PatchContentionError } from "../../repository/returning.ts";
 import { RemovalConditions, unmet } from "../util/removals.ts";
+import { DuplicateTries } from "../util/duplicateTries.ts";
 import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
 import { batches, bytesOf } from "../util/batches.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
@@ -451,6 +452,7 @@ interface ListedIndex {
   name?: string;
   key?: Record<string, unknown>;
   unique?: boolean;
+  sparse?: boolean;
   expireAfterSeconds?: number;
   partialFilterExpression?: Record<string, unknown>;
   /** A text index's: its fields, and the options that name a language. */
@@ -478,6 +480,39 @@ function ttlCopyPath(index: ListedIndex): string | undefined {
   return keys.length === 1 && keys[0]!.startsWith(`${TTL_FIELD}.`) ? keys[0]!.slice(TTL_FIELD.length + 1) : undefined;
 }
 
+/**
+ * The index among `listed` that is the one `keys` and `options` describe, whatever its name: Mongo builds no second one.
+ * (`sameValue` leaves out the order of an index's fields, which makes another index.)
+ */
+function sameIndex(listed: readonly ListedIndex[], keys: Record<string, unknown>, options: Record<string, unknown>): ListedIndex | undefined {
+  const order = Object.keys(keys).join("\0");
+  return listed.find(
+    (index) =>
+      sameValue(index.key, keys) &&
+      Object.keys(index.key ?? {}).join("\0") === order &&
+      Boolean(index.unique) === Boolean(options.unique) &&
+      Boolean(index.sparse) === Boolean(options.sparse) &&
+      index.expireAfterSeconds === options.expireAfterSeconds &&
+      sameValue(index.partialFilterExpression ?? null, options.partialFilterExpression ?? null)
+  );
+}
+
+/**
+ * Whether an index's partial filter matches no document of the model, so that a unique one guards nothing: a list of
+ * nothing, or an amount or a 64-bit integer compared with text, which is what a release before 3.0.0 made of
+ * `where: gte("price", "10")`.
+ */
+function matchesNothing(filter: unknown, natives: NativeFields): boolean {
+  const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
+  if (!isObject(filter)) return false;
+  return Object.entries(filter).some(([key, condition]) => {
+    if (key === "$and" || key === "$or") return Array.isArray(condition) && condition[key === "$and" ? "some" : "every"]((part) => matchesNothing(part, natives));
+    if (!isObject(condition)) return false;
+    if (Array.isArray(condition.$in) && condition.$in.length === 0) return true;
+    return (natives.bigint(key) || natives.decimal(key) !== undefined) && ["$eq", "$gt", "$gte", "$lt", "$lte"].some((operator) => typeof condition[operator] === "string");
+  });
+}
+
 /** Structural equality of two BSON values as the driver reads them back (key order aside). */
 function sameValue(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -500,6 +535,14 @@ interface CollectionWrites {
   ids: string[];
   /** Set for removals the flush depends on (`Backend.remove`, `unmet: "fail"`): these, one per op. */
   depended?: PersistedChange[];
+  /** The inserts that give way to a document of their key (`InsertMode`), each with the place of its op. */
+  yielding?: Array<[number, PersistedChange]>;
+}
+
+/** Which of these writes' inserts gave way, by the driver's `BulkWriteResult`: those of which it names no document they made. */
+function gaveWay({ yielding = [] }: CollectionWrites, result: unknown): PersistedChange[] {
+  const made = (result as { upsertedIds?: Record<number, unknown> } | null | undefined)?.upsertedIds;
+  return made ? yielding.filter(([place]) => !(place in made)).map(([, change]) => change) : [];
 }
 
 /**
@@ -689,8 +732,13 @@ export class MongoBackend
   private readonly ciFields = new Map<string, readonly string[]>();
   /** Each model's index build, which every write to it waits for (`ensure`). */
   private readonly provisioned = new Map<string, Promise<void>>();
+  /** Where a unique index found duplicates: what it failed with, and when it is tried for again. */
+  private readonly duplicates = new DuplicateTries();
+  private readonly duplicateErrors = new Map<string, unknown>();
   /** Each model's declared text index that is the collection's: `$text` searches that one, whichever is meant. */
   private readonly textIndexes = new Map<string, string>();
+  /** The declared indexes that are in the database under another name, by model and that name (`provisionIndexes`). */
+  private readonly renamedIndexes = new Map<string, IndexSpec>();
   /** What each model's last index build found for the operator (`ProvisionWarning`), by model. */
   private readonly provisionNotices = new Map<string, string[]>();
   /** Models `registerModel` is registering: it reports their notices itself, as a `ProvisionWarning`. */
@@ -796,6 +844,7 @@ export class MongoBackend
           `with Decimal128 imported from "mongodb".`
       );
     }
+    if (JSON.stringify(this.indexSpecs.get(model)) !== JSON.stringify(indexes)) this.duplicates.forget(model); // others may be built
     this.indexSpecs.set(model, indexes);
     // A registration without a layout (a migration changing one index of a model this process doesn't
     // define) keeps the field types already known.
@@ -826,19 +875,28 @@ export class MongoBackend
    * to refuse already stored would fail to build, for good. A build that fails is not kept: the model's next
    * write builds it again, so a passing failure heals on its own and a lasting one (duplicates already
    * stored, an index refused as declared) fails every write with its cause, rather than letting one land
-   * in a collection without a declared unique index. One attempt runs at a time; writes meanwhile share it.
+   * in a collection without a declared unique index. One attempt runs at a time; writes meanwhile share it, and for
+   * duplicates, which take a read of the whole collection to find, they are spaced (`DuplicateTries`).
    */
   private ensure(model: string): Promise<void> {
     const indexes = this.indexSpecs.get(model);
     if (!indexes) return Promise.resolve();
     let pending = this.provisioned.get(model);
     if (!pending) {
+      if (this.duplicates.areKnown(model)) return Promise.reject(this.duplicateErrors.get(model));
+      const began = Date.now();
       const attempt = this.provisionModel(model, indexes);
       pending = attempt;
       this.provisioned.set(model, attempt);
-      attempt.catch(() => {
-        if (this.provisioned.get(model) === attempt) this.provisioned.delete(model);
-      });
+      attempt.then(
+        () => this.duplicates.forget(model),
+        (error: unknown) => {
+          if (this.provisioned.get(model) !== attempt) return;
+          this.provisioned.delete(model);
+          this.duplicateErrors.set(model, error);
+          this.duplicates.settle(model, began, (error as { code?: unknown } | null)?.code === 11000);
+        }
+      );
     }
     return pending;
   }
@@ -874,6 +932,8 @@ export class MongoBackend
     }
     // The builds are issued at once; the listing runs beside them.
     const listing = this.listIndexes(model);
+    const folding = indexes.filter((index) => index.unique && !index.text && index.fields.some((field) => field.caseInsensitive));
+    if (folding.length) await this.foldForNew(model, folding, listing);
     const [existing] = await Promise.all([
       listing,
       this.provisionIndexes(model, indexes, this.fieldTypes.get(model) ?? new Map(), notices, listing),
@@ -933,6 +993,29 @@ export class MongoBackend
         const code = (error as { code?: number } | null)?.code;
         if (code !== 85 && code !== 86) throw error;
       });
+  }
+
+  /**
+   * Before these unique indexes over case-insensitive fields are built: the records that are there get their folded copies,
+   * which is all it covers. Without them it would take a second "ann@x" beside the "Ann@x" stored before it was
+   * declared. That reads the whole collection, so only while the database has no such index yet: from then on
+   * every write keeps the copy. Processes that start together may each do it, and write what the other wrote.
+   */
+  private async foldForNew(model: string, indexes: readonly IndexSpec[], listing: Promise<ListedIndex[]>): Promise<void> {
+    const existing = (await listing).filter((index) => index.unique);
+    const shadows = (index: IndexSpec) => index.fields.filter((field) => field.caseInsensitive).map(({ path }) => copyShadow({ path, kind: "ci" }));
+    const fresh = indexes.filter((index) => !existing.some(({ name, key = {} }) => name === index.name || shadows(index).every((shadow) => shadow in key)));
+    if (fresh.length) await this.fold(model, fresh.flatMap((index) => index.fields.filter((field) => field.caseInsensitive).map((field) => field.path)));
+  }
+
+  /** Bring the folded copies of `paths` in the documents of `model` to what the fields hold: one may lack its copy, or have been changed by a build that knows nothing of it. */
+  private async fold(model: string, paths: readonly string[]): Promise<void> {
+    const copies = [...new Set(paths)].map((path): Copy => ({ path, kind: "ci" }));
+    const stale = copies.map((copy) => {
+      const folded = { $cond: [{ $eq: [{ $type: `$${copy.path}` }, "string"] }, { $toLower: `$${copy.path}` }, null] };
+      return { $expr: { $ne: [{ $ifNull: [`$${copyShadow(copy)}`, null] }, folded] } };
+    });
+    await this.db.collection(model).updateMany(stale.length === 1 ? stale[0]! : { $or: stale }, [copyStage(copies)]);
   }
 
   /** The fields of `model` the backend keeps a copy of on every write: TTL dates, case-insensitive keys. */
@@ -1018,8 +1101,23 @@ export class MongoBackend
               // fall through: reported or rethrown below
             }
           }
+          // Renamed in the declaration: the one that is there holds what is declared, and can't be built twice. It
+          // keeps its name, by which the build of the application before this one knows it, until a migration drops it.
+          // (Listed again, for one of the model's own that has been built since.)
+          const twin = found || index.text ? undefined : (sameIndex(await existing, keys, options) ?? sameIndex(await this.listIndexes(model), keys, options));
+          if (twin) {
+            const [asked, there] = [JSON.stringify(index.name), JSON.stringify(twin.name)];
+            if (migrating) throw new IndexConflictError(model, String(twin.name), `is the one asked for as ${asked}, which Mongo doesn't build twice`);
+            this.renamedIndexes.set(`${model}\0${twin.name}`, index);
+            if (indexes.some(({ name }) => name === twin.name)) return;
+            notices.push(
+              `The index ${asked} on "${model}" is in the database as ${there}, and serves as declared under that name. ` +
+                `To rename it, drop that one in a migration: m.dropIndex(${JSON.stringify(model)}, ${there}).`
+            );
+            return;
+          }
           if (!found) {
-            // The same index under another name, or a driver view that lists none: Mongo says which.
+            // A driver view that lists none, or a text index beside another: Mongo says which.
             if (index.unique || migrating) throw error;
             notices.push(`The index "${index.name}" on "${model}" can't be built as declared: ${errorMessage(error)}. Writes go on.`);
             return;
@@ -1027,7 +1125,7 @@ export class MongoBackend
           // (Not a TTL index, by which documents are deleted, nor a text one, without which `$text` fails.)
           const plain = !found.unique && found.expireAfterSeconds === undefined && !("_fts" in (found.key ?? {}));
           const replaceable = index.unique && plain && !options.sparse && typeof collection.dropIndex === "function";
-          if (replaceable) return this.replaceIndex(model, keys, options);
+          if (replaceable) return this.replaceIndex(model, keys, options, ({ name, unique }) => name === index.name && !unique);
           const migration =
             `m.dropIndex(${JSON.stringify(model)}, ${JSON.stringify(index.name)}); ` +
             `m.addIndex(${JSON.stringify(model)}, ${JSON.stringify(index)});`;
@@ -1071,6 +1169,12 @@ export class MongoBackend
           // how to rebuild it (`ProvisionWarning`). Failing closed here would stop every write to the model
           // after an ordinary edit, a new `ttlSeconds` say.
           const message = `can't be built as declared: an index of that name is already there with another definition (${definition}).`;
+          if (index.unique && matchesNothing(found.partialFilterExpression, this.natives(model))) {
+            // The application has run without the constraint until now, and an older build beside this one, whose writes
+            // would fail without the index it knows, goes on doing so.
+            notices.push(`The unique index "${index.name}" on "${model}" ${message} That one matches no record, and refuses none. The migration to write: ${migration}`);
+            return;
+          }
           if (index.unique) {
             const refused = new Error(
               `The unique index "${index.name}" on "${model}" ${message} The model's writes fail until that one is dropped. ` +
@@ -1092,12 +1196,18 @@ export class MongoBackend
    * the unique one is built under another name first: where documents share a value that fails, and the plain one is
    * still there. Then that is dropped, the unique one built again in its place, and the first one dropped. A
    * process that dies on the way leaves the constraint in force, and the next start goes on from there. So does
-   * one that meets another doing the same: it looks again at what is there.
+   * one that meets another doing the same: it looks again at what is there. (`isOld` tells the one to replace, which may
+   * also be the same index under the name it had.)
    */
-  private async replaceIndex(model: string, keys: Record<string, unknown>, options: Record<string, unknown>): Promise<void> {
+  private async replaceIndex(
+    model: string,
+    keys: Record<string, unknown>,
+    options: Record<string, unknown>,
+    isOld: (index: ListedIndex) => boolean
+  ): Promise<void> {
     const collection = this.db.collection(model);
     const name = String(options.name);
-    const plain = async () => (await this.listIndexes(model)).some((index) => index.name === name && !index.unique);
+    const old = async () => (await this.listIndexes(model)).find(isOld)?.name;
     // Two unique indexes on one key have to differ in their filter; this one matches the same documents.
     const beside = {
       ...options,
@@ -1108,9 +1218,10 @@ export class MongoBackend
     };
     for (let attempt = 1; ; attempt++) {
       try {
-        if (await plain()) {
+        if (await old()) {
           await collection.createIndex(keys, beside);
-          if (await plain()) await this.dropIndexNamed(model, name);
+          const replaced = await old();
+          if (replaced) await this.dropIndexNamed(model, replaced);
         }
         await collection.createIndex(keys, options);
         await this.dropIndexNamed(model, besideName(name));
@@ -1128,6 +1239,20 @@ export class MongoBackend
         await new Promise((resolve) => setTimeout(resolve, 20 * attempt));
       }
     }
+  }
+
+  /** The declared index that `found` serves as under a name of its own (`provisionIndexes`), as `createIndex` takes it. */
+  private servedBy(model: string, found: ListedIndex, listed: readonly ListedIndex[]): ReturnType<MongoBackend["planIndex"]> | undefined {
+    for (const index of this.indexSpecs.get(model) ?? []) {
+      if (index.text || index.vector || listed.some(({ name }) => name === index.name)) continue;
+      try {
+        const planned = this.planIndex(model, index, this.fieldTypes.get(model) ?? new Map());
+        if (sameIndex([found], planned.keys, planned.options)) return planned;
+      } catch {
+        // one this backend refuses, as the model's registration has said
+      }
+    }
+    return undefined;
   }
 
   /** Drop an index, unless it has gone already, or there is no collection yet. */
@@ -1525,8 +1650,7 @@ export class MongoBackend
       const folded = op.index.text ? [] : op.index.fields.filter((field) => field.caseInsensitive).map((field) => field.path);
       if (folded.length) {
         this.ciFields.set(op.model, [...new Set([...(this.ciFields.get(op.model) ?? []), ...folded])]);
-        const copies = folded.map((path): Copy => ({ path, kind: "ci" }));
-        await this.db.collection(op.model).updateMany({ $or: folded.map((path) => ({ [path]: { $type: "string" } })) }, [copyStage(copies)]);
+        await this.fold(op.model, folded);
       }
       await this.provisionIndexes(op.model, [op.index], types, [], undefined, true);
       if (op.index.ttlSeconds === undefined) return { rows: 0 };
@@ -1546,7 +1670,10 @@ export class MongoBackend
       const declared = (this.indexSpecs.get(op.model) ?? []).find((index) => index.name === op.index);
       const found = listed.find((index) => index.name === op.index);
       const path = found ? ttlCopyPath(found) : declared && this.declaredTtlPaths([declared])[0];
-      await this.dropIndexNamed(op.model, op.index);
+      const renamed = found && this.servedBy(op.model, found, listed);
+      if (renamed?.options.unique) await this.replaceIndex(op.model, renamed.keys, renamed.options, ({ name }) => name === op.index);
+      else await this.dropIndexNamed(op.model, op.index);
+      if (renamed && !renamed.options.unique) await this.db.collection(op.model).createIndex(renamed.keys, renamed.options);
       if (this.textIndexes.get(op.model) === op.index) this.textIndexes.delete(op.model);
       if (path === undefined) return { rows: 0 };
       const stillRead =
@@ -1847,6 +1974,11 @@ export class MongoBackend
     for (const change of saved) {
       const id = String(change.record.uuid);
       const filter = keyFilter(id, this.identityFor(change.model));
+      if (change.insert === "fail") {
+        // The key's unique index refuses it where another writer has inserted one since `applyInsertModes` looked.
+        push(change.model, id, { insertOne: { document: this.storedChange({ ...change, insert: undefined, dirty: undefined }).stored } });
+        continue;
+      }
       const { stored, unset, whole } = this.storedChange(change);
       if (whole) {
         push(change.model, id, { replaceOne: { filter, replacement: stored, upsert: true } });
@@ -1857,7 +1989,7 @@ export class MongoBackend
       // deleted fields produces exactly that shape, so include each operator only when it has work,
       // and skip the op entirely when neither does.
       const update: Record<string, object> = {};
-      // An insert-only write never overwrites: one a concurrent writer beat to the key leaves its document.
+      // An insert-only write never overwrites: one a concurrent writer beat to the key leaves its document (`gaveWay`).
       if (change.insert) update.$setOnInsert = stored;
       else if (Object.keys(stored).length) update.$set = stored;
       if (!change.insert && Object.keys(unset).length) update.$unset = unset;
@@ -1868,7 +2000,8 @@ export class MongoBackend
         const rest = this.storedChange({ ...change, dirty: Object.keys(change.record) }).stored;
         update.$setOnInsert = Object.fromEntries(Object.entries(rest).filter(([path]) => !written.some((one) => overlaps(one, path))));
       }
-      push(change.model, id, { updateOne: { filter, update, upsert: true } });
+      const collection = push(change.model, id, { updateOne: { filter, update, upsert: true } });
+      if (change.insert) (collection.yielding ??= []).push([collection.ops.length - 1, change]);
     }
     for (const change of removed) {
       const id = String(change.record.uuid);
@@ -1879,8 +2012,9 @@ export class MongoBackend
       else push(change.model, id, op);
     }
     try {
-      const kept = await this.flush([...depended, ...writes], conditional);
-      removed = removed.filter((change) => !kept.has(change));
+      const undone = await this.flush([...depended, ...writes], conditional);
+      saved = saved.filter((change) => !undone.has(change));
+      removed = removed.filter((change) => !undone.has(change));
     } catch (error) {
       throw this.uniqueViolation(error, [...writes.keys()]) ?? error;
     }
@@ -2083,7 +2217,7 @@ export class MongoBackend
     const text = String(failed?.message ?? first?.errmsg ?? "");
     const model = /collection: [^.\s]+\.(\S+)/.exec(text)?.[1] ?? (models.length === 1 ? models[0]! : "unknown");
     const indexName = /index: (\S+)/.exec(text)?.[1];
-    const spec = this.indexSpecs.get(model)?.find((index) => index.name === indexName);
+    const spec = this.indexSpecs.get(model)?.find((index) => index.name === indexName) ?? this.renamedIndexes.get(`${model}\0${indexName}`);
     const keys = failed?.keyPattern && typeof failed.keyPattern === "object" ? Object.keys(failed.keyPattern) : [];
     const identity = this.identityFor(model).field;
     const fields = spec
@@ -2100,7 +2234,7 @@ export class MongoBackend
    * The batch's saves without the insert-only ones (`InsertMode`) whose key the store, or an earlier insert
    * in the batch, already holds: "ignore" drops such a write, "fail" refuses the whole persist before
    * anything is written. Read before the write, so a concurrent insert of the same key in between is not
-   * seen here; the write itself (`$setOnInsert`) still never overwrites it.
+   * seen here: the write tells of it, a plain insert for "fail", a `$setOnInsert` for "ignore" (`gaveWay`).
    */
   private async applyInsertModes(queued: PersistedChange[]): Promise<PersistedChange[]> {
     const existing = new Map<string, Set<string>>();
@@ -2145,7 +2279,8 @@ export class MongoBackend
    *   the store may hold part of the persist.
    * The documents are read and the undo sent only for a persist of more than one write.
    *
-   * Resolves which of the `conditional` deletes found nothing to delete. A bulk write tells only how many did:
+   * Resolves the writes that weren't made: the inserts that gave way to another's (`gaveWay`), and which of the
+   * `conditional` deletes found nothing to delete. A bulk write tells only how many did:
    * inside a transaction those that match are read first, which holds until it commits; elsewhere they are what
    * was there before and is gone after (of a record two clients remove at the same moment, both may say they did).
    * Removals the flush depends on come first in `batches`: if one's record has changed, nothing else is written.
@@ -2156,8 +2291,10 @@ export class MongoBackend
     const count = batches.reduce((total, [, collection]) => total + collection.ops.length, 0);
     if (count === 0) return kept;
     if (count === 1) {
-      const result = (await this.db.collection(batches[0]![0]).bulkWrite(batches[0]![1].ops)) as { deletedCount?: number } | undefined;
+      const [model, collection] = batches[0]!;
+      const result = (await this.db.collection(model).bulkWrite(collection.ops)) as { deletedCount?: number } | undefined;
       for (const change of conditional.keys()) settle(change, result?.deletedCount !== 0);
+      for (const change of gaveWay(collection, result)) kept.add(change);
       return kept;
     }
     const session = await this.transactionSession();
@@ -2166,7 +2303,10 @@ export class MongoBackend
         await session.withTransaction(async () => {
           kept.clear(); // (tried again)
           for (const [change, met] of await this.matching(conditional, session)) settle(change, met);
-          for (const [model, collection] of batches) await this.db.collection(model).bulkWrite(collection.ops, { session });
+          for (const [model, collection] of batches) {
+            const result = await this.db.collection(model).bulkWrite(collection.ops, { session });
+            for (const change of gaveWay(collection, result)) kept.add(change);
+          }
         });
       } finally {
         await session.endSession().catch(() => {});
@@ -2188,7 +2328,8 @@ export class MongoBackend
       for (const [model, collection] of batches) {
         written.push([model, collection.ids]);
         try {
-          await this.db.collection(model).bulkWrite(collection.ops);
+          const result = await this.db.collection(model).bulkWrite(collection.ops);
+          for (const change of gaveWay(collection, result)) kept.add(change);
         } catch (error) {
           // Ordered: the writes before the failed one were applied, the rest weren't.
           const applied = appliedBefore(error);

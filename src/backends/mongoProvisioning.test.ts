@@ -274,6 +274,35 @@ describe("MongoBackend index builds and writes", () => {
     expect((await db.collection("members").listIndexes().toArray()).map((ix) => ix.name)).toContain("user_id");
   });
 
+  it("doesn't try for it again with every write while the duplicates are there, and does for other indexes", async (ctx) => {
+    if (!db) return ctx.skip();
+    const database = db;
+    let builds = 0;
+    const collection = (name: string) =>
+      new Proxy(database.collection(name), {
+        get: (target, method) => {
+          const value = Reflect.get(target, method) as unknown;
+          if (method === "createIndex") return (...args: unknown[]) => (builds++, (value as (...args: unknown[]) => unknown).apply(target, args));
+          return typeof value === "function" ? value.bind(target) : value;
+        }
+      });
+    await db.collection("members").insertMany([{ uuid: "1", email: "Ann@x" }, { uuid: "2", email: "ann@x" }]);
+    const backend = new MongoBackend({ collection, command: (command: object) => database.command(command) } as never);
+    const define = (unique: boolean) => {
+      const orm = new RepositoryManager({ backend, onProvisionError: () => {} });
+      const indexes = [{ name: "email", fields: [{ path: "email", caseInsensitive: true }], unique }];
+      return { orm, members: orm.define({ name: "members", properties: { email: text() }, indexes: unique ? indexes : [] }) };
+    };
+    const { orm, members } = define(true);
+    await expect(orm.ready()).rejects.toThrow(/E11000/);
+    builds = 0;
+    for (let i = 0; i < 200; i++) await expect(members.create({ email: `m${i}` })).rejects.toThrow(/E11000/);
+    expect(builds).toBeLessThan(40); // two a try: this one, and the key's
+    const plain = define(false);
+    await plain.orm.ready();
+    await plain.members.create({ uuid: "3", email: "bob@x" });
+  });
+
   it("a migration's addIndex refuses a unique index over a field stored documents hold arrays in", async (ctx) => {
     if (!db) return ctx.skip();
     const backend = new MongoBackend(mongo(db));

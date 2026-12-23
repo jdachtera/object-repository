@@ -1,4 +1,4 @@
-import type { Backend, InsertMode, PendingQueue, PersistResult } from "../core/Backend.ts";
+import { migrationTarget, type Backend, type InsertMode, type PendingQueue, type PersistResult } from "../core/Backend.ts";
 import type { JsonObject, Uuid } from "../core/types.ts";
 import { ReferenceRestrictError } from "../core/errors.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
@@ -40,7 +40,9 @@ export interface Removal {
 
 /** What one flush is to carry. */
 export class Batch {
-  readonly writes: TakenWrites = new Map();
+  writes: TakenWrites = new Map();
+  /** How many writes have been queued for it. */
+  size = 0;
   removals: Removal[] = [];
   /**
    * Saves made while the journal was being read (`WindowState.known`), in order, each ready to write itself once it
@@ -55,6 +57,8 @@ export class Batch {
   refused?: { reason: unknown };
   /** What failed flushes carried, where this one takes along what they may have left on the backend's queue. */
   retried: TakenWrites[] = [];
+  /** What other managers had on the queue it was taken from: stored or refused with it, and `settled` tells them which. */
+  carried: Array<{ pending: PendingWrites; batch: Batch; settled: (refused?: { reason: unknown }) => void }> = [];
 
   /** Write the held saves. The batch has to be the current one (`PendingWrites.within`). */
   release(): void {
@@ -62,6 +66,37 @@ export class Batch {
     this.held.clear();
     for (const write of writes) write();
   }
+}
+
+/** How many queued writes are set aside while others are queued that stand or fall together (`PendingWrites.together`). */
+const MOVED_WRITES = 1000;
+
+/**
+ * The managers that have writes on the queue of a store. It has one for all of them, whatever layers each has over
+ * it, and a flush takes all that is on it.
+ */
+const queuedOn = new WeakMap<Backend, Set<PendingWrites>>();
+
+/** Whether `backend` is a layer over another, or over several. */
+function isLayered(backend: Backend): boolean {
+  try {
+    return migrationTarget(backend) !== backend;
+  } catch {
+    return true;
+  }
+}
+
+/** The set of `queuedOn` for the store beneath `backend`. */
+function sharersOf(backend: Backend): Set<PendingWrites> {
+  let store = backend;
+  try {
+    store = migrationTarget(backend);
+  } catch {
+    // Over more than one: the layer that writes to them has the queue.
+  }
+  const sharers = queuedOn.get(store) ?? new Set<PendingWrites>();
+  queuedOn.set(store, sharers);
+  return sharers;
 }
 
 /**
@@ -82,11 +117,14 @@ export class Batch {
  *
  * Shared by every repository that writes through the same queue: a save cascades across models, and
  * one `persist()` flushes them all. A manager's outer repositories share one; each transaction scope
- * has its own.
+ * has its own. A second manager over the same backend has a tracker of its own too, though their writes meet on
+ * one queue: whichever flushes it tells the other's what became of theirs (`carry`).
  */
 export class PendingWrites {
   /** What is queued and no flush has been asked for yet. */
   private current = new Batch();
+  /** Its writes until now, while more are queued that stand or fall together (`together`). */
+  private before?: TakenWrites;
   /** The batches whose flush is waiting for its turn, set apart from the queue. */
   private readonly waiting = new Set<Batch>();
   /** What the flushes under way carry. */
@@ -108,11 +146,17 @@ export class PendingWrites {
   /** See `refuse`. */
   private refused?: { reason: unknown };
 
-  constructor(readonly inTransaction = false) {}
+  /** Who else may have writes on the queue; nobody on a transaction's own. */
+  private readonly sharers?: Set<PendingWrites>;
+
+  constructor(backend?: Backend, readonly inTransaction = false) {
+    if (backend) this.sharers = sharersOf(backend);
+  }
 
   /** A hard removal of `model`'s `uuid` was queued. */
   noteRemoval(model: string, uuid: Uuid): void {
     this.current.removals.push({ model, uuid });
+    this.sharers?.add(this);
   }
 
   /** Take the removals noted so far, to settle them before the flush that carries them. */
@@ -128,6 +172,8 @@ export class PendingWrites {
   /** `holder` queued a write for `uuid` (`write`, where it is one to tell apart from later edits). */
   add(holder: InstanceHolder, uuid: Uuid, write?: QueuedWrite): void {
     note(this.current.writes, holder, uuid, write);
+    this.current.size++;
+    this.sharers?.add(this);
   }
 
   /** Keep a save of `instance` back until the journal has been read (`Batch.held`). */
@@ -152,7 +198,43 @@ export class PendingWrites {
 
   /** What isn't stored yet, for all this process knows, in the order it was queued. */
   private unstored(): TakenWrites[] {
-    return [this.uncommitted, ...[...this.flying, ...this.waiting, this.current].map((batch) => batch.writes)];
+    return [this.uncommitted, ...[...this.flying, ...this.waiting].map((batch) => batch.writes), ...(this.before ? [this.before] : []), this.current.writes];
+  }
+
+  /**
+   * Run `queue`, which queues several writes on `backend` that only make sense together: all of them or, where a layer
+   * refuses one as it is queued (a hook, a policy), none, for the next `persist()` would store the others. (Only a
+   * layer refuses one there: a store on its own just queues it.) What was queued before is set aside meanwhile, unless
+   * that is so much that moving it for each save would take longer than the saves: then the next `persist()` is refused.
+   */
+  together(backend: Backend, queue: () => void): void {
+    if (!isLayered(backend)) return queue();
+    const { current } = this;
+    const others = backend.restorePending && current.size < MOVED_WRITES ? backend.takePending?.() : undefined;
+    if (others === undefined) {
+      const { size } = current;
+      try {
+        return queue();
+      } catch (error) {
+        if (current.size > size) this.refuse(error);
+        throw error;
+      }
+    }
+    const before = (this.before = current.writes);
+    const held = current.held.size;
+    current.writes = new Map();
+    try {
+      queue();
+      for (const [holder, writes] of current.writes) for (const [uuid, write] of writes) note(before, holder, uuid, write);
+    } catch (error) {
+      backend.discardPending?.();
+      for (const instance of [...current.held.keys()].slice(held)) current.held.delete(instance);
+      throw error;
+    } finally {
+      current.writes = before;
+      this.before = undefined;
+      backend.restorePending!(others);
+    }
   }
 
   /**
@@ -212,7 +294,36 @@ export class PendingWrites {
     batch.retried = [...this.failed];
     this.current = new Batch();
     this.waiting.add(batch);
+    this.carry(batch);
     return batch;
+  }
+
+  /**
+   * `batch` takes all that is on the backend's queue, other managers' writes among them. They share its fate, so their
+   * next `persist()` waits for it, and fails if it did: with nothing left to store, it would say that it had stored them.
+   */
+  private carry(batch: Batch): void {
+    this.sharers?.delete(this);
+    for (const pending of this.sharers ?? []) {
+      const theirs = pending.current;
+      if (theirs.removals.length === 0 && [...theirs.writes.values()].every((writes) => writes.size === 0)) continue; // stored since
+      pending.current = new Batch();
+      // Not on the queue: saves held back, and what is still to follow from the removals.
+      pending.current.removals = theirs.removals.splice(0);
+      for (const [instance, write] of theirs.held) pending.current.held.set(instance, write);
+      theirs.held.clear();
+      theirs.retried = [...pending.failed];
+      pending.flying.add(theirs);
+      let settled: (refused?: { reason: unknown }) => void = () => {};
+      const outcome = new Promise<{ reason: unknown } | undefined>((resolve) => (settled = resolve));
+      batch.carried.push({ pending, batch: theirs, settled });
+      // In its turn among their own flushes: a `persist()` called before this one took them isn't the one to be told.
+      void pending.exclusive(async () => {
+        const refused = await outcome;
+        if (refused) pending.refuse(refused.reason);
+      });
+    }
+    this.sharers?.clear();
   }
 
   /** An empty batch for one caller's writes alone (`within`) — or the current one, where the backend can't set any apart. */
@@ -243,6 +354,7 @@ export class PendingWrites {
     if (batch === this.current) {
       batch.retried = [...this.failed];
       this.current = new Batch();
+      if (batch.queue === undefined) this.carry(batch); // not set apart: what is on the queue goes with it
     }
     this.waiting.delete(batch);
     this.flying.add(batch);
@@ -274,9 +386,9 @@ export class PendingWrites {
     this.refused ??= { reason };
   }
 
-  /** Whether what is queued now is to be refused with what `refuse` told of. */
-  get isRefused(): boolean {
-    return this.refused !== undefined;
+  /** What `refuse` told of, if what is queued now is to be refused with it. */
+  get refusal(): { reason: unknown } | undefined {
+    return this.refused;
   }
 
   /** What `refuse` told of, for the `persist()` that tells it. */
@@ -324,6 +436,10 @@ export class PendingWrites {
         else if (write) holder.settle(uuid, write, stored.get(`${holder.model}\0${uuid}`));
       }
     }
+    for (const { pending, batch: theirs, settled } of batch.carried.splice(0)) {
+      pending.settle(theirs, result);
+      settled();
+    }
   }
 
   /** The flush (or discard) of `batch` didn't store it, for `reason`: drop all of it from the identity maps. */
@@ -333,6 +449,10 @@ export class PendingWrites {
     if (!refused && batch.writes.size > 0) this.failed.push(batch.writes);
     for (const [holder, queued] of batch.writes) for (const uuid of queued.keys()) holder.forget(uuid);
     for (const undo of this.undo.splice(0).reverse()) undo();
+    for (const { pending, batch: theirs, settled } of batch.carried.splice(0)) {
+      pending.drop(theirs, reason);
+      settled({ reason });
+    }
   }
 
   /** Have `undo` run if what is queued is dropped. */
@@ -342,7 +462,7 @@ export class PendingWrites {
 
   /** The tracker of a transaction opened on these repositories, until `end`. */
   begin(): PendingWrites {
-    const transaction = new PendingWrites(true);
+    const transaction = new PendingWrites(undefined, true);
     this.transactions.add(transaction);
     return transaction;
   }

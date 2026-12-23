@@ -156,6 +156,15 @@ export function bigintComparand(node: ComparandNode): ComparandNode | null {
   });
 }
 
+/** A comparison on a `decimal()` or `bigint()` field with its comparands as stored keys; `null` where nothing changes. */
+export function keyedComparand(node: ComparandNode, properties: PropertyMap): ComparandNode | null {
+  const property = properties[node.property] as AnyProperty | undefined;
+  if (property?.kind !== "scalar") return null;
+  if (property.type === "bigint") return bigintComparand(node);
+  const decimals = decimalSpec(property.type);
+  return decimals && decimalComparand(node, decimals.precision, decimals.scale);
+}
+
 /**
  * Fold a comparison whose comparand has the wrong JSON type for its field (`eq("count", "5")`,
  * `gt("title", 9)`) to the answer the reference gives it, or `null` when every comparand fits.
@@ -631,8 +640,8 @@ const truthyLit = (value: JsonValue): boolean => value !== false && value !== nu
 /**
  * Fold every mistyped comparison in a filter — a plain one (`foldMistypedComparand`) or one between
  * value expressions (`foldMistypedValue`) — to the reference's answer, with no store access: for a
- * partial index's predicate, which is compiled once, when the index is built. Returns `node` itself
- * when nothing folds.
+ * partial index's predicate, which is compiled once, when the index is built. Comparands of a decimal() or bigint()
+ * field become its stored keys, as in a query. Returns `node` itself when nothing changes.
  */
 export function foldMistypedFilter(node: ExpressionNode, properties: PropertyMap): ExpressionNode {
   switch (node.type) {
@@ -640,8 +649,9 @@ export function foldMistypedFilter(node: ExpressionNode, properties: PropertyMap
     case "in":
     case "nin":
     case "between": {
+      const keyed = keyedComparand(node, properties) ?? node;
       const type = storedJsonType(properties, node.property);
-      return (type && foldMistypedComparand(node, type)) || foldUnorderedComparand(node) || node;
+      return (type && foldMistypedComparand(keyed, type)) || foldUnorderedComparand(keyed) || keyed;
     }
     case "expr":
       return foldMistypedExpr(node, properties);
@@ -657,6 +667,12 @@ export function foldMistypedFilter(node: ExpressionNode, properties: PropertyMap
     default:
       return node;
   }
+}
+
+/** `foldMistypedFilter` for a model of which only the stored types of its fields are known (a migration's step). */
+export function foldFilterByTypes(node: ExpressionNode, types: ReadonlyMap<string, string>): ExpressionNode {
+  const known = Object.fromEntries([...types].map(([name, type]) => [name, { kind: "scalar", type }]));
+  return foldMistypedFilter(node, known as unknown as PropertyMap);
 }
 
 /** An `expr` filter's comparison, folded as `foldMistypedValue` folds a value comparison. */

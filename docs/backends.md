@@ -37,6 +37,10 @@ An index is known by its name. Where the database has one of that name that isn'
 
 IndexedDB rebuilds any of them when it opens the database: the application there is one build at a time.
 
+An index declared under a new name is a new one, and the old one stays until a migration drops it. Mongo doesn't build
+the same index twice: there the old one goes on serving under its name, which `onProvisionError` says, and a migration's
+`dropIndex` of the old name builds it under the new one.
+
 The unique index is built before the plain one goes, in one transaction on Postgres, SQLite and D1 and one
 `ALTER TABLE` on MySQL. As with every unique index the library builds, writers of the table wait for it. Processes
 that start together build it once. For a large table, do it yourself beforehand: on Postgres `CREATE UNIQUE INDEX
@@ -181,6 +185,10 @@ const orm = new RepositoryManager({ backend: new MongoBackend(client.db("app"), 
   index per declared index. A
   unique index takes a partial filter on the field's type, so records without the field don't collide.
   To use an existing collection keyed by ObjectId, see `objectIdIdentity`.
+  A `caseInsensitive` unique index is over a folded copy of the value, which every write keeps in the document. The start
+  that first builds one gives the documents that are there theirs: it reads the whole collection, and the model's writes
+  wait. For a large one, let a migration's `addIndex` do it before the application starts. A build of the application
+  from before the index writes no copies, so the index doesn't see its records: stop those first.
 - **Writes:** a save of a loaded record sets the fields that changed. Any other save (a new instance over an
   existing uuid, a sync, a copy) replaces the document, except for its `_id`.
 - **Queries:** filters, sorts, paging, counts, aggregates and windows run as `find` or aggregation

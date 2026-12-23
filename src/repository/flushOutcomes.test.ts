@@ -6,12 +6,15 @@
 import { describe, it, expect } from "vitest";
 import { useEngines, onEveryEngine, withD1, withReplicaSet } from "../testing/engines.testutil.js";
 import { RepositoryManager } from "./RepositoryManager.js";
-import { integer, relationToOne, text } from "../properties/factories.js";
+import { bigint, integer, relationToMany, relationToOne, text } from "../properties/factories.js";
 import { all, eq } from "../expressions/builders.js";
 import { inc } from "./patch.js";
 import { UniqueConstraintError } from "../backends/util/unique.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { HooksBackend } from "../backends/decorators/HooksBackend.js";
+import { BackendAdapter } from "../transport/BackendAdapter.js";
+import { InProcessTransport } from "../transport/InProcessTransport.js";
+import { RemoteBackend } from "../transport/RemoteBackend.js";
 import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
 import type { Backend } from "../core/Backend.js";
 
@@ -52,6 +55,16 @@ const scenarios: Record<string, (backend: Backend) => Promise<unknown>> = {
     const second = await told(creating, items.persist());
     const inMap = [(await items.get("a"))?.key, (await items.get("b"))?.key, await items.get("x"), await items.get("y")];
     return { first, second, inMap, stored: await stored() };
+  },
+
+  "what is queued while a create() waits for its turn is for its own persist() to store, and to tell of": async (backend) => {
+    const { items, save, stored } = await open(backend);
+    save("a");
+    const calls = [items.persist(), items.create({ uuid: "b", key: "b" }), items.persist()];
+    save("x", "taken");
+    const first = await told(...calls);
+    save("c");
+    return { first, second: await told(items.persist()), third: await told(items.persist()), stored: await stored() };
   },
 
   "of two persist() at once, only the one with the refused record fails": async (backend) => {
@@ -146,6 +159,12 @@ describe("several flushes at once on one manager", () => {
       first: ["ok", "refused"],
       second: ["refused", "ok"],
       inMap: ["a", "b", null, null],
+      stored: ["0", "1", "a", "b"]
+    },
+    "what is queued while a create() waits for its turn is for its own persist() to store, and to tell of": {
+      first: ["ok", "ok", "ok"],
+      second: ["refused"],
+      third: ["ok"],
       stored: ["0", "1", "a", "b"]
     },
     "of two persist() at once, only the one with the refused record fails": {
@@ -379,6 +398,188 @@ describe("a write that a layer refuses as it is queued", () => {
     });
     await expect(outcome).rejects.toThrow("stays"); // the hook runs at the commit, which fails whole
     expect(await stored()).toEqual(["a"]);
+  });
+});
+
+describe("a save() that throws", () => {
+  type Row = { uuid: string };
+  onEveryEngine(engines, "queues none of the records it cascades to, whichever of them it was for", async (backend) => {
+    let refusing = false;
+    const hooked = new HooksBackend(backend, {
+      beforeSave: (model) => {
+        if (refusing && model === "fot_order") throw new Error("no orders today");
+      }
+    });
+    const orm = new RepositoryManager({ backend: hooked });
+    const orders = orm.define({
+      name: "fot_order",
+      properties: { total: bigint(), n: integer(), lines: relationToMany<Row & { sku?: string }>({ model: "fot_line", remoteProperty: "order" }) }
+    });
+    const lines = orm.define({ name: "fot_line", properties: { sku: text({ required: true }), n: integer(), order: relationToOne<Row>({ model: "fot_order", remoteProperty: "lines" }) } });
+    await orm.ready();
+    const rows = async () =>
+      (await Promise.all(["fot_order", "fot_line"].map((model) => backend.query({ model, where: { type: "all" }, order: [{ property: "uuid", descending: false }], paging: { start: 0 } }, ctx))))
+        .flat()
+        .map((row) => [row.uuid, row.n]);
+    const order = (uuid: string) =>
+      orders.createInstance({ uuid, total: 5n, n: 1, lines: [1, 2].map((n) => lines.createInstance({ uuid: `${uuid}${n}`, sku: "ink", n: 1 })) });
+    const known = order("a");
+    orders.save(known);
+    await orders.persist();
+
+    lines.save(lines.createInstance({ uuid: "before", sku: "cap", n: 1 }));
+    const thrown: string[] = [];
+    const attempt = (save: () => unknown) => {
+      try {
+        save();
+      } catch (error) {
+        thrown.push((error as Error).name);
+      }
+    };
+    const incomplete = order("b");
+    delete (incomplete.lines as Array<{ sku?: string }>)[1]!.sku;
+    attempt(() => orders.save(incomplete)); // the first line is fine
+    const unencodable = order("c");
+    unencodable.total = "many" as never;
+    attempt(() => orders.save(unencodable)); // the order can't be stored, once its lines are queued
+    refusing = true;
+    attempt(() => orders.save(order("d")));
+    (known.lines as Array<{ n?: number }>)[0]!.n = 2;
+    known.n = 2;
+    attempt(() => orders.save(known));
+    refusing = false;
+    await orders.persist();
+    const stored = await rows();
+    // What it was to write is still an edit to be saved.
+    orders.save(known);
+    await orders.persist();
+    const out = { thrown: thrown.length, stored, then: (await rows()).filter(([, n]) => n === 2) };
+    expect(out).toEqual({ thrown: 4, stored: [["a", 1], ["a1", 1], ["a2", 1], ["before", 1]], then: [["a", 2], ["a1", 2]] });
+    return out;
+  });
+});
+
+describe("a save() that throws with much queued before it", () => {
+  it("has the next persist() tell, and store none of it", async () => {
+    let refusing = false;
+    const store = new InMemoryBackend();
+    const orm = new RepositoryManager({
+      backend: new HooksBackend(store, {
+        beforeSave: (model) => {
+          if (refusing && model === "fot_order") throw new Error("no orders today");
+        }
+      })
+    });
+    const orders = orm.define({ name: "fot_order", properties: { lines: relationToMany<{ uuid: string }>({ model: "fot_line", remoteProperty: "order" }) } });
+    const lines = orm.define({ name: "fot_line", properties: { order: relationToOne<{ uuid: string }>({ model: "fot_order", remoteProperty: "lines" }) } });
+    await orm.ready();
+    const order = (uuid: string) => orders.createInstance({ uuid, lines: [lines.createInstance({ uuid: `${uuid}-1` })] });
+    for (let i = 0; i < 600; i++) orders.save(order(`o${i}`));
+    refusing = true;
+    expect(() => orders.save(order("x"))).toThrow("no orders today");
+    refusing = false;
+    await expect(orders.persist()).rejects.toThrow("no orders today");
+    expect(await lines.all().count()).toBe(0);
+    orders.save(order("y"));
+    await orders.persist();
+    expect([await orders.all().count(), await lines.all().count()]).toEqual([1, 1]);
+  });
+});
+
+/** Several managers over one backend, whose writes meet on its queue: a flush of one stores those of all. */
+describe("several managers over one backend", () => {
+  onEveryEngine(engines, "are each told what became of their writes, whoever flushed them", async (backend) => {
+    const one = await open(backend);
+    const two = await openOver(backend);
+    const three = await openOver(new HooksBackend(backend, {})); // a layer of its own, over the same queue
+    const steps: unknown[] = [];
+    const step = async (...calls: Promise<unknown>[]) => void steps.push([await told(...calls), await one.stored()]);
+    one.save("a");
+    two.save("x", "taken");
+    three.save("b");
+    await step(two.items.persist());
+    const served = await one.items.get("a");
+    await step(one.items.persist()); // of "a", which went down with "x"
+    await step(one.items.persist());
+    await step(three.items.create({ uuid: "c", key: "c" }), three.items.persist());
+    // Stored for them by another's: nothing is left to do.
+    one.save("a");
+    three.save("b");
+    await step(two.items.persist());
+    await step(one.items.persist(), three.items.persist());
+    // While the flush that carries them is under way, a removal too.
+    one.items.remove((await one.items.get("a"))!);
+    three.save("d");
+    two.save("x", "taken");
+    await step(two.items.persist(), one.items.persist(), three.items.persist());
+    one.items.remove((await one.items.get("a"))!);
+    three.save("d");
+    await step(two.items.persist(), one.items.persist(), three.items.persist());
+    // A write that is stored at once, and a transaction, carry nobody's.
+    one.save("e");
+    await step(two.items.create({ uuid: "y", key: "taken" }), three.orm.transaction(async () => three.save("z", "taken")));
+    await step(one.items.persist(), two.items.persist(), three.items.persist());
+    expect(served).toBeNull();
+    expect(steps).toEqual([
+      [["refused"], ["0", "1"]],
+      [["refused"], ["0", "1"]],
+      [["ok"], ["0", "1"]],
+      [["ok", "refused"], ["0", "1", "c"]],
+      [["ok"], ["0", "1", "a", "b", "c"]],
+      [["ok", "ok"], ["0", "1", "a", "b", "c"]],
+      [["refused", "refused", "refused"], ["0", "1", "a", "b", "c"]],
+      [["ok", "ok", "ok"], ["0", "1", "b", "c", "d"]],
+      [["refused", "refused"], ["0", "1", "b", "c", "d"]],
+      [["ok", "ok", "ok"], ["0", "1", "b", "c", "d", "e"]]
+    ]);
+    return steps;
+  });
+
+  onEveryEngine(engines, "each get an answer that is true of what they wrote, however their flushes meet", async (backend) => {
+    const seeded = await open(backend);
+    const managers = [await openOver(backend), await openOver(backend), await openOver(new HooksBackend(backend, {}))];
+    let seed = 5;
+    const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    const kept: string[] = [];
+    const lost: string[] = [];
+    const calls: Promise<unknown>[] = [];
+    const queued: string[][] = managers.map(() => []);
+    for (let i = 0; i < 150; i++) {
+      const at = random(3);
+      const { items, save } = managers[at]!;
+      const uuid = `r${String(i).padStart(3, "0")}`;
+      if (random(3) > 0) {
+        save(uuid, random(8) === 0 ? "taken" : uuid);
+        queued[at]!.push(uuid);
+      } else if (random(3) === 0) {
+        calls.push(items.create({ uuid, key: random(3) === 0 ? "taken" : uuid }).then(() => kept.push(uuid), () => lost.push(uuid)));
+      }
+      if (random(3) === 0) {
+        const mine = queued[at]!.splice(0);
+        calls.push(items.persist().then(() => kept.push(...mine), () => lost.push(...mine)));
+      }
+      if (random(4) === 0) await new Promise((resolve) => setTimeout(resolve, random(4)));
+    }
+    for (const [at, { items }] of managers.entries()) calls.push(items.persist().then(() => kept.push(...queued[at]!), () => lost.push(...queued[at]!)));
+    await Promise.all(calls);
+    const stored = new Set(await seeded.stored());
+    // (What was told to be lost may have been stored: an earlier flush can have carried part of it.)
+    expect(kept.filter((uuid) => !stored.has(uuid))).toEqual([]);
+    expect([kept.length > 20, lost.length > 5]).toEqual([true, true]);
+    return null;
+  });
+
+  onEveryEngine(engines, "take no part in what a client of the server stores, nor is it lost to a client's refused write", async (backend) => {
+    const { items, save, stored } = await open(backend);
+    const client = await openOver(new RemoteBackend(new InProcessTransport(new BackendAdapter({ backend, models: null })), backend.capabilities));
+    save("a");
+    client.save("x", "taken");
+    const refused = await told(client.items.persist(), client.items.upsert(eq("uuid", "y"), { set: { key: "taken" } }));
+    client.save("b");
+    const stands = [await told(client.items.persist()), await stored()];
+    const out = { refused, stands, own: await told(items.persist()), stored: await stored() };
+    expect(out).toEqual({ refused: ["refused", "refused"], stands: [["ok"], ["0", "1", "b"]], own: ["ok"], stored: ["0", "1", "a", "b"] });
+    return out;
   });
 });
 

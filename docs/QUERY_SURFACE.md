@@ -12,8 +12,8 @@ for application-level gaps.
   `$size`, `$all`, `$elemMatch` (with a field sub-filter), `$not`, anchored literal `$regex` (prefix,
   suffix, substring search), date ranges.
 - **Writes:** `$set`, `$unset`, `$inc`, `$mul`, `$push`/`$addToSet` (incl. `$each`) on scalar arrays,
-  `$pull` by value or with `{ $in: [...] }`, `$pullAll`, `$currentDate`, upsert with `$setOnInsert`,
-  `findOneAndUpdate` before/after semantics.
+  `$pull` by value or with `{ $in: [...] }`, `$pullAll`, `$currentDate`, upsert with `$setOnInsert`
+  (`$inc`, `$push` and the others count where it inserts too), `findOneAndUpdate` before/after semantics.
 - **Aggregation:** `$match` → `$group` with `$sum`/`$avg`/`$min`/`$max`/`$count` (facade, or native
   `groupBy`, which pushes down to SQL `GROUP BY`), plus `$sort`/`$skip`/`$limit`/`$count` stages:
   pushed onto the query before a `$group`, applied in memory after one.
@@ -128,9 +128,7 @@ still look into the array on Mongo**, `doc.items.sku` in every element and `doc.
 `any("doc.items", eq("sku", …))` for "some element".
 
 ### 5. Update operators the facade rejects
-Positional `$` updates and dot-path `$set` into nested documents. An upsert's insert seeds only from
-filter equality + `$set` + `$setOnInsert`, so `$inc`/`$push` are dropped on first insert (the
-`{ $inc, $setOnInsert }` counter pattern).
+Positional `$` updates and dot-path `$set` into nested documents.
 
 ### 6. `$push`/`$pull` on object-element arrays
 `array()` accepts any JSON element, objects included (`array<{ sku: string; quantity: number }>()`),

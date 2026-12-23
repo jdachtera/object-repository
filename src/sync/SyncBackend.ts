@@ -1973,6 +1973,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     if (next === undefined && mixes) next = incoming.record ? received(incoming) : null;
     if (next === undefined) {
       this.foundHere(key, incoming, local);
+      if (this.fieldLevel && incoming.kind === "removed" && isLive(local)) this.bringAlong(local!, entries, ctx);
       if (this.retrying) {
         this.setAside(key, null); // what is here has overtaken it
         // An edit here beats a removal that waited, and with it what the record was before: only the log has that.
@@ -1990,6 +1991,29 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       this.startOver ||= this.fieldLevel && revives(local, next); // those from before the removal are in the server's log
     }
     return true;
+  }
+
+  /**
+   * Queued edits of `local` beat a removal, and bring the record back as they have it. The server may forget what it was
+   * before the removal (`compact`), so they are to have what others wrote until then, which came here after they were made.
+   */
+  private bringAlong(local: JsonObject, entries: readonly OutboxEntry[] = [], ctx: Context): void {
+    const stands = versionsOf(local);
+    for (const entry of entries) {
+      const { record, fieldVersions, version } = entry.change;
+      if (!isLive(record) || !fieldVersions) continue;
+      const since = Object.keys(stands).filter((field) => isData(field) && stands[field]! > (fieldVersions[field] ?? "") && stands[field]! < version);
+      if (!since.length) continue;
+      const next = { ...record! };
+      const versions = { ...fieldVersions };
+      for (const field of since) {
+        versions[field] = stands[field]!;
+        if (field in local) next[field] = local[field]!;
+        else delete next[field];
+      }
+      const change = { ...entry.change, record: { ...next, [FIELD_VERSIONS_FIELD]: versions }, fieldVersions: versions };
+      this.put(OUTBOX_MODEL, { ...entry, change } as unknown as JsonObject, ctx);
+    }
   }
 
   private excludeTombstones<Plan extends { where: ExpressionNode }>(plan: Plan): Plan {

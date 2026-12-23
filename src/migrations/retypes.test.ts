@@ -5,7 +5,7 @@
  * stored as it is written. The values are what an application sees; `property.test.ts` compares the rest.
  */
 import { describe, expect, it } from "vitest";
-import { RepositoryManager } from "../repository/RepositoryManager.js";
+import { RepositoryManager, type IndexDecl } from "../repository/RepositoryManager.js";
 import { bigint, boolean, date, decimal, float, integer, text, vector } from "../properties/factories.js";
 import { decimalSpec } from "../core/decimal.js";
 import { eq, gte } from "../expressions/builders.js";
@@ -25,6 +25,7 @@ import { restarted } from "../testing/migrationScenarios.testutil.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 const engines = useEngines("rty_");
+type AnyScalar = ReturnType<typeof text | typeof bigint | typeof integer | typeof decimal>;
 withReplicaSet(engines);
 
 /** Values of each type at its edges, in ascending order, and one that a column of the old type would change or refuse. */
@@ -345,6 +346,41 @@ describe("a newer build that writes before the migration has run", () => {
       120_000,
       { SQLite: reason, "Postgres (pg-mem)": reason, Postgres: reason, MySQL: reason }
     );
+  }
+});
+
+describe("an index declared over a field that a migration has yet to make text", () => {
+  const indexes: Record<string, IndexDecl> = {
+    unique: { name: "key", fields: ["code"], unique: true },
+    "unique, over two": { name: "key", fields: ["n", "code"], unique: true },
+    plain: { name: "key", fields: ["code"] }
+  };
+  for (const [name, index] of Object.entries(indexes)) {
+    onEveryEngine(engines, `keeps no process from starting before it, and is as declared after: ${name}`, async (backend) => {
+      const start = async (code: AnyScalar, declared: IndexDecl[] = []) => {
+        const reported: string[] = [];
+        const orm = new RepositoryManager({ backend: restarted(backend), onProvisionError: (_model, error) => reported.push(String(error)) });
+        const items = orm.define({ name: "rty_code", properties: { code: code as ReturnType<typeof text>, n: integer() }, indexes: declared });
+        const ready = await orm.ready().then(() => "ready", (error: Error) => error.message);
+        return { orm, items, ready, reported };
+      };
+      const codes: Array<[() => AnyScalar, StoredType, unknown]> = [[bigint, "bigint", 12n], [integer, "integer", 7], [() => decimal({ precision: 12, scale: 2 }), "decimal(12,2)", "1.50"]];
+      const out: unknown[] = [];
+      for (const [i, [old, type, value]] of codes.entries()) {
+        const before = await start(old());
+        for (const { uuid } of await before.items.all().list()) await before.items.removeWhere(eq("uuid", uuid));
+        await before.items.create({ uuid: "old", code: value as never, n: 1 });
+        const now = await start(text(), [index]);
+        const read = await now.items.all().count();
+        await now.orm.migrate([{ name: `to_text_${i}`, up: (m) => m.retypeField("rty_code", "code", type, "text") }]);
+        const twice = await Promise.all(["a", "b"].map((uuid) => now.items.create({ uuid, code: "x".repeat(400), n: 1 }).then(() => "stored", (error: { code?: string }) => error.code)));
+        const again = await start(text(), [index]);
+        out.push([type, now.ready, read, twice.sort(), again.ready, again.reported, (await again.items.get("old"))?.code]);
+        // Back to where the next one starts from: a field dropped by name leaves its index to be dropped with it.
+        await now.orm.migrate([{ name: `aside_${i}`, up: (m) => (m.dropIndex("rty_code", "key"), m.dropField("rty_code", "code")) }], { applyContracts: true });
+      }
+      return out;
+    }, 300_000, { "Postgres (pg-mem)": "it retypes no column to text" });
   }
 });
 

@@ -11,8 +11,22 @@ import type { FieldSpec, IndexSpec } from "../core/Backend.ts";
 import type { JsonValue } from "../core/types.ts";
 import type { Expression } from "../expressions/Expression.ts";
 import { derivedFieldsOf, derivedTouched, withDerivedFields } from "../repository/derived.ts";
+import { foldFilterByTypes } from "../repository/storedForm.ts";
 import { MigrationBlockedError } from "./errors.ts";
 import type { IndexInput, Migration, MigrationBlocker, MigrationBuilder, MigrationOp, PhasedOps, Phase, StoredType } from "./types.ts";
+
+/**
+ * `op` with the `where` of what it indexes as `define()` hands it to a store: an amount or a 64-bit integer to compare
+ * with as the store's key for it, by the types the model's fields have at that step. The op itself stays as it was
+ * written: it is what the journal's hash is of.
+ */
+export function withStoredPredicates(op: MigrationOp, types: ReadonlyMap<string, string>): MigrationOp {
+  const stored = (index: IndexSpec, by: ReadonlyMap<string, string>): IndexSpec => (index.where ? { ...index, where: foldFilterByTypes(index.where, by) } : index);
+  if (op.kind === "addIndex") return { ...op, index: stored(op.index, types) };
+  if (op.kind !== "createModel" || !op.indexes) return op;
+  const created = new Map(op.fields.map((field) => [field.name, field.type as string]));
+  return { ...op, indexes: op.indexes.map((index) => stored(index, created)) };
+}
 
 /** Each model's stored layout, as `MigrateOptions.models` holds them. */
 export type Layouts = Record<string, { fields: FieldSpec[]; indexes: IndexSpec[] }>;

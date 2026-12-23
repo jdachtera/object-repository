@@ -217,7 +217,7 @@ export class RepositoryManager {
    */
   private openTransactions = 0;
   /** Writes the outer repositories queued on the backend and haven't flushed, so a failed flush can drop them. */
-  private readonly pending = new PendingWrites();
+  private readonly pending: PendingWrites;
   /** Whether the repositories read `get()`/`list()` through to the store (see the `readThrough` option). */
   private readonly readThrough: boolean;
   /** Which compatibility windows the store says have closed — read once a model declares one. */
@@ -246,6 +246,7 @@ export class RepositoryManager {
     this.onProvisionError =
       options.onProvisionError ?? ((model, error) => console.error(`[object-repository] provisioning "${model}" failed`, error));
     this.backend = options.backend ?? new InMemoryBackend();
+    this.pending = new PendingWrites(this.backend);
     this.ctx = options.context ?? SYSTEM_CONTEXT;
     this.readThrough = options.readThrough ?? this.backend.capabilities.sharedStore === true;
     this.generateId = options.generateId;

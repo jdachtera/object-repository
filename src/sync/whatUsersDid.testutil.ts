@@ -19,6 +19,13 @@ interface Done {
   made?: "create" | "save";
 }
 
+/** A row of a replica's outbox. */
+interface Entry {
+  uuid: string;
+  change: SyncChange;
+  insert?: string;
+}
+
 const data = (record: JsonObject): string => JSON.stringify(Object.entries(record).filter(([name, value]) => !name.startsWith("_") && value != null).sort());
 
 /** The versions a stored record was made of. */
@@ -32,6 +39,8 @@ export class WhatUsersDid {
   /** `based`: a save tells there whether it is of a record its device knows. */
   constructor(private readonly based = false) {}
 
+  /** The rows of outboxes seen so far. */
+  private readonly entries = new Set<string>();
   /** What each version was made from. */
   private readonly from = new Map<string, readonly string[]>();
   /** The versions the server stored, and those it refused, with the record each is of. */
@@ -51,7 +60,7 @@ export class WhatUsersDid {
 
   /** A replica's local store, whose flushes are looked at. */
   watch<Store extends Backend>(store: Store): Store {
-    let queued: Array<{ change: SyncChange; insert?: string }> = [];
+    let queued: Entry[] = [];
     return new Proxy(store, {
       get: (target, name) => {
         const own = Reflect.get(target, name) as unknown;
@@ -83,9 +92,11 @@ export class WhatUsersDid {
     });
   }
 
-  private stored(entries: ReadonlyArray<{ change: SyncChange; insert?: string }>, before: Map<string, JsonObject>): void {
+  private stored(entries: readonly Entry[], before: Map<string, JsonObject>): void {
     const user = this.acting.getStore();
-    for (const { change, insert } of entries) {
+    for (const { uuid: entry, change, insert } of entries) {
+      if (this.entries.has(entry)) continue; // an edit from before, whose copy of the record was brought up to date
+      this.entries.add(entry);
       const { uuid, kind, version, record } = change;
       const stood = before.get(uuid);
       if (stood?._version === version) continue; // a save that changed nothing
