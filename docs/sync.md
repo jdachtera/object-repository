@@ -212,10 +212,11 @@ const backend = new SyncBackend({
 - To have a value unique everywhere, enforce it on the server, in a table kept by `beforeCommit`: the second device's
   record is then refused (`onRejected`, `UNIQUE_CONSTRAINT`) and the first one's takes its place.
 
-A record whose values the store can't take at all (another user sent an object for a field this build declares as an
-integer and the server's doesn't know yet) waits in the same way, and so do those of a model it has no table for. All else is
-synced; `reconcile()` then rejects with `NOT_STORED` and the record's name, once a session. It is tried again when the server has
-something newer of it, and with each new session.
+A record the store can't take at all (one of its values is more than a column holds, or of a kind a store of your own
+refuses) waits in the same way, and so do those of a model it has no table for. All else is synced; `reconcile()` then
+rejects with `NOT_STORED` and the record's name, once a session. It is tried again when the server has something newer of
+it, and with each new session. (A store that is full takes nothing else of that size either: then `reconcile()` rejects
+with the store's error, and all of it comes once there is room.)
 
 ## Server-pushed sync
 
@@ -343,7 +344,8 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
 - **Names are bounded.** A log keeps a record's uuid and versions in the keys of its database, and sorts by them. A uuid of
   more than 1,800 bytes is refused (`VALIDATION_FAILED`), and so is a version of more than 512, or one with NUL or a
   character from U+E000 to U+FFFF (full-width letters, for one), which a database stores or sorts otherwise than a client
-  (`VERSION_AHEAD`: the edit stays on the device). A version ends in the device's `nodeId`: keep that short and plain, a
-  uuid say.
+  (`VERSION_AHEAD`: the edit stays on the device, and goes once that has another `nodeId`). A version ends in the
+  device's `nodeId`: keep that short and plain, a uuid say. The versions of single fields may have such characters, since a
+  device sends those of other devices along.
 - **Errors.** A store or driver error reaches the client as `SYNC_ERROR: An internal error occurred.`
   Validation and policy refusals keep their message (`VALIDATION_FAILED`, `FORBIDDEN`).

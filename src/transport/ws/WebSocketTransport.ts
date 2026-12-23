@@ -154,7 +154,7 @@ export class WebSocketTransport implements Transport {
   private readonly dropped = new WeakSet<WebSocketLike>();
 
   /** A connection is gone: forget it, fail what waited on it, and reconnect an open feed. */
-  private lost(socket: WebSocketLike): void {
+  private lost(socket: WebSocketLike, reason?: unknown): void {
     if (this.dropped.has(socket)) return;
     this.dropped.add(socket);
     // One that stayed up a while starts the backoff over. One closed at once (by a server that refuses this
@@ -165,7 +165,7 @@ export class WebSocketTransport implements Transport {
       this.connecting = null;
     }
     this.stopHeartbeat();
-    this.failAllPending("WebSocket connection closed");
+    this.failAllPending(closedFor(reason));
     try {
       this.options.onClose?.();
     } catch {
@@ -297,12 +297,13 @@ export class WebSocketTransport implements Transport {
       this.failAllPending("WebSocket connection error");
     });
     socket.addEventListener("message", (event) => this.handleMessage(String(event.data ?? "")));
-    socket.addEventListener("close", () => {
+    socket.addEventListener("close", (event) => {
+      const reason = (event as { reason?: unknown } | undefined)?.reason; // (a socket of the application's own may tell nothing)
       if (!settled) {
         settled = true;
-        reject(new Error("WebSocket connection closed"));
+        reject(new Error(closedFor(reason)));
       }
-      this.lost(socket);
+      this.lost(socket, reason);
     });
     if (socket.readyState === OPEN) opened();
   }
@@ -336,3 +337,6 @@ export class WebSocketTransport implements Transport {
     }
   }
 }
+
+/** What the requests under way fail with. A server that sends its client away says why, and nobody else hears that. */
+const closedFor = (reason: unknown): string => `WebSocket connection closed${typeof reason === "string" && reason ? `: ${reason}` : ""}`;

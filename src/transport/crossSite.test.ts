@@ -11,6 +11,7 @@ import { createRequestListener } from "./http/createRequestListener.js";
 import { createFetchHandler } from "./http/createFetchHandler.js";
 import { HttpTransport } from "./http/HttpTransport.js";
 import { attachWebSocketServer, type UpgradeRequest } from "./ws/attachWebSocketServer.js";
+import { WebSocketTransport } from "./ws/WebSocketTransport.js";
 import { attachStreamServer } from "./stream/attachStreamServer.js";
 import { DurableObjectSocketHost, type HibernatableSocket } from "./ws/DurableObjectSocketHost.js";
 import type { AllowedOrigins } from "./crossSite.js";
@@ -293,6 +294,7 @@ describe("a WebSocket upgrade from a page of another origin", () => {
         ["http://localhost:5173", "localhost:3000"],
         ["http://localhost:5173", "127.0.0.1:3000"],
         ["http://127.0.0.1:5173", "[::1]:3000"],
+        ["http://0.0.0.0:8000", "localhost:3000"], // as a development server names itself
         ["http://app.localhost:5173", "localhost:3000"],
         ["http://192.168.1.7:5173", "192.168.1.7:3000"],
         ["https://demo.example", "demo.example"],
@@ -305,6 +307,20 @@ describe("a WebSocket upgrade from a page of another origin", () => {
       expect(await reach({ origin: "https://front.example", host: "localhost:3000" }, () => true)).toBe("");
       // A cookie may be what a check of the application's own goes by: there the port counts, as ever.
       expect(await reach({ origin: "http://localhost:5173", host: "localhost:3000", cookie })).toMatch(/^1008/);
+    });
+
+    it("fails the requests of a page that is sent away with what the server says, which names the option", async () => {
+      const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+      attachWebSocketServer(server, noting().adapter);
+      await new Promise<void>((resolve) => server.on("listening", resolve));
+      const connect = (url: string) => new WebSocket(url, { headers: { origin: "https://front.example" } }) as never;
+      const transport = new WebSocketTransport(`ws://127.0.0.1:${port(server)}`, { connect });
+      try {
+        await expect(transport.request({ method: "query", params: {} }, SYSTEM_CONTEXT)).rejects.toThrow(/^WebSocket connection closed: .*allowedOrigins/);
+      } finally {
+        transport.close();
+        server.close();
+      }
     });
   });
 

@@ -504,6 +504,34 @@ describe("SyncTargetAdapter options form: what a push can't smuggle in", () => {
       expect(Date.now() - began).toBeLessThan(5_000);
     });
 
+    // A device sends the versions of all fields of a record, not of those alone that it has set.
+    it.each(targets)("field by field, though the version of a field is of a device whose versions aren't taken any more, on %s", async (_name, make) => {
+      const target = make();
+      const remote = new RemoteSyncTarget(new InProcessTransport(new SyncTargetAdapter({ target, models: models(), policy: shared })));
+      const device = (nodeId: string, to: SyncTarget, local = new InMemoryBackend()) => {
+        const rejected: string[] = [];
+        const backend = new SyncBackend({ local, remote: to, nodeId, fieldLevel: true, onRejected: ({ code }) => void rejected.push(code) });
+        const notes = new RepositoryManager({ backend }).define({ name: "Note", properties: { owner: text(), text: text(), n: integer() } });
+        return { local, backend, notes, rejected };
+      };
+      const old = device("\uFF21nn", target); // (as a server of 3.0.0-rc.9 took it)
+      await old.notes.create({ uuid: "t1", owner: "team", text: "ann's", n: 1 });
+      await old.backend.reconcile(alice);
+      const other = device("bob", remote);
+      await other.backend.reconcile(bob);
+      await other.notes.patch("t1", { text: "bob's" });
+      await other.backend.reconcile(bob);
+      expect(other.rejected).toEqual([]);
+      // Nor has the device itself to do more than take another nodeId.
+      const renamed = device("ann", remote, old.local);
+      await renamed.notes.patch("t1", { n: 2 });
+      await renamed.backend.reconcile(alice);
+      expect(renamed.rejected).toEqual([]);
+      const third = device("third", remote);
+      await third.backend.reconcile(alice);
+      expect(await third.backend.query(allNotes, alice)).toMatchObject([{ owner: "team", text: "bob's", n: 2 }]);
+    });
+
     it("since names too long for a database's keys are refused", async () => {
       const { adapter } = serve();
       const long = { ...change("a1", { owner: "alice" }, "v1"), version: hlc("v1") + "x".repeat(600) };

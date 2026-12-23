@@ -73,7 +73,7 @@ const COUNTED = "model:";
 const ASIDE = "aside:";
 /** Leads the state row naming records made here that a push carried, stored before it goes: the server may have them. */
 const SENT = "sent:";
-/** A state row that says nothing: whether the local store takes a write at all (`isRefusal`). */
+/** The state row that tells whether the local store takes a write, for a moment (`isRefusal`). */
 const TRIED = "tried";
 
 /**
@@ -678,15 +678,22 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       for (const write of queued) write.stored?.();
       return result;
     } catch (error) {
-      if (!queued.some((write) => write.theirs) || !(await this.isRefusal(error, ctx))) throw error;
+      if (!queued.some((write) => write.theirs) || !(await this.isRefusal(error, ctx, writes))) throw error;
       return this.writeFitting(queued, ctx);
     }
   }
 
-  /** Whether a flush failed for what it was to store: not where the store is full, busy or gone, and takes nothing else either. */
-  private async isRefusal(error: unknown, ctx: Context): Promise<boolean> {
+  /**
+   * Whether a flush failed for what it was to store: not where the store is full, busy or gone, and doesn't take as much of
+   * another kind either. (One with room for a few bytes takes a small row. Were that the test, each record that doesn't
+   * fit would be put aside for the session, all the log pulled for it, and none of them stored once there is room.)
+   */
+  private async isRefusal(error: unknown, ctx: Context, writes: readonly Queued[] = []): Promise<boolean> {
     if (error instanceof UniqueConstraintError) return true;
-    return this.flush([{ kind: "save", model: STATE_MODEL, record: { uuid: TRIED } }], ctx).then(() => true, () => false);
+    const row = { uuid: TRIED, text: JSON.stringify(writes.map(({ record }) => record)) };
+    const isTaken = await this.flush([{ kind: "save", model: STATE_MODEL, record: row }], ctx).then(() => true, () => false);
+    if (isTaken) await this.flush([{ kind: "remove", model: STATE_MODEL, record: { uuid: TRIED } }], ctx).catch(() => undefined);
+    return isTaken;
   }
 
   /** `write` where the store refused what the server has: that goes first, as far as it fits, then the rest, knowing what doesn't. */
