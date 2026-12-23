@@ -1433,7 +1433,9 @@ export class MongoBackend
     if (residual) return (await scanPage(plan, pushed, residual, (part) => this.query(part, _ctx))) ?? this.inMemory(plan, filter, residual);
     let pipeline: unknown[] | undefined;
     try {
-      pipeline = plan.order.some((key) => key.expr || key.nulls !== undefined) ? computedSortPipeline(plan, filter, options, this.valuesFor(plan.model), identity) : undefined;
+      pipeline = plan.order.some((key) => key.expr || key.nulls !== undefined)
+        ? computedSortPipeline(plan, filter, options, this.valuesFor(plan.model), identity, this.natives(plan.model))
+        : undefined;
     } catch (error) {
       if (!(error instanceof NotPushable)) throw error;
       return this.inMemory(plan, filter, null); // a sort key Mongo can't compute
@@ -1658,11 +1660,14 @@ export class MongoBackend
     }
     // Each accumulator gets a positional name (`a0`, `a1`, …): the caller's names never become keys of
     // the stage, so one named `_id` (the group key) or `$x` means what it does on every other engine.
+    const held = plan.aggregates.flatMap(({ op, value }) => (value && TEXT_REDUCTIONS.has(op) ? [value] : []));
+    refuseSwelling([...plan.groupBy, ...held], natives);
     const group = Object.fromEntries([
       ["_id", groupId(plan.groupBy, values)],
       ...plan.aggregates.map((agg, i) => [`a${i}`, aggregateAccumulator(agg, values, natives)] as const)
     ]);
-    const pipeline = [{ $match: this.filter(plan.model, plan.where) }, { $group: group }];
+    const pipeline: object[] = [{ $match: this.filter(plan.model, plan.where) }, { $group: group }];
+    if (plan.limit !== undefined) pipeline.push({ $limit: plan.limit });
     const docs = await this.db.collection(plan.model).aggregate(pipeline).toArray();
     return docs.map((doc) => ({
       key: keyOf(doc._id, plan.groupBy),
@@ -2712,8 +2717,10 @@ function computedSortPipeline(
   filter: MongoFilter,
   options: MongoFindOptions,
   values: ValueVisitor<MongoExpr>,
-  identity: MongoIdentity
+  identity: MongoIdentity,
+  natives: NativeFields
 ): object[] {
+  refuseSwelling(plan.order.flatMap(({ expr }) => (expr ? [expr] : [])), natives);
   const computed: Record<string, unknown> = {};
   const sort: Record<string, 1 | -1> = {};
   plan.order.forEach((key, i) => {
@@ -2958,6 +2965,7 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   textmatch(property: string, value: string, mode: TextMode, caseInsensitive: boolean, fold?: boolean): MongoFilter {
     if (fold) throw new NotPushable(`A folded text match on "${property}" has no Mongo operator.`);
     if (value === "") return this.value(property, { $type: "string" }); // empty matches any string
+    if (mode !== "prefix" && value.length > LONGEST_FOUND_BY_STORE) throw new NotPushable("A long text is looked for in memory.");
     // Case folding is baked into the pattern (ASCII char classes), not `$options: "i"` (Unicode) —
     // so it matches the in-memory / SQL ASCII-only semantics exactly.
     return this.value(property, { $regex: textRegexSource(value, mode, caseInsensitive) });
@@ -2965,7 +2973,6 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   // Mongo refuses an empty `$and` or `$or` ("argument must be a non-empty array"), and the library builds
   // an empty `or()` itself (a `relationToMany` filter whose target matches nothing). An empty `and()`
   // matches everything, as `all()` does; an empty `or()` matches nothing: `_id` holds a value in every
-    if (mode !== "prefix" && value.length > LONGEST_FOUND_BY_STORE) throw new NotPushable("A long text is looked for in memory.");
   // document, never one of no values, and the planner answers that without reading a document.
   and(expressions: readonly Expression[]): MongoFilter {
     if (expressions.length === 0) return {};
@@ -3298,6 +3305,16 @@ const AGG_ACCUMULATOR: Record<Exclude<AggregateStage["op"], "count" | "countDist
   max: "$max"
 };
 
+/** The reductions whose answer holds values of the records. */
+const TEXT_REDUCTIONS: ReadonlySet<AggregateStage["op"]> = new Set(["minText", "maxText", "collect", "countDistinct"] as const);
+
+/** Leaves to memory what makes far more text for each document than there is of it (`swells`). */
+function refuseSwelling(nodes: readonly ValueNode[], natives: NativeFields): void {
+  if (swells(nodes.filter((node) => !["number", "boolean", "null"].includes(natives.kind(node) ?? "")))) {
+    throw new NotPushable("Texts that grow far beyond the documents they are made of are computed in memory, where they are counted.");
+  }
+}
+
 /** The `_id` of a `$group`: `null` for a global aggregate, the key expr for one key, else a sub-doc. */
 function groupId(groupBy: ValueNode[], values: ValueVisitor<MongoExpr>): unknown {
   if (groupBy.length === 0) return null;
@@ -3520,7 +3537,7 @@ function numberFrom(value: MongoExpr): MongoExpr {
       ],
       default: 0
     }
-  };
+  });
 }
 
 /**
@@ -3550,7 +3567,7 @@ function textFrom(value: MongoExpr, nested = false): MongoExpr {
       ],
       default: asText("$$v")
     }
-  };
+  });
 }
 
 /**
@@ -3824,6 +3841,7 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
           return { $cond: [isString, { $substrCP: [text, start, count] }, null] };
         }
         if (name === "replaceAll") {
+          if (String(args[0]).length > LONGEST_FOUND_BY_STORE) throw new NotPushable("A long text is replaced in memory.");
           const replaced = { $replaceAll: { input: text, find: { $literal: args[0] }, replacement: { $literal: args[1] } } };
           return { $cond: [isString, replaced, null] };
         }
@@ -3841,7 +3859,6 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
                 then: { $convert: { input: value, to: "double", onError: null } }
               },
               // `onError`: text out of double range ("1e400") would otherwise fail the whole query.
-          if (String(args[0]).length > LONGEST_FOUND_BY_STORE) throw new NotPushable("A long text is replaced in memory.");
               {
                 case: { $and: [isString, { $regexMatch: { input: text, regex: NUMERIC_TEXT_SOURCE } }] },
                 then: { $convert: { input: value, to: "double", onError: null } }

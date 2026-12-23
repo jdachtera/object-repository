@@ -63,6 +63,11 @@ for application-level gaps.
   (`INVALID_REQUEST`). Nor
   is one left to it whose SQL would double with every level (a remainder by a remainder by …): it is computed in
   memory over the rows the rest of the filter reads. `onScan` reports both.
+- **What else no store is asked for,** since it, or its answer, would take far more than the request and the records
+  say, and what is computed in memory instead: group keys and sort keys that spell out more than 10,000 characters
+  themselves; groups by more than twenty texts, `minText` and `maxText` included; on SQL, more than twenty `sum` or `avg`
+  over fractions in one request (their every value is handed over), and a text of more than 200 characters replaced in
+  others; and one as long looked for within others, or at their end.
 - **Arithmetic is in doubles** on every engine, as in JavaScript: `mul(field("n"), field("m"))` past 2^63 is a large
   number, not an error of the database. (Of `float()` fields a result past 1.8e308 is still one on Postgres and MySQL.)
 - **Ranking window functions:** `windowed({ partitionBy }, w => ({ r: w.rank() }))` with
@@ -94,7 +99,9 @@ for application-level gaps.
   and accents folded) search through it with their own matching and ranking (stemming by `language` on
   Postgres and Mongo), whole words only, ties by uuid, under the collection's filter and a `PolicyBackend`'s
   read rule. Each is asked for the words, phrases and exclusions of the query, in its own syntax, never for the
-  text as typed. A phrase stands within one field. An excluded word takes no part in the ranking. An empty query
+  text as typed. A phrase stands within one field. An excluded word takes no part in the ranking.
+  Postgres ranks a record by how near the words are to each other for up to eight, and for more of them by how often
+  it has each. An empty query
   finds every record, and one of punctuation alone none. Results then differ by engine: in stemming and stop words, in the ranking, in accents
   (Postgres compares them), and in what a stored text's words are, so that Postgres has `-19` for a word of
   "covid-19" and Mongo `5€` for one. On MySQL, IndexedDB, and SQLite under a read rule, it is the portable

@@ -151,19 +151,26 @@ function checkLength(length: number): void {
   if (length > MAX_TEXT) throw tooLong("A value expression would make", MAX_TEXT, "join or replace less");
 }
 
+/** The texts one sort or grouping holds, whatever number of expressions they are of. */
+export class HeldTexts {
+  private length = 0;
+  add(length: number): void {
+    if ((this.length += length) > MAX_TEXTS) {
+      throw tooLong("The values of an expression take", MAX_TEXTS, "filter the records further, or compute shorter ones");
+    }
+  }
+}
+
 /**
  * `node`'s value for one record after another, for who holds the values of all of them until the last is read. A text
  * of the request in it (`concat(<1 MB>, field("uuid"))`) is there for each of them.
  */
-export function valueReader(node: ValueNode): (record: JsonObject) => JsonValue {
+export function valueReader(node: ValueNode, held: HeldTexts): (record: JsonObject) => JsonValue {
   const expr = parseValue(node);
   if (node.type === "field" || node.type === "lit") return (record) => expr.evaluate(record); // the record's own, or one for all
-  let made = 0;
   return (record) => {
     const value = expr.evaluate(record);
-    if (typeof value === "string" && (made += value.length) > MAX_TEXTS) {
-      throw tooLong("The values of an expression take", MAX_TEXTS, "filter the records further, or compute shorter ones");
-    }
+    if (typeof value === "string") held.add(value.length);
     return value;
   };
 }
@@ -363,6 +370,15 @@ export function checkTimezone(timezone: string | null | undefined): void {
 
 const formatters = new Map<string, Intl.DateTimeFormat>();
 
+/**
+ * Remembers `value` by a timezone's name. The names come from clients, too: a full map starts over, for one that took no
+ * more would leave it to whoever filled it that the timezones of everybody else are made anew for each record.
+ */
+function keep<T>(known: Map<string, T>, timezone: string, value: T): void {
+  if (known.size >= 1_000) known.clear();
+  known.set(timezone, value);
+}
+
 /** The formatter of a timezone's dates: kept, since making one takes ten times as long as using it, for each record. */
 function formatterOf(timezone: string): Intl.DateTimeFormat {
   const kept = formatters.get(timezone);
@@ -378,7 +394,7 @@ function formatterOf(timezone: string): Intl.DateTimeFormat {
     second: "2-digit",
     hour12: false
   });
-  if (formatters.size < 100) formatters.set(timezone, made);
+  keep(formatters, timezone, made);
   return made;
 }
 

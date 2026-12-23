@@ -7,7 +7,7 @@
  */
 import type { JsonObject, JsonValue, SortKey } from "../core/types.ts";
 import { getPath } from "./path.ts";
-import { valueReader } from "./values.ts";
+import { HeldTexts, valueReader } from "./values.ts";
 
 /** Whether `key` puts records without a value first. */
 export function nullsFirst(key: SortKey): boolean {
@@ -15,8 +15,8 @@ export function nullsFirst(key: SortKey): boolean {
 }
 
 /** A function reading `key`'s value off a record: the field, or the computed value. */
-export function sortKeyReader(key: SortKey): (record: JsonObject) => JsonValue | undefined {
-  return key.expr ? valueReader(key.expr) : (record) => getPath(record, key.property);
+function sortKeyReader(key: SortKey, held: HeldTexts): (record: JsonObject) => JsonValue | undefined {
+  return key.expr ? valueReader(key.expr, held) : (record) => getPath(record, key.property);
 }
 
 /**
@@ -27,7 +27,8 @@ export function orderComparator(
   order: readonly SortKey[],
   compare: (a: JsonValue, b: JsonValue) => number
 ): (a: JsonObject, b: JsonObject) => number {
-  const keys = order.map((key) => ({ read: sortKeyReader(key), descending: key.descending, nullsFirst: nullsFirst(key) }));
+  const held = new HeldTexts();
+  const keys = order.map((key) => ({ read: sortKeyReader(key, held), descending: key.descending, nullsFirst: nullsFirst(key) }));
   const cache = new WeakMap<JsonObject, (JsonValue | undefined)[]>();
   const values = (record: JsonObject) => {
     let found = cache.get(record);

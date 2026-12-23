@@ -201,12 +201,27 @@ export class BackendAdapter implements TransportAdapter {
     ) {
       throw new InvalidRequest("paging.start must be a non-negative integer, and paging.end an integer.");
     }
+    if (plan.order.length > MOST_KEYS) throw new InvalidRequest(`A sort takes at most ${MOST_KEYS} keys.`);
+    // It only saves sending what the client then leaves out by itself, and one longer than any record is looked through for each.
+    if (plan.project && plan.project.length > MOST_FIELDS) plan = { ...plan, project: undefined };
     if (this.maxRows !== undefined) {
       const cap = plan.paging.start + this.maxRows + 1;
       const end = plan.paging.end === undefined ? cap : Math.min(plan.paging.end, cap);
       return { ...plan, paging: { ...plan.paging, end } };
     }
     return plan;
+  }
+
+  /**
+   * An aggregate no larger than is served: it holds every group times every reduction before `capped` sees it, so that
+   * 1,500 counts by uuid, 37 KB of a request, held a server for seconds, and a gigabyte, over 10,000 small records.
+   */
+  private reducible(plan: AggregatePlan): AggregatePlan {
+    if (plan.groupBy.length + plan.aggregates.length > MOST_KEYS) {
+      const most = `at most ${MOST_KEYS} group keys and reductions together`;
+      throw new InvalidRequest(`An aggregate takes ${most}: ask for the others in another request.`);
+    }
+    return { ...plan, limit: this.maxRows === undefined ? undefined : this.maxRows + 1 };
   }
 
   /** Refuse a result over `maxRows` or `maxResultBytes`: a client must not take a cut-short result for the whole one. */
@@ -326,12 +341,12 @@ export class BackendAdapter implements TransportAdapter {
         }
         case "count": {
           const plan = this.planOf(request.params, canonicalQuery);
-          const whole = { ...plan, paging: { start: 0 } };
+          const whole = { ...plan, order: [], paging: { start: 0 } };
           if (isCounting(this.backend)) return ok(await this.backend.count(whole, ctx));
           return ok((await this.backend.queryUuids(whole, ctx)).length);
         }
         case "aggregate": {
-          const plan = this.planOf(request.params, canonicalAggregate);
+          const plan = this.reducible(this.planOf(request.params, canonicalAggregate));
           // Reduce next to the data: natively if the store compiles `GROUP BY` / `$group`, else with
           // the shared reference reducer over the filtered rows. Either way only the summary returns.
           if (isAggregating(this.backend)) return this.capped(await this.backend.aggregate(plan, ctx));
@@ -715,6 +730,15 @@ export class BackendAdapter implements TransportAdapter {
  * reads as tables, Postgres's, Mongo's), and the table SQLite keeps for a text index, which has the texts of every record.
  */
 const NO_MODEL = /^(sqlite_|pragma_|dbstat$|pg_|system\.)|__fts_/i;
+
+/**
+ * The most keys a client may sort by, and group keys and reductions it may ask for at once: each is worked out for every
+ * record, or group, and held until the last one is.
+ */
+const MOST_KEYS = 200;
+
+/** The most fields a client's projection may name before it is left out. */
+const MOST_FIELDS = 1_000;
 
 /** How often a patch tries a record that keeps changing under it before giving up. */
 const PATCH_ATTEMPTS = 64;

@@ -27,7 +27,7 @@ import { asciiLower } from "../../expressions/nodes.ts";
 import { LONGEST_FOUND_BY_STORE } from "../../expressions/findText.ts";
 import { applyFn, parseValue } from "../../expressions/values.ts";
 import { hasNode, holdsData } from "../../expressions/names.ts";
-import { textGrowth } from "../../expressions/textGrowth.ts";
+import { swells, textGrowth } from "../../expressions/textGrowth.ts";
 import { conjuncts } from "../util/scan.ts";
 import { formatVector, parseVector, vectorDimensions } from "../../core/vector.ts";
 import { applied, arithFragment, coalesceFragment, compareFragment, concatFragment, double, negFragment, truncated } from "./valueSql.ts";
@@ -242,10 +242,10 @@ function canFail(node: unknown): boolean {
   return known;
 }
 
-/**
 /** What `canFail` said of a node. It is asked at each level a condition is nested in, of all that is beneath. */
 const failing = new WeakMap<object, boolean>();
 
+/**
  * An `and` with conditions that can fail: they are tested only on the rows the others keep, as the reference
  * stops at the first condition that doesn't hold. A database is free to test them in any order, so a
  * computation beside an access policy's read filter would otherwise fail over a row the filter leaves out, and
@@ -320,7 +320,6 @@ export function leftToMemory(
   return whole.size === parts.length ? [] : parts.filter((part) => !whole.has(part) || mayFail(part, d));
 }
 
-/** Whether `d`'s database can fail on a row over what `node` computes (`canFail`). SQLite never does. */
 /** By node, whether it compiles. */
 type Compiles = Map<ExpressionNode, boolean>;
 
@@ -340,6 +339,7 @@ function compiles(node: ExpressionNode, d: SqlDialect, columns: ReadonlyMap<stri
   return answer;
 }
 
+/** Whether `d`'s database can fail on a row over what `node` computes (`canFail`). SQLite never does. */
 export const mayFail = (node: ExpressionNode, d: SqlDialect): boolean => d.name !== "sqlite" && canFail(node);
 
 /** A scalar the JSON push-down can bind type-exactly (matches the reference's strict comparison). */
@@ -960,6 +960,8 @@ export function compileAggregate(
   repeatKeys = false
 ): AggregateSql | null {
   const fieldType = (path: string) => columns?.get(path);
+  const most = plan.aggregates.flatMap(({ op, value }) => (value && (op === "minText" || op === "maxText") ? [value] : []));
+  if (swells([...plan.groupBy, ...most].filter((node) => mayBeText(node, columns)))) return null;
   const keyParams: JsonValue[] = [];
   const groupParams: JsonValue[] = [];
   const groupExprs: string[] = [];
@@ -1040,6 +1042,7 @@ export function compileAggregate(
     }
     aggCols.push(`COALESCE(${agg.op === "sum" ? SUM : AGG[agg.op as keyof typeof AGG]}(${v.sql}), 0) AS a${i}`);
   }
+  if (finish.filter((how) => how === "values").length > MAX_LISTS) return null;
   // Every key constant: one group, and none at all when no row matches (as the reference has it), not
   // the single row an aggregate with no GROUP BY returns.
   const groupBy = groupExprs.length ? ` GROUP BY ${groupExprs.join(", ")}` : plan.groupBy.length ? " HAVING COUNT(*) > 0" : "";
@@ -1052,6 +1055,13 @@ export function compileAggregate(
   };
   return finish.length ? { ...sql, finish } : sql;
 }
+
+/** Whether `node` gives a text, or something kept as JSON, for all that is known of the columns. */
+const mayBeText = (node: ValueNode, columns?: ReadonlyMap<string, string>): boolean =>
+  !["number", "boolean", "null"].includes(valueKind(node, (path) => columns?.get(path)) ?? "");
+
+/** The most sums whose every value the database hands over: with more, the records themselves are read once. */
+const MAX_LISTS = 20;
 
 /** Whether a value expression has one value for all records: it reads no field. */
 const isConstant = (node: ValueNode): boolean => !hasNode(node, "field");
@@ -1102,6 +1112,7 @@ export function compileOrder(
 ): { sql: string; params: JsonValue[]; keys: string[] } | null {
   const keys: string[] = [];
   const params: JsonValue[] = [];
+  if (swells(order.flatMap(({ expr }) => (expr && mayBeText(expr, columns) ? [expr] : [])))) return null;
   for (const key of order) {
     let value: SqlFrag;
     // A constant orders nothing, and one that is a whole number would name a column by its position.

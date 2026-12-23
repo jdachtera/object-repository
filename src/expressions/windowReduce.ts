@@ -54,7 +54,8 @@ function assign(fn: WindowFn, cmp: (a: JsonObject, b: JsonObject) => number, ord
  * merged in. `rows` are the already-filtered set; the plan's own `order` defines the ranking order.
  */
 export function computeWindow(plan: WindowPlan, rows: readonly JsonObject[]): JsonObject[] {
-  const partitionKeys = plan.partitionBy.map(valueReader);
+  const held = new HeldTexts();
+  const partitionKeys = plan.partitionBy.map((node) => valueReader(node, held));
   const order = plan.order;
 
   // Partition by the evaluated key tuple (hashed the way GROUP BY / $setWindowFields dedupe keys).

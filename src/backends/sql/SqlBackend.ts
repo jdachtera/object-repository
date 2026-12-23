@@ -2001,7 +2001,8 @@ export class SqlBackend
     const repeatKeys = !!this.dialect.collation && plan.groupBy.length > 0 && (await this.alterDialect()) !== this.dialect;
     const agg = cols ? compileAggregate(plan, dialect, cols, repeatKeys) : null;
     if (where && agg) {
-      const sql = `SELECT ${agg.columns} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}${agg.groupBy}`;
+      const cut = plan.limit !== undefined && plan.groupBy.length ? this.dialect.paging(plan.limit, 0) : "";
+      const sql = `SELECT ${agg.columns} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}${agg.groupBy}${cut}`;
       const rows = await this.exec.run(...statement(dialect, sql, [...agg.params, ...where.params, ...agg.groupParams]));
       return rows.map((row) => ({
         key: plan.groupBy.map((_, i) => {

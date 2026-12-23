@@ -92,6 +92,42 @@ export function textGrowth(node: ValueNode): number {
  */
 function replacing(steps: ReadonlyArray<readonly [find: string, by: string]>): number {
   const single = [...new Set(steps.flatMap(([find]) => (find.length === 1 ? [find] : [])))];
+/** How many texts of a record, and how much text of the request, a store may be asked to make for each record or group. */
+const MAX_COPIES = 20;
+const MAX_SPELLED = 10_000;
+
+/**
+ * Whether these texts, made for every record or group, could take far more than what they are made of: one that the request
+ * spells out again and again, or one of the record two hundred times over. A driver puts an answer of them together in this
+ * process before anything here can count it, so a store isn't asked for them: computed here, they are counted one by one.
+ */
+export function swells(texts: readonly ValueNode[]): boolean {
+  const total = (of: (node: ValueNode) => number) => texts.reduce((sum, node) => sum + of(node), 0);
+  return total(spelledOut) > MAX_SPELLED || total(textGrowth) > MAX_COPIES;
+}
+
+/** The length of what the expression itself spells out of the text `node` gives. */
+function spelledOut(node: ValueNode): number {
+  switch (node.type) {
+    case "lit":
+      return typeof node.value === "string" ? node.value.length : 0;
+    case "concat":
+      return node.operands.reduce((sum, operand) => sum + spelledOut(operand), 0);
+    case "coalesce":
+      return node.operands.reduce((most, operand) => Math.max(most, spelledOut(operand)), 0);
+    case "cond":
+      return Math.max(spelledOut(node.then), spelledOut(node.otherwise));
+    case "switch":
+      return node.branches.reduce((most, branch) => Math.max(most, spelledOut(branch.then)), spelledOut(node.otherwise));
+    case "datestring":
+      return node.format.length;
+    case "fn":
+      return spelledOut(node.operand) + (node.fn === "replaceAll" ? String(node.args?.[1] ?? "").length : 0);
+    default:
+      return 0;
+  }
+}
+
   let before = 1;
   let made = single;
   const longest = () => made.reduce((most, text) => Math.max(most, text.length), 1);
