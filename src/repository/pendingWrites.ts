@@ -194,15 +194,15 @@ export class PendingWrites {
     batch.retried = this.failures;
     this.current = new Batch(this);
     this.waiting.add(batch);
+    this.store.waiting.add(batch);
     return batch;
   }
 
   /**
-   * What is queued here goes with another's batch (`StoreQueue.carry`), if there is anything. Where that takes all that is on
-   * the queue (`whole`), the next `persist()` here waits for that flush, and fails if it did: with nothing left to store, it
-   * would say that it had stored it.
+   * What is queued here goes with another's batch (`StoreQueue.carry`), if there is anything. `isTold`: the next `persist()`
+   * here waits for that flush, and fails if it did: with nothing left to store, it would say that it had stored it.
    */
-  handOver(whole: boolean): Batch | undefined {
+  handOver(isTold: boolean): Batch | undefined {
     const part = this.current;
     if (part.isEmpty) return undefined; // stored since (`confirm`)
     this.current = new Batch(this);
@@ -211,7 +211,7 @@ export class PendingWrites {
     for (const [instance, write] of part.held) this.current.held.set(instance, write);
     part.held.clear();
     this.waiting.add(part);
-    if (!whole) return part;
+    if (!isTold) return part;
     part.retried = this.failures;
     const outcome = new Promise<{ reason: unknown } | undefined>((resolve) => (part.tell = resolve));
     // In its turn among the flushes here: a `persist()` called before this isn't the one to be told.

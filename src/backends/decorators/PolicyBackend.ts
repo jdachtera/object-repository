@@ -28,6 +28,8 @@ import { applyPatch } from "../../repository/patch.ts";
 import { applyDerived, compactName, derivedFields, isDerivedName, wordListName, type DerivedField } from "../../repository/derived.ts";
 import { registeredIndexes } from "../util/registeredIndexes.ts";
 import { unchanged } from "../util/unchanged.ts";
+import { forgetFlush, keepingFlush } from "../util/keptFlush.ts";
+import { StoreQueue, keepsQueue, passOn as passFlushOn } from "../../repository/storeQueue.ts";
 import { authoritative, substituteNode } from "../../repository/mirror.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
 import type { ExpressionNode, QueryPlan } from "../../core/QueryPlan.ts";
@@ -132,6 +134,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     private readonly policy: AccessPolicy
   ) {
     this.capabilities = inner.capabilities;
+    keepsQueue(this);
     // A patch in the store, policed — only where the store can patch at all; else the Repository reads
     // and writes it back through `save`, as before.
     if (isMultiPatching(inner)) {
@@ -493,8 +496,31 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
    */
   async persist(ctx: Context): Promise<PersistResult> {
     const pending = this.taken();
-    const stored = await this.authorizeExisting(pending); // refused: the whole batch is dropped, none of it reaches the store
+    const { isAlone } = StoreQueue.of(this);
     const removals = new Map<string, { ctx: Context; row?: JsonObject }>();
+    let result: PersistResult;
+    try {
+      const stored = await this.authorizeExisting(pending); // refused: the whole batch is dropped, none of it reaches the store
+      result = await passFlushOn(this.inner, isAlone, () => this.forward(pending, stored, removals), ctx);
+    } catch (error) {
+      if (!forgetFlush(error)) throw error;
+      // The store couldn't be opened: the next persist writes them (`keptFlush.ts`).
+      this.pending = [...pending, ...this.pending];
+      const batch = new Set(pending);
+      throw keepingFlush(error, () => void (this.pending = this.pending.filter((change) => !batch.has(change))));
+    } finally {
+      for (const [key, removal] of removals) if (this.removing.get(key) === removal) this.removing.delete(key);
+    }
+    // The saves were written with their hidden values put back: hand the caller what it may see.
+    const strip = (change: PersistedChange): PersistedChange => {
+      const hidden = this.hidden(change.model, ctx);
+      return hidden ? { ...change, record: this.strip(change.record, hidden) } : change;
+    };
+    return { saved: result.saved.map(strip), removed: result.removed.map(strip) };
+  }
+
+  /** Queue these writes, authorized against the `stored` rows, on the store. */
+  private forward(pending: readonly PendingWrite[], stored: Map<string, JsonObject>, removals: Map<string, { ctx: Context; row?: JsonObject }>): void {
     for (const change of pending) {
       if (change.kind === "save") {
         const record = this.keepHidden(change, stored);
@@ -505,23 +531,12 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
       } else {
         const key = `${change.model}\0${String(change.record.uuid)}`;
         // (What is saved of the record beside it is written first, and stays if the removal's condition isn't met.)
-        removals.set(key, { ctx: change.ctx, row: stored.get(key) });
+        const removal = { ctx: change.ctx, row: stored.get(key) };
+        removals.set(key, removal);
+        this.removing.set(key, removal);
         this.inner.remove(change.model, change.record, change.ctx, change.where, change.unmet);
       }
     }
-    for (const [key, removal] of removals) this.removing.set(key, removal);
-    let result: PersistResult;
-    try {
-      result = await this.inner.persist(ctx);
-    } finally {
-      for (const [key, removal] of removals) if (this.removing.get(key) === removal) this.removing.delete(key);
-    }
-    // The saves were written with their hidden values put back: hand the caller what it may see.
-    const strip = (change: PersistedChange): PersistedChange => {
-      const hidden = this.hidden(change.model, ctx);
-      return hidden ? { ...change, record: this.strip(change.record, hidden) } : change;
-    };
-    return { saved: result.saved.map(strip), removed: result.removed.map(strip) };
   }
 
   /**

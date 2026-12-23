@@ -57,6 +57,8 @@ export class Batch {
    * queued to. Else it is what is on the queue, all of it, and grows until it is flushed.
    */
   isApart = false;
+  /** Whether it was taken off the queue with all that others had there (`StoreQueue.claim`), and isn't one caller's alone. */
+  isShared = false;
   queue?: PendingQueue;
   /** What its flush comes to, once begun: for every `persist()` that waits for this batch. */
   outcome?: Promise<PersistResult>;

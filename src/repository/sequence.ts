@@ -13,6 +13,7 @@ import { RESERVED_MODEL_PREFIX, isSchemaAware, isUpserting } from "../core/Backe
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import type { Context } from "../core/types.ts";
 import { patchReturning } from "./returning.ts";
+import { flushAlone } from "./storeQueue.ts";
 
 /** The reserved model holding every sequence's last number, one row per sequence (uuid = its name). */
 export const SEQUENCE_MODEL = `${RESERVED_MODEL_PREFIX}sequences`;
@@ -100,16 +101,7 @@ export class Sequence {
   private async create(): Promise<void> {
     const record = { uuid: this.name, value: this.start - this.step };
     if (this.backend.capabilities.insertOnly) {
-      // Only this write: what other callers queued and haven't persisted stays queued (`takePending`).
-      const others = this.backend.takePending?.();
-      let flushing: Promise<unknown>;
-      try {
-        this.backend.save(SEQUENCE_MODEL, record, this.ctx, undefined, "ignore");
-        flushing = this.backend.persist(this.ctx);
-      } finally {
-        if (others !== undefined) this.backend.restorePending?.(others);
-      }
-      await flushing;
+      await flushAlone(this.backend, () => this.backend.save(SEQUENCE_MODEL, record, this.ctx, undefined, "ignore"), this.ctx);
       return;
     }
     if (isUpserting(this.backend)) {

@@ -1,5 +1,5 @@
 /**
- * A server's own code and its clients write through one backend. What the server has queued and not persisted yet is no
+ * A server's own code and its clients write to one store. What the server has queued and not persisted yet is no
  * part of a client's request: not stored with it, not dropped with one that is refused, and not told of in the answer.
  */
 import { describe, expect, it } from "vitest";
@@ -7,6 +7,7 @@ import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { integer, text } from "../properties/factories.js";
 import { eq } from "../expressions/builders.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { observe } from "../backends/decorators/ObservabilityBackend.js";
 import { PolicyBackend } from "../backends/decorators/PolicyBackend.js";
 import { UniqueConstraintError } from "../backends/util/unique.js";
 import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
@@ -33,17 +34,24 @@ const define = (backend: Backend) => {
   return { orm, items: orm.define({ name: "Item", properties: { key: text({ unique: true }), n: integer() } }) };
 };
 
-const layers: Record<string, (store: Backend) => Backend> = {
-  "a store": (store) => store,
-  "a PolicyBackend": (store) => new PolicyBackend(store, {})
+/** What the clients are served through, over what, and whether the server's own code goes by that too. */
+const policy = (store: Backend) => new PolicyBackend(store, {});
+const layers: Record<string, { over: (store: Backend) => Backend; beneath?: boolean }> = {
+  "a store": { over: (store) => store },
+  "a PolicyBackend": { over: policy },
+  "a store, whose clients are served through a PolicyBackend": { over: policy, beneath: true },
+  "a store, whose clients are served through several layers": {
+    over: (store) => observe(policy(observe(policy(store)))),
+    beneath: true
+  }
 };
 
-for (const [name, over] of Object.entries(layers)) {
+for (const [name, { over, beneath }] of Object.entries(layers)) {
   describe(`what a server has queued on ${name} while a client writes`, () => {
     const open = async () => {
       const store = new Distant();
       const backend = over(store);
-      const { orm, items } = define(backend);
+      const { orm, items } = define(beneath ? store : backend);
       await items.save(items.createInstance({ uuid: "0", key: "taken", n: 0 })).persist();
       const answers: unknown[] = [];
       const adapter = new BackendAdapter({ backend, models: orm });
@@ -65,7 +73,10 @@ for (const [name, over] of Object.entries(layers)) {
       const { items, client, answers, stored, save } = await open();
       save("mine");
       const refused = client.save(client.createInstance({ uuid: "c", key: "taken", n: 0 })).persist();
+      refused.catch(() => {}); // (asked for below)
+      const { instance } = await client.create({ uuid: "e", key: "their first", n: 0 });
       await expect(refused).rejects.toBeInstanceOf(UniqueConstraintError);
+      await client.remove(instance).persist();
       await client.save(client.createInstance({ uuid: "d", key: "theirs", n: 0 })).persist();
       expect(await stored()).toEqual(["taken", "theirs"]);
       expect(JSON.stringify(answers)).not.toContain("mine");

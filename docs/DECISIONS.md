@@ -72,14 +72,24 @@ An `upsert()` and a `removeWhere()` read the records only after that, so they fi
   `create(b)` that is refused stores `a`: use `queueCreate` for two records that only make sense together. A backend
   from before `takePending` can't set writes apart: calls that meet there may share a flush, and are all told of it.
 - Two managers over one backend object meet on its queue, and a `persist()` of either stores what both have queued. If it
-  is refused, the other manager's next `persist()` is refused too, with the same error. A server's `BackendAdapter` stores a
-  client's writes by themselves, so what the server's own code has queued doesn't go down with them.
+  is refused, the other manager's next `persist()` is refused too, with the same error. So it is with a manager over a
+  `PolicyBackend` or a `SyncBackend` and one over the store beneath: a `persist()` of the first takes along what the second
+  has queued, not the other way round.
+- What is stored by itself is so on the store beneath as well: a `create()`, a transaction, and a client's request to a
+  `BackendAdapter`. What a server's own code has queued, on the same backend or on the store beneath the clients' policy,
+  isn't stored with a client's writes, doesn't go down with them and isn't told of in the answer.
+- What a hook (`HooksBackend`, or `beforeCommit` of a `BackendSyncTarget`) queues, with whichever manager, stands or falls with
+  the write it runs for, and a `persist()` it calls tells what became of that. A `create()` or another write that is
+  stored at once, made in a hook, comes after it. Where a `save()` queues several records that belong together, a hook's
+  `persist()` stores all of them.
 - In a transaction, a `persist()` the callback doesn't wait for is part of it. A refusal the callback catches doesn't make
   the rest look stored: on MySQL what was refused is taken back whole and the transaction can go on, on Postgres it
   has ended and `transaction()` rejects with that error, and so it does where the writes are only made at the end.
 - A flush a store couldn't begin (IndexedDB, while another tab holds up its upgrade) fails too. What a `persist()` was
   to store is then queued for the next one, whose consequences for other records are worked out again; a write that is
-  stored at once is forgotten with its error, so that making it again doesn't make it twice.
+  stored at once is forgotten with its error, so that making it again doesn't make it twice. The calls that wait behind such
+  a flush fail with it, and what they were to store is queued again too, in the order it was saved: stored at once, it would be
+  written over by the earlier writes later.
 
 ## 3. Caches over a shared database
 
