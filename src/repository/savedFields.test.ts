@@ -78,6 +78,54 @@ describe("a patch() between a save() and the flush of it", () => {
   });
 });
 
+describe("a patch() of a record whose save waits", () => {
+  onEveryEngine(engines, "leaves the instance that is saved the record's one", async (backend) => {
+    const { items } = await open(alone(backend));
+    const others = (await open(backend)).items;
+    const values = { tag: "one", n: 5, price: "1.0", place: "p", info: { a: 1 } };
+    for (const [i, returning] of [false, true].entries()) {
+      const [uuid, taken] = [`new${i}`, `taken${i}`];
+      const item = items.createInstance({ ...values, uuid, shelf: i });
+      items.save(item);
+      const patch = (id: string) => (returning ? items.patch(id, { n: inc(1) }, { returning }) : items.patch(id, { n: inc(1) }));
+      expect(await patch(uuid)).toBeNull(); // it isn't stored yet
+      expect(await items.get(uuid)).toBe(item); // (told that there is none, an application would make it again, and store that)
+      // Nor may it be another's record by then.
+      const own = items.createInstance({ ...values, uuid: taken, shelf: 10 + i });
+      items.save(own);
+      await others.create({ ...values, uuid: taken, n: 1, shelf: 20 + i });
+      expect(await patch(taken)).not.toBeNull();
+      expect(await items.get(taken)).toBe(own);
+      await items.persist();
+      expect([(await stored(backend, uuid))![1], (await stored(backend, taken))![1]]).toEqual([5, 5]);
+    }
+    return null;
+  });
+
+  onEveryEngine(engines, "in a transaction brings it up to what is patched", async (backend) => {
+    const { orm, items } = await open(backend);
+    const values = { tag: "one", n: 0, price: "1.0", place: "p", info: { a: 1 } };
+    await items.create({ ...values, uuid: "old", shelf: 0 });
+    for (const [i, uuid] of ["old", "new"].entries()) {
+      await orm.transaction(async (tx) => {
+        const mine = tx.repository<typeof items>("sfi_item");
+        const item = (await mine.get(uuid)) ?? mine.createInstance({ ...values, uuid, shelf: i });
+        item.n = 5;
+        await mine.save(item).persist();
+        item.tag = "edit";
+        await mine.patch(uuid, { n: inc(1) });
+        expect((await mine.patch(uuid, { n: inc(1) }, { returning: true }))!.after.n).toBe(7);
+        await mine.patchWhere(eq("uuid", uuid), { n: inc(1) });
+        expect([item.n, item.tag, (await mine.get(uuid)) === item]).toEqual([8, "edit", true]);
+        await mine.save(item).persist(); // the edit alone
+      });
+      expect((await stored(backend, uuid))!.slice(0, 2)).toEqual(["edit", 8]);
+      expect((await items.get(uuid))!.n).toBe(8);
+    }
+    return null;
+  });
+});
+
 describe("a patch() while a save of the record is on its way", () => {
   onEveryEngine(engines, "stays for everybody who holds the record, whoever saves it, in a transaction too", async (backend) => {
     const { orm, items } = await open(backend);
