@@ -400,6 +400,52 @@ describe("what is served after an inner transaction was taken back", () => {
   }
 });
 
+describe("an instance held in the outer transaction", () => {
+  on("takes what one inside patches, also in a field saved before, and keeps an edit that isn't saved", async (backend) => {
+    const { orm } = await boot(backend);
+    await orm.transaction(async (tx) => {
+      const own = mine(tx);
+      const [a, b] = [(await own.get("a"))!, (await own.get("b"))!];
+      a.m = 7;
+      await own.save(a).persist();
+      b.m = 5;
+      await orm.transaction(async (inner) => {
+        await mine(inner).patch("a", { m: inc(1) });
+        expect(await own.patch("a", { n: inc(1) })).toMatchObject({ n: 2, m: 8 });
+        await mine(inner).patchWhere(eq("name", "a"), { m: inc(1) });
+        expect(await own.patch("a", { n: inc(1) })).toMatchObject({ n: 3, m: 9 });
+        expect(await mine(inner).get("a")).toMatchObject({ n: 3, m: 9 });
+        await mine(inner).patch("b", { n: 20, m: 20 });
+      });
+      expect(await own.patch("a", { n: inc(1) })).toMatchObject({ n: 4, m: 9 });
+      expect([a.n, a.m, await own.get("a") === a]).toEqual([4, 9, true]);
+      expect([b.n, b.m, await own.get("b") === b]).toEqual([20, 5, true]);
+      a.n = 10;
+      own.save(a);
+    });
+    const { items } = define(backend);
+    expect([await items.get("a"), await items.get("b")]).toMatchObject([{ n: 10, m: 9 }, { n: 20, m: 20 }]);
+  });
+
+  on("isn't served once the record is removed, by whichever of them", async (backend) => {
+    const { orm, stored } = await boot(backend);
+    await orm.transaction(async (tx) => {
+      const own = mine(tx);
+      await own.getMany(["a", "b"]);
+      await own.create({ uuid: "c", name: "c", n: 1 });
+      await orm.transaction(async (inner) => {
+        await mine(inner).getMany(["a", "b", "c"]);
+        await mine(inner).removeWhere(inList("uuid", ["a", "c"]));
+        await own.removeWhere(eq("uuid", "b"));
+        expect([...await mine(inner).getMany(["a", "b", "c"]), ...await own.getMany(["a", "b", "c"])]).toEqual([]);
+        expect([await mine(inner).get("b"), await own.get("a"), await own.get("c")]).toEqual([null, null, null]);
+      });
+      expect([await own.get("a"), await own.get("b"), await own.get("c")]).toEqual([null, null, null]);
+    });
+    expect(await stored()).toBe("");
+  });
+});
+
 describe("what the patches of an inner transaction went by", () => {
   const batching = [...every.filter(({ name }) => !/Postgres|MySQL/.test(name)), ...layered.filter(({ name }) => name !== "an observer over Postgres")];
   on("is held to at the outermost commit, unless it was taken back; and it is the outermost that is run again", async (backend) => {

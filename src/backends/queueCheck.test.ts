@@ -6,6 +6,9 @@ import { describe, expect, it } from "vitest";
 import { onEveryEngine, useEngines, withD1, withReplicaSet } from "../testing/engines.testutil.js";
 import { FakeD1 } from "../testing/fakeD1.testutil.js";
 import { D1Backend } from "./sqlite/D1Backend.js";
+import { InMemoryBackend } from "./memory/InMemoryBackend.js";
+import { SyncBackend } from "../sync/SyncBackend.js";
+import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
 import { isChecking, isSchemaAware, type Backend, type FieldSpec, type IndexSpec, type MultiPatchingBackend } from "../core/Backend.js";
 import type { QueryPlan } from "../core/QueryPlan.js";
 import { eq } from "../expressions/index.js";
@@ -93,6 +96,43 @@ onEveryEngine(engines, "a new record takes the unique value that a checked one g
   await backend.persist(ctx);
   return rows();
 }, 120_000, { "Postgres (pg-mem)": "pg-mem writes the rows of one statement in an order of its own" });
+
+it("a replica shows a check the record as a reader sees it, and looks before it stamps what is written", async () => {
+  for (const fieldLevel of [false, true]) {
+    const local = new InMemoryBackend();
+    const backend = new SyncBackend({ local, remote: new InMemorySyncTarget(), fieldLevel });
+    const { put, look, seen, rows } = await open(backend);
+    backend.remove(model, { uuid: "b" }, ctx);
+    await backend.persist(ctx);
+    const record = { uuid: "a", n: 1, name: "name of a", tags: ["old"] };
+    look("b"); // a tombstone in the local store
+    look("a", (stored) => {
+      expect(stored).toMatchObject({ n: 0, name: "name of a" });
+      record.tags = ["brought up to date"];
+    });
+    backend.save(model, record, ctx);
+    await backend.persist(ctx);
+    // (Once in the replica's own step, once by the store as it writes.)
+    expect(seen).toEqual([["b", null], ["a", 0], ["b", null], ["a", 0]]);
+    expect((await backend.query(ALL, ctx))[0]).toMatchObject({ n: 1, tags: ["brought up to date"] });
+    const stored = await rows();
+    put("c", 5);
+    look("c", () => {
+      throw new Error("no");
+    });
+    await expect(backend.persist(ctx)).rejects.toThrow("no");
+    look("c", () => {
+      throw new Error("dropped");
+    });
+    backend.discardPending();
+    look("c");
+    const taken = backend.takePending();
+    await backend.persist(ctx);
+    backend.restorePending(taken);
+    await backend.persist(ctx);
+    expect(await rows()).toEqual(stored);
+  }
+});
 
 /** The stores that take no lock: a write lands between the check and the persist's own. */
 describe("where another client writes just after the check", () => {

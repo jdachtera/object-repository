@@ -56,8 +56,6 @@ export class PendingWrites {
   private readonly transactions = new Set<PendingWrites>();
   /** Puts back what a transaction has changed here ahead of its commit; run if its writes are dropped. */
   private undo: Array<() => void> = [];
-  /** Of a transaction inside another: the identity maps of those around it that are used in it, which `undo` puts back whole. */
-  readonly guests: Set<InstanceHolder> = new Set();
   /** The flushes of this queue that haven't settled (`exclusive`), and what settles, whatever they come to, once the last has. */
   private readonly flushes = new Set<Promise<unknown>>();
   private tail: Promise<unknown> = Promise.resolve();
@@ -164,6 +162,15 @@ export class PendingWrites {
   has(holder: InstanceHolder, uuid: Uuid): boolean {
     if (this.unstored().some((writes) => writes.get(holder)?.has(uuid) && !writes.get(holder)!.get(uuid)?.isStored)) return true;
     return this.outer?.has(holder, uuid) ?? false;
+  }
+
+  /** In a transaction: the last save of `uuid` that was made with `holder` in it, or in one around it. */
+  savedBy(holder: InstanceHolder, uuid: Uuid): QueuedWrite | undefined {
+    for (const writes of this.unstored().reverse()) {
+      const write = writes.get(holder)?.get(uuid);
+      if (write) return write;
+    }
+    return this.outer?.savedBy(holder, uuid);
   }
 
   /** Whether a flush under way carries a write of `holder` to `uuid`. */

@@ -21,6 +21,9 @@ export interface ActiveTransaction {
   /** Those of its scope, by model. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   repositories: ReadonlyMap<string, Repository<any>>;
+  /** Those of the scopes around it that are used in it (`Repository.nested`). */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  guests?: Set<Repository<any>>;
   /** Of one inside another of the same manager: that one, which it is a part of. */
   parent?: ActiveTransaction;
   /** What the code that began it runs inside of itself, whichever manager's that is (one that was still open). */

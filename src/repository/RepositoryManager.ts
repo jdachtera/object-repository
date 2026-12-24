@@ -398,6 +398,16 @@ export class RepositoryManager {
   }
 
   /**
+   * A sequence: numbers handed out once each, across every process on this store — the portable
+   * AUTO_INCREMENT. `await orm.sequence("posts").next()` takes the next one; `reserve(n)` a block.
+   * Not transactional, like a database sequence: a number taken inside a transaction that rolls back is
+   * not given back (see `Sequence`).
+   */
+  sequence(name: string, options?: SequenceOptions): Sequence {
+    return new Sequence(this.backend, this.ctx, name, options);
+  }
+
+  /**
    * Run `fn` as one atomic unit and commit everything it wrote, or roll back on error.
    *
    *   await orm.transaction(async () => { accounts.save(from); accounts.save(to); });
@@ -424,6 +434,15 @@ export class RepositoryManager {
    * (On Mongo that flush is a multi-document transaction on a replica set, and its writes are undone on
    * failure elsewhere — see `MongoBackend.persist`.)
    *
+   * What a write-batching transaction's `patch`/`patchWhere`/`upsert` went by is **held** to the commit: that the record is there, the
+   * fields a guard or filter names and those an operation or expression computes from, and the whole record with `returning`. Where
+   * another writer has changed any of it since, nothing is stored and `transaction()` rejects with a `TransactionConflictError`: run it
+   * again, or have `retries` do it (`TransactionOptions`). So a guard decides, and no increment is lost, as in a database's transaction,
+   * where the row stays locked. What `get()` and queries read isn't held on any store (Postgres and MySQL run it at their default
+   * isolation level), nor what a save of an instance goes over: put what matters into a guard. The store looks at the records in the
+   * flush itself; a backend without `queueCheck` (`RemoteBackend`, one of somebody's own) has them read again just before it, which
+   * leaves a gap of moments.
+   *
    * If `fn` throws, nothing it wrote is stored: the DB transaction rolls back, or the unit of work is
    * dropped. Instances you mutated in memory are not reverted (re-fetch after a failure). Once it
    * commits, the outer repositories' cached instances take the committed values (except fields edited
@@ -436,24 +455,21 @@ export class RepositoryManager {
    * transaction `patch`/`patchWhere`/`upsert`/`create` on them are refused: use the `tx` repositories for
    * those. Code outside `fn` is untouched: a concurrent request's writes are neither committed nor
    * discarded with the transaction, and its `patch()`/`upsert()` run as usual.
+   *
+   * Called in the callback of a transaction of the same manager, it is a **part of that one**: it sees what that has written, and what
+   * it writes is stored when the outermost commits. If its `fn` throws, only that is taken back, and the outer one may catch the error
+   * and go on (on Postgres and MySQL it is a savepoint). Several begun at once run one after the other, and there the outer one's own
+   * writes wait for them meanwhile: an inner one that waits for such a write in turn never ends. Another manager's is independent.
+   *
    * Where the runtime has no `AsyncLocalStorage` (a browser), the transaction can't tell its own code
    * from a concurrent caller's, and falls back to covering the whole manager while it is open: outer
    * writes go to the backend's shared queue and commit with the transaction, a throw discards that
-   * queue, and every outer `patch()`/`upsert()`/`create()` is refused meanwhile.
+   * queue, and every outer `patch()`/`upsert()`/`create()` is refused meanwhile. Nor can it tell that a
+   * transaction begins inside another: `orm.transaction` is one of its own there, and `tx.transaction` a part of `tx`.
    *
    * A batching backend must be able to drop its queue (`Backend.discardPending`), or the rolled-back
    * writes would be committed by the next `persist()`; a backend without it is refused.
    */
-  /**
-   * A sequence: numbers handed out once each, across every process on this store — the portable
-   * AUTO_INCREMENT. `await orm.sequence("posts").next()` takes the next one; `reserve(n)` a block.
-   * Not transactional, like a database sequence: a number taken inside a transaction that rolls back is
-   * not given back (see `Sequence`).
-   */
-  sequence(name: string, options?: SequenceOptions): Sequence {
-    return new Sequence(this.backend, this.ctx, name, options);
-  }
-
   async transaction<T>(fn: (tx: TransactionScope) => Promise<T>, options: TransactionOptions = {}): Promise<T> {
     if (this.txState.migrating) throw new Error(`transaction() while ${this.txState.migrating} is running on the same store. Wait for it to finish.`);
     let outer = txContext.current(this.txState);
@@ -582,10 +598,11 @@ export class RepositoryManager {
       try {
         if (outer.unit) {
           const { result, active } = await this.inUnit(outer.pending, fn, outer);
-          const written = active.unit!.ownRows();
+          const followers = [...outer.repositories.values(), ...(outer.guests ?? [])];
+          const written = followers.map((repository) => active.unit!.rowsInside(outer.unit!, repository.modelName));
           active.unit!.finish();
           outer.pending.adopt(active.pending);
-          for (const [name, rows] of written) outer.repositories.get(name)?.takeOver(rows);
+          followers.forEach((repository, i) => repository.takeOver(written[i]!, outer));
           return result;
         }
         const { result, pending } = await outer.turns!.inside(() => this.inDatabase(outer.backend, outer.pending, fn, outer));

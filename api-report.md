@@ -459,6 +459,7 @@ class QueryCache<T>
   mayHaveForgotten(uuid: string) => boolean
   putBackBaseline(uuid: string, baseline: JsonObject) => void
   editBaselines(edit: (record: JsonObject) => void) => void
+  keep() => () => void
   baselineUuids() => string[]
   clearBaselines() => void
   deleteBaseline(uuid: string) => void
@@ -599,7 +600,7 @@ class RemovalConditionError
   static prepareStackTrace: (err: Error, stackTraces: CallSite[]) => any
   static stackTraceLimit: number
 class Repository<P extends PropertyMap>
-  new<P extends PropertyMap>(modelName: string, properties: P, backend: Backend<JsonObject>, ctx: Context, resolve: RelationResolver, timestamps?: TimestampFields | null, softDelete?: SoftDeleteConfig | null, generateId?: () => string, txGuard?: { state: TransactionState; scoped: boolean; pending?: PendingWrites | undefined; } | undefined, windows?: WindowState | null, readThrough?: boolean, indexes?: readonly IndexSpec[]) => Repository<P>
+  new<P extends PropertyMap>(modelName: string, properties: P, backend: Backend<JsonObject>, ctx: Context, resolve: RelationResolver, timestamps?: TimestampFields | null, softDelete?: SoftDeleteConfig | null, generateId?: () => string, txGuard?: { state: TransactionState; scoped: boolean; pending?: PendingWrites | undefined; active?: ActiveTransaction | undefined; } | undefined, windows?: WindowState | null, readThrough?: boolean, indexes?: readonly IndexSpec[]) => Repository<P>
   readonly modelName: string
   readonly properties: P
   readonly indexes: readonly IndexSpec[]
@@ -647,6 +648,7 @@ class Repository<P extends PropertyMap>
   reloadBaselines() => Promise<void>
   windowsChanged() => void
   settleRemovals() => Promise<void>
+  takeOver(written: ReadonlyMap<string, HeldRecord | null>, active: ActiveTransaction) => void
 class RepositoryManager
   new(options?: RepositoryManagerOptions) => RepositoryManager
   ready() => Promise<void>
@@ -655,7 +657,7 @@ class RepositoryManager
   define<P extends PropertyMap, C extends string = "createdAt", U extends string = "updatedAt">(config: DefineConfig<P> & { timestamps: TimestampsOption<C, U>; }) => Repository<WithInjected<P, TimestampProperties<C, U>>>
   define<P extends PropertyMap>(config: DefineConfig<P>) => Repository<P>
   sequence(name: string, options?: SequenceOptions | undefined) => Sequence
-  transaction<T>(fn: (tx: TransactionScope) => Promise<T>) => Promise<T>
+  transaction<T>(fn: (tx: TransactionScope) => Promise<T>, options?: TransactionOptions) => Promise<T>
   dispose() => void
   raw<R extends Record<string, unknown> = Record<string, unknown>>(query: unknown, ctx?: Context | undefined) => Promise<R[]>
   migrate(migrations: Migration[], options?: MigrateOptions) => Promise<MigrationReport>
@@ -863,8 +865,23 @@ interface TextSearchingBackend
   readonly textMatchesAny?: boolean | undefined
   textSearch(plan: QueryPlan, index: string, query: string, ctx: Context, options?: TextSearchOptions | undefined) => Promise<{ row: JsonObject; score: number; }[] | null>
 type TimestampProperties<C extends string = "createdAt", U extends string = "updatedAt"> = { [K in (string extends C ? never : C) | (string extends U ? never : U)]: ScalarProperty<Date, number>; }
+class TransactionConflictError
+  new(model: string, uuid: string) => TransactionConflictError
+  readonly model: string
+  readonly uuid: string
+  readonly code: string
+  name: string
+  message: string
+  stack?: string | undefined
+  cause?: unknown
+  static captureStackTrace: (targetObject: object, constructorOpt?: Function | undefined) => void
+  static prepareStackTrace: (err: Error, stackTraces: CallSite[]) => any
+  static stackTraceLimit: number
+interface TransactionOptions
+  retries?: number | undefined
 interface TransactionScope
   repository<R extends Repository<any> = Repository<any>>(model: string) => R
+  transaction<T>(fn: (tx: TransactionScope) => Promise<T>) => Promise<T>
 interface TransactionalBackend
   transaction<T>(fn: (tx: Backend<JsonObject>) => Promise<T>, ctx: Context) => Promise<T>
 interface Transport
@@ -1446,6 +1463,7 @@ interface SqlExecutor
   queue?: ((sql: string, params: unknown[]) => Promise<Record<string, unknown>[]>) | undefined
   runWith?: ((settings: Readonly<Record<string, string>>, sql: string, params: unknown[]) => Promise<Record<string, unknown>[]>) | undefined
   transactionOpen?: (() => Promise<boolean>) | undefined
+  savepoint?: (<T>(fn: (tx: SqlExecutor) => Promise<T>, name: string) => Promise<T>) | undefined
 interface SqlRawQuery
   sql: string
   params?: unknown[] | undefined
@@ -2140,6 +2158,7 @@ class SyncBackend
   readonly textMatchesAny?: boolean | undefined
   readonly vectorSearch?: ((plan: QueryPlan, search: VectorSearch, ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>) | undefined
   readonly hiddenFields?: ((model: string, ctx: Context) => ReadonlySet<string> | null) | undefined
+  readonly queueCheck?: ((model: string, uuid: string, check: (stored: JsonObject | undefined) => void, ctx: Context) => void) | undefined
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[] | undefined) => void | Promise<void>
   migrationTarget() => Backend<JsonObject>
   migrationApplied(ops: MigrationOp[], ctx: Context) => Promise<void>
@@ -2964,6 +2983,7 @@ class QueryCache<T>
   mayHaveForgotten(uuid: string) => boolean
   putBackBaseline(uuid: string, baseline: JsonObject) => void
   editBaselines(edit: (record: JsonObject) => void) => void
+  keep() => () => void
   baselineUuids() => string[]
   clearBaselines() => void
   deleteBaseline(uuid: string) => void
@@ -3104,7 +3124,7 @@ class RemovalConditionError
   static prepareStackTrace: (err: Error, stackTraces: CallSite[]) => any
   static stackTraceLimit: number
 class Repository<P extends PropertyMap>
-  new<P extends PropertyMap>(modelName: string, properties: P, backend: Backend<JsonObject>, ctx: Context, resolve: RelationResolver, timestamps?: TimestampFields | null, softDelete?: SoftDeleteConfig | null, generateId?: () => string, txGuard?: { state: TransactionState; scoped: boolean; pending?: PendingWrites | undefined; } | undefined, windows?: WindowState | null, readThrough?: boolean, indexes?: readonly IndexSpec[]) => Repository<P>
+  new<P extends PropertyMap>(modelName: string, properties: P, backend: Backend<JsonObject>, ctx: Context, resolve: RelationResolver, timestamps?: TimestampFields | null, softDelete?: SoftDeleteConfig | null, generateId?: () => string, txGuard?: { state: TransactionState; scoped: boolean; pending?: PendingWrites | undefined; active?: ActiveTransaction | undefined; } | undefined, windows?: WindowState | null, readThrough?: boolean, indexes?: readonly IndexSpec[]) => Repository<P>
   readonly modelName: string
   readonly properties: P
   readonly indexes: readonly IndexSpec[]
@@ -3152,6 +3172,7 @@ class Repository<P extends PropertyMap>
   reloadBaselines() => Promise<void>
   windowsChanged() => void
   settleRemovals() => Promise<void>
+  takeOver(written: ReadonlyMap<string, HeldRecord | null>, active: ActiveTransaction) => void
 class RepositoryManager
   new(options?: RepositoryManagerOptions) => RepositoryManager
   ready() => Promise<void>
@@ -3160,7 +3181,7 @@ class RepositoryManager
   define<P extends PropertyMap, C extends string = "createdAt", U extends string = "updatedAt">(config: DefineConfig<P> & { timestamps: TimestampsOption<C, U>; }) => Repository<WithInjected<P, TimestampProperties<C, U>>>
   define<P extends PropertyMap>(config: DefineConfig<P>) => Repository<P>
   sequence(name: string, options?: SequenceOptions | undefined) => Sequence
-  transaction<T>(fn: (tx: TransactionScope) => Promise<T>) => Promise<T>
+  transaction<T>(fn: (tx: TransactionScope) => Promise<T>, options?: TransactionOptions) => Promise<T>
   dispose() => void
   raw<R extends Record<string, unknown> = Record<string, unknown>>(query: unknown, ctx?: Context | undefined) => Promise<R[]>
   migrate(migrations: Migration[], options?: MigrateOptions) => Promise<MigrationReport>
@@ -3418,8 +3439,23 @@ interface TextSearchingBackend
   readonly textMatchesAny?: boolean | undefined
   textSearch(plan: QueryPlan, index: string, query: string, ctx: Context, options?: TextSearchOptions | undefined) => Promise<{ row: JsonObject; score: number; }[] | null>
 type TimestampProperties<C extends string = "createdAt", U extends string = "updatedAt"> = { [K in (string extends C ? never : C) | (string extends U ? never : U)]: ScalarProperty<Date, number>; }
+class TransactionConflictError
+  new(model: string, uuid: string) => TransactionConflictError
+  readonly model: string
+  readonly uuid: string
+  readonly code: string
+  name: string
+  message: string
+  stack?: string | undefined
+  cause?: unknown
+  static captureStackTrace: (targetObject: object, constructorOpt?: Function | undefined) => void
+  static prepareStackTrace: (err: Error, stackTraces: CallSite[]) => any
+  static stackTraceLimit: number
+interface TransactionOptions
+  retries?: number | undefined
 interface TransactionScope
   repository<R extends Repository<any> = Repository<any>>(model: string) => R
+  transaction<T>(fn: (tx: TransactionScope) => Promise<T>) => Promise<T>
 interface TransactionalBackend
   transaction<T>(fn: (tx: Backend<JsonObject>) => Promise<T>, ctx: Context) => Promise<T>
 interface Transport

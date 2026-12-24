@@ -164,11 +164,13 @@ export class UnitOfWork {
     return last;
   }
 
-  /** What was written of the records of `model` here, inside the outer transaction. */
-  ownRows(): Map<string, Map<string, HeldRecord | null>> {
-    const models = new Set(this.held.map((write) => write.model));
-    const own = new Set(this.held.filter((write) => write.kind !== "resave").map((write) => recordKey(write.model, write.record.uuid)));
-    return new Map([...models].map((model) => [model, new Map([...this.heldRows(model)].filter(([uuid]) => own.has(recordKey(model, uuid))))]));
+  /** The records of `model` as `heldRows` has them, of those written in this transaction or one around it that is inside `outer`. */
+  rowsInside(outer: UnitOfWork, model: string): Map<string, HeldRecord | null> {
+    const inside = new Set<string>();
+    for (let unit: UnitOfWork | undefined = this; unit && unit !== outer; unit = unit.outer) {
+      for (const write of unit.held) if (write.model === model && write.kind !== "resave") inside.add(String(write.record.uuid));
+    }
+    return inside.size ? new Map([...this.heldRows(model)].filter(([uuid]) => inside.has(uuid))) : new Map();
   }
 
   /**

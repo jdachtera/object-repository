@@ -97,7 +97,7 @@ const DECORATORS: Record<string, { wrap(inner: Backend): Backend; members: Recor
       count: OWN, aggregate: OWN, window: OWN, textSearch: OWN, vectorSearch: OWN,
       compilesRelated: "the other model's removed records would count", join: "the other model's removed records would count",
       recurse: "the walk would go through removed records", raw: "a statement of the caller's reads removed records too",
-      queueCheck: "it reads the record itself, to stamp what it writes",
+      queueCheck: OWN,
       ...rewrites(UNSTAMPED), patch: UNSTAMPED, patchMany: UNSTAMPED, upsert: UNSTAMPED, transaction: UNSTAMPED
     }
   }

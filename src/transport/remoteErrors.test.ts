@@ -16,7 +16,7 @@ import { RemoteBackend } from "./RemoteBackend.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { text, integer } from "../properties/factories.js";
 import { and, eq, includesText, startsWith } from "../expressions/builders.js";
-import { ObjectRepositoryError, RemoteError, isObjectRepositoryError } from "../core/errors.js";
+import { ObjectRepositoryError, RemoteError, TransactionConflictError, isObjectRepositoryError } from "../core/errors.js";
 import { ValidationError } from "../properties/schema.js";
 import { UniqueConstraintError } from "../backends/util/unique.js";
 import type { Backend } from "../core/Backend.js";
@@ -73,6 +73,17 @@ describe("typed errors over the wire", () => {
     const error = await caught(accounts.create({ email: "a@x", name: "A" }));
     expect(error).toBeInstanceOf(PolicyError);
     expect(error).toMatchObject({ code: "FORBIDDEN" });
+  });
+
+  it("a transaction that lost to another one on the server is a TransactionConflictError on the client", async () => {
+    const store = new InMemoryBackend();
+    const { accounts } = stack(store);
+    store.persist = async () => {
+      throw new TransactionConflictError("Account", "a"); // of a hook of the server's, say
+    };
+    const error = await caught(accounts.create({ email: "a@x", name: "A" }));
+    expect(error).toBeInstanceOf(TransactionConflictError);
+    expect(error).toMatchObject({ code: "TRANSACTION_CONFLICT", model: "Account", uuid: "a" });
   });
 
   it("any other code is a RemoteError carrying it", async () => {

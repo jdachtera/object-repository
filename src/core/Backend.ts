@@ -701,7 +701,8 @@ export interface RewritingBackend {
 
 /**
  * Optional capability: hold a `persist()` to a record that was read before it. A `PolicyBackend` asks its rules about the
- * record a write replaces, and has the store look at it again as it writes.
+ * record a write replaces, and has the store look at it again as it writes. So does a transaction that is written in one flush
+ * (`RepositoryManager.transaction`) with the records its patches were computed from.
  */
 export interface CheckingBackend {
   /**
@@ -780,6 +781,10 @@ export function isRawQueryable(backend: object): backend is RawQueryable {
  * Each call must be isolated from every other one in flight (its own connection). Backends without
  * that (in-memory, IndexedDB, SQLite's single connection, Mongo) omit this, and the manager gives each
  * transaction a unit of work of its own instead (write-batching).
+ *
+ * The scoped backend's own `transaction` runs one inside it, a savepoint: what throws there takes back that part alone. Where the
+ * scoped backend has none, the manager runs an inner transaction's writes on it as they are, and one that throws takes all of the
+ * outer one back.
  */
 export interface TransactionalBackend {
   transaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context): Promise<T>;
