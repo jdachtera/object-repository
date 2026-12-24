@@ -111,7 +111,7 @@ aggregates push down to SQL.
   parameter read back with `json_each`, so long lists and relation loads fit. One string value is
   capped at 2 MB, about 50,000 uuids in one list.
 - **No interactive transactions.** `upsert()` is a non-atomic read-then-write, and manager
-  transactions only batch writes. Databases are capped at 10 GB.
+  transactions only batch writes (one that a concurrent write has overtaken is refused). Databases are capped at 10 GB.
 
 ## 4. Works with small changes
 

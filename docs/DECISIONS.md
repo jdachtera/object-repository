@@ -15,6 +15,30 @@ A transaction covers the code running inside the `orm.transaction(fn)` callback,
   scope falls back to the whole manager: what was saved and not persisted before the transaction goes with its
   commit, so call `persist()` first.
 
+A transaction on a store that writes it in one flush at the end (every one but Postgres and MySQL) is refused where what
+its patches went by has changed: `TransactionConflictError`. For each record that is: that it is there, the fields that the
+guard or filter names, those that `inc`, `push` or an expression computes from, all of them with `{ returning: true }`, and for
+an `upsert()` that inserts under a uuid it was given, that there is none. The store compares them in the flush, as nobody else can write
+(`queueCheck`).
+
+- Reason: a guard that lets too many through, or an increment that is lost, does so without a word. Waiting for a lock instead
+  would need one that the store doesn't have.
+- For users: writes of other fields, and other callers' queued writes, conflict with nothing. `retries` is 0 unless told: the
+  callback runs again as a whole, with whatever else it does. What `get()` and queries read isn't held, as in a database's
+  transaction at READ COMMITTED: a guard says what has to be so. A save of an instance isn't either; it writes the fields it
+  changed. A backend that can't look in its flush (`RemoteBackend`, one of somebody's own without `queueCheck`) has the records
+  read again just before it: another writer gets in only in the moments between.
+
+A transaction inside another one of the same manager is a part of it, at any depth: a savepoint on Postgres and MySQL, elsewhere a
+unit of work in front of the outer one's.
+
+- Reason: one of its own stayed committed when the outer one rolled back, and with a pool waited without end for a row that the
+  outer one had written.
+- For users: it is stored, and its events are told, when the outermost commits, which is also the only one that can conflict
+  and to which `retries` belongs. If it throws, its writes alone are taken back. Several begun at once run one after the other. On Postgres and
+  MySQL the outer one's own writes wait meanwhile, so one inside mustn't wait for such a write. Another manager's
+  transaction stays independent. Without `AsyncLocalStorage`, `tx.transaction(fn)` is how to begin one inside `tx`.
+
 ## 2. `patch()` and the identity map
 
 `patch()` applies the committed values to the cached instance in place, keeping unsaved local edits,

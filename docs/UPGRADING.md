@@ -145,6 +145,15 @@ What an application on 3.0.0-rc.9 meets:
 - **While IndexedDB is blocked** by another tab, `persist()` rejects with `SchemaUpgradeBlockedError`, and so do the calls
   that wait behind it. Saves and removals stay queued, and the next `persist()` stores them in order; make a `create()`,
   `patch()`, `upsert()` or `removeWhere()` that rejected again.
+- **Transactions can be refused** on SQLite, D1, IndexedDB, Mongo and in memory, from 3.0.0-rc.12 too: where another writer has changed
+  what a `patch()`, `patchWhere()` or `upsert()` in it went by, `orm.transaction()` rejects with a `TransactionConflictError` (code
+  `TRANSACTION_CONFLICT`) at its end, and stores nothing. Up to now both were told they had succeeded, and one increment was
+  lost or a guard let too many through. Catch it where you catch a deadlock on Postgres, or pass `{ retries: 5 }` if the
+  callback only writes to the store. A single `patch()` outside a transaction needs neither.
+- **An `orm.transaction()` inside another** of the same manager is a part of it, from 3.0.0-rc.12 too: it was one of its own. What it
+  writes is rolled back with the outer one, and its change events come when that commits. To keep something whatever becomes of the
+  outer transaction (a line in an audit log, say), write it after that, or with another manager. (In a browser, where there
+  is no `AsyncLocalStorage`, it stays one of its own: call `tx.transaction()`.)
 - **In a transaction** on SQLite, D1, IndexedDB, Mongo and in memory, `get()` returns records as the transaction has left
   them, and `removeWhere()` throws `ReferenceRestrictError` at the call, not at the commit.
 - **Hooks:** what a `HooksBackend` hook saves is part of the write the hook runs for, also with a repository of another
@@ -577,9 +586,10 @@ list says so.
 - Without `queueRewrite` (`RewritingBackend`), a patch the store can't compute is written with `patchMany`, only while the
   record is as it was read, and tried again otherwise; several records may then be patched in part. A decorator
   that has nothing to do with a write forwards it.
-- `queueCheck(model, uuid, check, ctx)` (`CheckingBackend`), for a backend beneath a `PolicyBackend`: the next persist hands
-  the stored record to `check` before it writes anything, with no other write in between, and what it throws takes the
-  persist back. Without it, a write in flight can still undo what someone else has just set. A decorator passes it on,
+- `queueCheck(model, uuid, check, ctx)` (`CheckingBackend`), for a backend beneath a `PolicyBackend` and for transactions that are
+  written in one flush: the next persist hands the stored record to `check` before it writes anything, with no other write in
+  between, and what it throws takes the persist back. Without it, a write in flight can still undo what someone else has just
+  set, and a transaction's guards are compared just before its flush, with a gap of moments. A decorator passes it on,
   and hands over the queued records themselves, not copies: the check may bring one up to date.
 - A `SyncTarget` of your own, or a subclass that overrides `push`, works as before: the adapter judges its pushes one after
   the other. To have them judged where they are stored, set `judges` and ask `options.judge` about each change.

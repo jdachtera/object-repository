@@ -51,14 +51,21 @@ of work, all or nothing (on a Mongo replica set, a multi-document transaction ma
 requests' writes never join it. On Postgres and MySQL the callback can read its own uncommitted writes through
 `tx.repository("User")`. `create`, `patch`, `patchWhere`, `upsert` and `removeWhere` work inside it on every engine:
 natively in a database transaction, and elsewhere as read-then-write into the unit of work — each sees the transaction's earlier
-writes, and all of them commit or roll back together. **Elsewhere than on Postgres and MySQL, a concurrent writer
-can still change a record between the read and the commit**, a second request of the same process too: two transactions
-that each `inc` one counter may count once, and a guard (`patchWhere(gte("credits", 10), { credits: inc(-10) })`) may let
-both through. A `patch()` or `patchWhere()` by itself counts both, and lets one through. Use a unique key to catch a
-racing insert.
-An `orm.transaction()` inside another is a transaction of its own: it commits even if the outer one rolls back, and with
-a connection pool it waits for rows the outer one has written, which never ends if the outer one waits for it. (On a
-single Postgres or MySQL connection it is a savepoint of the outer one.)
+writes, and all of them commit or roll back together.
+
+What a `patch`, `patchWhere` or `upsert` in a transaction went by still holds when that commits: a guard
+(`patchWhere(gte("credits", 10), { credits: inc(-10) })`) lets no more through than it says, and no `inc` is lost. Postgres and
+MySQL lock the rows, and a second transaction waits. **On the other stores a transaction is refused** where another writer, a
+second request of the same process too, has changed such a value or removed the record since it was read: nothing is stored, and
+`orm.transaction()` rejects with a `TransactionConflictError`. `orm.transaction(fn, { retries: 5 })` runs `fn` again then, in a
+new transaction, and after a deadlock on Postgres or MySQL as well. `fn` runs again as a whole, so do what isn't a write to the
+store, sending an email say, after the transaction. What `get()` and queries read isn't held on any store: put what has to be so
+into the guard, and use a unique key to catch a racing insert.
+
+An `orm.transaction()` inside another is a part of it: it sees what that has written, and is stored when the outermost one
+commits. If its callback throws, only its own writes are taken back, and the outer one can catch that and go on. (A
+savepoint on Postgres and MySQL.) `tx.transaction(fn)` does the same, also in a browser, where `orm.transaction()` can't tell
+that it was called inside another one and is a transaction of its own.
 
 The instance type is inferred from the property map, so `createInstance`, filters and results are
 type-checked without codegen. `type User = Model<typeof users>` names it.

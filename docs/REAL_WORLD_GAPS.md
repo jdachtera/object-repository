@@ -36,7 +36,7 @@ the applications that need it; effort assumes tests on every engine. The build o
 - Cascades on relations: `onDelete: "cascade" | "setNull" | "restrict"` on a reference relation, applied
   in the persist that carries the removal.
 - `create`, `patch`, `patchWhere`, `upsert` and `removeWhere` inside `orm.transaction` on every engine,
-  reading the transaction's own writes and committing with it.
+  reading the transaction's own writes and committing with it, or refused where a concurrent write has overtaken them.
 - Insert-if-absent: `create(data, { onConflict: "fail" | "ignore" })` on every engine, and a unique
   violation is `UniqueConstraintError` on every engine.
 - Insert only if another record exists: `if (await posts.get(postId)) await votes.create({ post: postId })`.

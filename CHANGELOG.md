@@ -131,6 +131,12 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   `maxFeedBacklogBytes` (every host, 16 MiB: a client further behind on the change feed is disconnected), and
   `feedResume.maxBytes` and `feedResume.maxDropped`. See [docs/deployment.md](docs/deployment.md). For adapters
   of one's own, optional: `TransportAdapter.published(event, ctx)` and `report(error, request, ctx)`.
+- `orm.transaction(fn, { retries })` runs the callback again, in a new transaction, when it was lost to a concurrent one: a
+  `TransactionConflictError`, or a deadlock or serialization failure of Postgres or MySQL. 0 unless told, for the callback runs
+  again with all it does.
+- `tx.transaction(fn)`: a transaction inside `tx`, also where there is no `AsyncLocalStorage` (a browser).
+- `SyncBackend` takes checks (`queueCheck`) where its local store does, so a transaction or a `PolicyBackend` over it can't be
+  passed by between its read and its write.
 - `RepositoryManager.dispose()`: for a manager made for one request or job outside a client's command, so that the backend
   forgets it.
 - `reconcile()` rejects with the code `NOT_STORED`, once a session, where the device's store can't take a record of the
@@ -367,6 +373,13 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 
 ### Changed
 
+- On SQLite, D1, IndexedDB, Mongo and in memory, `orm.transaction()` rejects with a `TransactionConflictError`
+  (`TRANSACTION_CONFLICT`) and stores nothing where another writer has changed what its `patch()`, `patchWhere()` and `upsert()`
+  went by: a guard's fields, an incremented one, or that the record is there. Ten transactions that each spent the last ten credits
+  behind a guard all succeeded, and increments were lost.
+- An `orm.transaction()` inside another of the same manager is a part of it on every engine: stored with the outermost one, rolled
+  back with it, and by itself if its callback throws. It was a transaction of its own, which stayed committed when the outer one
+  rolled back, and with a pool waited without end for rows the outer one had written.
 - A list sorted by a field with values of several kinds (one the model doesn't declare, a path into an `embedded()` field)
   is in one order on every engine: numbers, texts, arrays and objects, booleans.
 - Comparisons with `NaN` or `undefined` match nothing on every engine (`neq` and `notInList` everything); `inc()` and `mul()`
@@ -547,6 +560,9 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 
 ### Fixed
 
+- Several `patch()` calls made at once in one transaction on Postgres could lose increments.
+- In a transaction on SQLite, D1, IndexedDB, Mongo and in memory, `get()` still answered with a record that the transaction had read
+  or made and then removed with `removeWhere()` or a cascade.
 - `page()` over a field nobody declares, a path into an `embedded()` field, an array or a relation whose record is gone
   repeated records without end, or ended early. A text among the numbers of such a field left the whole list unsorted.
 - On MySQL, one text longer than `sort_buffer_size` failed every list sorted by its field; on Postgres and MySQL, so did
