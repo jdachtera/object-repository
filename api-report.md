@@ -1617,7 +1617,7 @@ interface MongoCollection
   updateOne(filter: MongoFilter, update: object, options?: { upsert?: boolean | undefined; } | undefined) => Promise<unknown>
   updateMany(filter: MongoFilter, update: object) => Promise<unknown>
   dropIndex?: ((name: string) => Promise<unknown>) | undefined
-  listIndexes?: (() => MongoCursor) | undefined
+  listIndexes?: ((options?: { readPreference?: "primary" | undefined; } | undefined) => MongoCursor) | undefined
 interface MongoCursor
   toArray() => Promise<Record<string, unknown>[]>
 interface MongoDatabase

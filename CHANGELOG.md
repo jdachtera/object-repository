@@ -556,7 +556,6 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   one, while a transaction from before that is still open: Postgres indexes what it could still read).
 - On SQLite, grouping by a computed whole number past 2^53 failed for clients.
 - `recurse()` on SQLite and Postgres went round a cycle in the data once for every row of the table.
-- Mongo: of the indexes of a new collection, one was now and then not built until the next write.
 - A field that another manager declares while a write of the model is under way no longer fails that write.
 - A hook of `observe()` that throws no longer fails an operation that was carried out, and
   `DurableObjectSocketHost.publish()` goes on to the other sockets where `visible` throws for one.
@@ -825,6 +824,14 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   collection (a batched persist of n records made n collection scans). Provisioning now builds a unique,
   sparse `uuid_1` index; inserts on the benchmark run about five times faster. An `_id` key needs none.
   Duplicate keys already stored don't block writes: the build is skipped with a `ProvisionWarning`.
+- Mongo: a declared unique index could, rarely, be missing without any error, and duplicates were then
+  accepted. On a collection that didn't exist yet the indexes were all requested at once, and the server
+  can report one as built that it dropped while the collection was being created. The first index is now
+  built alone, and after the builds each index is looked up and built again when missing (several
+  instances may start on an empty database at once); one that stays missing fails provisioning.
+- Mongo: a changed `ttlSeconds` wasn't applied at a start that also built another index, so documents went on
+  expiring by the old one until the next start. Several instances that start at once while an index becomes
+  unique no longer fail some of those starts.
 - mysql2 3.27 refuses to fetch MySQL 8's RSA key over a connection without TLS. The test setup asks for
   it (`allowPublicKeyRetrieval`) on its local servers; docs/backends.md says what to do in production.
 - Mongo: `contains(field, null)` also matched documents without the field. It now takes only an

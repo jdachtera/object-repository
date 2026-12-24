@@ -120,6 +120,9 @@ What an application on 3.0.0-rc.9 meets:
   One that nothing declares any more isn't reported. On MySQL, where a migration has dropped a field that was in an
   index over several, the index stayed over the others, and a unique one refuses valid records: drop it
   (`SHOW INDEX FROM <table>`).
+- **Mongo looks up the indexes it has built**, for the server can say so of one it hasn't. If you pass `MongoBackend` a driver
+  of your own, a fake one in tests say, its `listIndexes` has to list what its `createIndex` made. Where it always answers
+  with nothing, leave `listIndexes` out: provisioning fails otherwise.
 - **Case-insensitive unique indexes on Mongo:** one that rc.9 built over a collection with documents doesn't cover
   those. Find them, and give the index anew in a migration (`dropIndex`, then `addIndex`):
   `db.users.find({ email: { $type: "string" }, "__ci.email": { $exists: false } })`. An index of this kind that is

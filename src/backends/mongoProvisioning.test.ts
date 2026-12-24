@@ -11,13 +11,14 @@
  *   monitor is seen to expire a document (start that server with `--setParameter ttlMonitorSleepSecs=1`).
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { ClientSession, MongoClient, ObjectId, type CreateIndexesOptions, type Db, type IndexSpecification } from "mongodb";
+import { ClientSession, Decimal128, MongoClient, ObjectId, type CreateIndexesOptions, type Db, type IndexSpecification } from "mongodb";
 import { requireLiveDb } from "../testing/liveDb.testutil.js";
 import { isProvisionWarning } from "../core/Backend.ts";
+import { UniqueConstraintError } from "./util/unique.js";
 import { MongoBackend, objectIdIdentity, type MongoDatabase } from "./mongo/MongoBackend.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
-import { array, date, integer, text } from "../properties/factories.js";
-import { and, eq, gt, inList, isNotNull, isNull, neq, not, or, startsWith } from "../expressions/index.js";
+import { array, date, decimal, integer, text } from "../properties/factories.js";
+import { and, eq, gt, gte, inList, isNotNull, isNull, neq, not, or, startsWith } from "../expressions/index.js";
 import { field, add } from "../expressions/values.js";
 import { inc, push, set, unset } from "../repository/patch.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
@@ -282,6 +283,137 @@ describe("MongoBackend index builds and writes", () => {
     await orm.ready();
     expect(errors).toEqual([]);
     expect((await db.collection("raced").listIndexes().toArray()).map((ix) => ix.name).sort()).toEqual(["_id_", "a", "b", "uuid_1"]);
+  });
+
+  /** `db`, and what runs once a `createIndex` of a name has been answered, before the one who asked hears of it (`times`: of that name). */
+  const hooked = (inner: Db, answered: (name: string, times: number, refused: boolean) => Promise<unknown>, lose: string[] = []): Db => {
+    const collection = inner.collection.bind(inner);
+    const asked = new Map<string, number>();
+    const value = (name: string) => {
+      const found = collection(name);
+      const createIndex = found.createIndex.bind(found);
+      found.createIndex = async (keys: IndexSpecification, options?: CreateIndexesOptions) => {
+        const index = options?.name ?? "uuid_1";
+        asked.set(index, (asked.get(index) ?? 0) + 1);
+        if (lose.includes(index) && asked.get(index) === 1) return answered(index, 1, false).then(() => index);
+        const [name, error] = await createIndex(keys, options).then((built) => [built, undefined], (refusal: unknown) => ["", refusal]);
+        await answered(index, asked.get(index)!, error !== undefined);
+        if (error) throw error;
+        return name as string;
+      };
+      return found;
+    };
+    return Object.create(inner, { collection: { value } }) as Db;
+  };
+  const listed = async (model: string) =>
+    (await db!.collection(model).listIndexes().toArray()).map((ix) => `${ix.name}${ix.unique ? "!" : ""}`).sort();
+  const people = (on: Db, email: Parameters<typeof text>[0], errors: unknown[] = []) => {
+    const orm = new RepositoryManager({ backend: new MongoBackend(mongo(on)), onProvisionError: (_model, error) => errors.push(error) });
+    return { orm, users: orm.define({ name: "people", properties: { email: text(email), city: text() } }) };
+  };
+
+  it("starts beside another process that replaces the same plain index by the unique one", async (ctx) => {
+    if (!db) return ctx.skip();
+    const store = db;
+    for (const isDone of [false, true]) {
+      await store.collection("people").drop().catch(() => {});
+      await people(store, { index: true }).orm.ready();
+      expect(await listed("people")).toEqual(["_id_", "email", "uuid_1!"]);
+      // Between this one's refusal and its look at what is there, the other one has dropped the plain index, or is done.
+      const other = async (name: string, times: number, refused: boolean) => {
+        if (name !== "email" || times > 1 || !refused) return;
+        if (isDone) return people(store, { unique: true }).orm.ready();
+        await store.collection("people").dropIndex("email");
+      };
+      const errors: unknown[] = [];
+      const { orm, users } = people(hooked(store, other), { unique: true }, errors);
+      await orm.ready();
+      expect(errors).toEqual([]);
+      expect(await listed("people")).toEqual(["_id_", "email!", "uuid_1!"]);
+      await users.create({ email: "a@x" });
+      await expect(users.create({ email: "a@x" })).rejects.toBeInstanceOf(UniqueConstraintError);
+    }
+  });
+
+  it("builds a plain index beside the unique one that has just replaced another on its key", async (ctx) => {
+    if (!db) return ctx.skip();
+    await people(db, { index: true }).orm.ready();
+    const errors: unknown[] = [];
+    const orm = new RepositoryManager({ backend: new MongoBackend(mongo(db)), onProvisionError: (_model, error) => errors.push(error) });
+    const indexes = [{ name: "email", fields: ["email"], unique: true }, { name: "by_email", fields: ["email"] }];
+    orm.define({ name: "people", properties: { email: text(), city: text() }, indexes });
+    await orm.ready();
+    expect(errors).toEqual([]);
+    expect(await listed("people")).toEqual(["_id_", "by_email", "email!", "uuid_1!"]);
+  });
+
+  it("doesn't take an older build's plain index for the unique one that Mongo has lost", async (ctx) => {
+    if (!db) return ctx.skip();
+    const store = db;
+    const older = async (name: string, times: number) => {
+      if (name === "email" && times === 1) await store.collection("people").createIndex({ email: 1 }, { name: "email" });
+    };
+    const { orm, users } = people(hooked(store, older, ["email"]), { unique: true });
+    await orm.ready();
+    expect(await listed("people")).toEqual(["_id_", "email!", "uuid_1!"]);
+    await users.create({ email: "a@x" });
+    await expect(users.create({ email: "a@x" })).rejects.toBeInstanceOf(UniqueConstraintError);
+  });
+
+  it("changes a TTL at the start that also builds other indexes", async (ctx) => {
+    if (!db) return ctx.skip();
+    const define = (seconds: number, ...others: string[]) => {
+      const errors: unknown[] = [];
+      const orm = new RepositoryManager({ backend: new MongoBackend(mongo(db!)), onProvisionError: (_model, error) => errors.push(error) });
+      const indexes = [{ name: "ttl", fields: ["at"], ttlSeconds: seconds }, ...others.map((name) => ({ name, fields: [name] }))];
+      const sessions = orm.define({ name: "sessions", properties: { at: date(), a: text(), b: text(), c: text() }, indexes });
+      return { orm, sessions, errors };
+    };
+    const first = define(3_600);
+    await first.orm.ready();
+    for (let i = 0; i < 5_000; i++) first.sessions.save(first.sessions.createInstance({ at: new Date(), a: `a${i}`, b: `b${i}`, c: `c${i}` }));
+    await first.sessions.persist();
+    const next = define(7_200, "a", "b", "c");
+    await next.orm.ready();
+    expect(next.errors).toEqual([]);
+    const ttl = (await db.collection("sessions").listIndexes().toArray()).find(({ name }) => name === "ttl")!;
+    expect(ttl.expireAfterSeconds).toBe(7_200);
+  });
+
+  it("builds a declared unique, sparse index on the key as the key's own", async (ctx) => {
+    if (!db) return ctx.skip();
+    for (let start = 1; start <= 2; start++) {
+      const errors: unknown[] = [];
+      const orm = new RepositoryManager({ backend: new MongoBackend(mongo(db)), onProvisionError: (_model, error) => errors.push(error) });
+      orm.define({ name: "keyed", properties: { a: text() }, indexes: [{ name: "by_uuid", fields: ["uuid"], unique: true, sparse: true }] });
+      await orm.ready();
+      expect(errors).toEqual([]);
+      expect(await listed("keyed")).toEqual(["_id_", "by_uuid!"]);
+    }
+  });
+
+  it("keeps an index named like one left by a replacement, where it is declared or the one it was for guards nothing", async (ctx) => {
+    if (!db) return ctx.skip();
+    const start = async () => {
+      const orm = new RepositoryManager({ backend: new MongoBackend(mongo(db!), undefined, { decimal128: Decimal128 }), onProvisionError: () => {} });
+      orm.define({
+        name: "keeps",
+        properties: { code: text(), price: decimal({ precision: 10, scale: 2 }), mail: text() },
+        indexes: [
+          { name: "code", fields: ["code"], unique: true, where: gte("price", "10") },
+          { name: "mail", fields: ["mail"], unique: true },
+          { name: "mail__new", fields: ["mail", "code"], unique: true }
+        ]
+      });
+      await orm.ready();
+    };
+    await start();
+    // As 3.0.0-rc.9 built it, which matches no record, beside the one that a process has left.
+    await db.collection("keeps").dropIndex("code");
+    await db.collection("keeps").createIndex({ code: 1 }, { name: "code", unique: true, partialFilterExpression: { price: { $gte: "10" } } });
+    await db.collection("keeps").createIndex({ code: 1 }, { name: "code__new", unique: true, partialFilterExpression: { price: { $gte: 10 } } });
+    await start();
+    expect(await listed("keeps")).toEqual(["_id_", "code!", "code__new!", "mail!", "mail__new!", "uuid_1!"]);
   });
 
   it("fails the writes of a model whose unique index can't be built, and builds it again on the next write", async (ctx) => {

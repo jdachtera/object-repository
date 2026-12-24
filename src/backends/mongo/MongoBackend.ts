@@ -131,11 +131,11 @@ export interface MongoCollection {
   /** Needed only by a migration's `dropIndex`; the real driver's `Collection` has it. */
   dropIndex?(name: string): Promise<unknown>;
   /**
-   * The indexes the collection has (the driver's `listIndexes`). Registration reads them to find what an
-   * earlier deploy left — a TTL index the model no longer declares, an index redefined under the same
-   * name. Without it those go unnoticed.
+   * The indexes the collection has (the driver's `listIndexes`). Registration reads them to check that
+   * every index it built is there, and to find what an earlier deploy left — a TTL index the model no
+   * longer declares, an index redefined under the same name. Without it those go unnoticed.
    */
-  listIndexes?(): MongoCursor;
+  listIndexes?(options?: { readPreference?: "primary" }): MongoCursor;
 }
 export interface MongoDatabase {
   collection(name: string): MongoCollection;
@@ -389,8 +389,9 @@ function bigintKeyExpr(stored: string): MongoExpr {
 }
 
 /**
- * `createIndex`, asked again where Mongo gave it up for the collection's sake: the indexes of a new one are asked for all at
- * once, each of which makes it, and one of those who come second can find it gone (NamespaceNotFound).
+ * `createIndex`, asked again where Mongo gave it up for the collection's sake: where two processes make a new one at once, by
+ * an index each, the second can find it gone (NamespaceNotFound). It may also answer that it has built the index and not
+ * have: see `MongoBackend.buildIndexes`.
  */
 async function buildIndex(collection: MongoCollection, keys: Record<string, unknown>, options: object): Promise<void> {
   for (let attempt = 1; ; attempt++) {
@@ -517,6 +518,29 @@ interface ListedIndex {
  * German. No record has this one (a name that starts with `__` is the library's).
  */
 const LANGUAGE_FIELD = "__language";
+
+/** The unique index on a key kept in `field`, as `createIndex` takes it. */
+const keyIndexOn = (field: string) => ({ keys: { [field]: 1 }, options: { unique: true, sparse: true } });
+
+/** One index to build: as `createIndex` takes it, and what becomes of it. */
+interface IndexBuild {
+  readonly keys: Record<string, unknown>;
+  readonly options: Record<string, unknown>;
+  /** Mongo says that it is built. */
+  readonly built?: () => void;
+  /** Resolves when the index is done without (reported, or another one serves); throws to fail the build. */
+  readonly refused: (error: unknown) => Promise<void>;
+}
+
+/** How often missing indexes are built before provisioning fails, and the pause (times the attempt) between. */
+const INDEX_ATTEMPTS = 5;
+const INDEX_RETRY_MS = 50;
+
+const errorCode = (error: unknown): unknown => (error as { code?: unknown } | null)?.code;
+
+/** The name of the index `build` makes: its own, else the one Mongo derives from the key (`uuid_1`). */
+const indexName = ({ keys, options }: IndexBuild): string =>
+  typeof options.name === "string" ? options.name : Object.entries(keys).map(([path, direction]) => `${path}_${String(direction)}`).join("_");
 
 /** The index a unique one is built as while a plain one holds its name (`MongoBackend.replaceIndex`). */
 const besideName = (name: string): string => `${name}__new`;
@@ -1017,8 +1041,8 @@ export class MongoBackend
   }
 
   /**
-   * A model's whole index build (`ensure`): first what the collection already has, then the declared
-   * indexes (`provisionIndexes`).
+   * A model's whole index build (`ensure`): the key's index and the declared ones (`provisionIndexes`), then
+   * what the collection has besides them.
    *
    * A TTL index over `__ttl.<path>` that the model no longer declares — taken out of define(), or left by
    * a rename — is still in the database, and Mongo's TTL monitor still deletes by it. No write would keep
@@ -1041,15 +1065,9 @@ export class MongoBackend
       const fields = index.fields.filter((field) => field.path !== "uuid" && canHoldArray(field.path));
       if (fields.length) await this.refuseStoredArrays(model, { ...index, fields }, new Map());
     }
-    // The builds are issued at once; the listing runs beside them.
-    const listing = this.listIndexes(model);
     const folding = indexes.filter((index) => index.unique && !index.text && index.fields.some((field) => field.caseInsensitive));
-    if (folding.length) await this.foldForNew(model, folding, listing);
-    const [existing] = await Promise.all([
-      listing,
-      this.provisionIndexes(model, indexes, this.fieldTypes.get(model) ?? new Map(), notices, listing),
-      this.provisionKeyIndex(model, notices)
-    ]);
+    if (folding.length) await this.foldForNew(model, folding, this.listIndexes(model));
+    const existing = await this.provisionIndexes(model, indexes, types, notices, { first: this.keyIndexBuild(model, notices) });
     const declared = new Set(this.declaredTtlPaths(indexes));
     const stale = existing.flatMap((index) => {
       const path = ttlCopyPath(index);
@@ -1079,29 +1097,30 @@ export class MongoBackend
    * without `sparse`) serves as well. Duplicate keys already stored stop the build: then writes go on
    * without it, as before, and the operator is told (`ProvisionWarning`).
    */
-  private async provisionKeyIndex(model: string, notices: string[]): Promise<void> {
+  private keyIndexBuild(model: string, notices: string[]): IndexBuild[] {
     const { field } = this.identityFor(model);
-    if (field === "_id") return;
-    try {
-      await this.keyIndex(model);
-    } catch (error) {
-      if ((error as { code?: number } | null)?.code !== 11000) throw error;
+    if (field === "_id") return [];
+    const refused = async (error: unknown): Promise<void> => {
+      const code = errorCode(error);
+      if (code === 85 || code === 86) return; // one on the key under other options serves
+      if (code !== 11000) throw error;
       notices.push(
         `"${model}" holds documents with the same ${field}, so the unique index on it can't be built, and every lookup by key reads the ` +
           `whole collection. Remove the duplicates, then register the model again.`
       );
-    }
+    };
+    return [{ ...keyIndexOn(field), refused }];
   }
 
   /** Build the key's unique index; one on the key that is already there under other options serves. */
   private async keyIndex(model: string): Promise<void> {
     const { field } = this.identityFor(model);
     if (field === "_id") return;
-    await buildIndex(this.db.collection(model), { [field]: 1 }, { unique: true, sparse: true })
-      .catch((error: unknown) => {
-        const code = (error as { code?: number } | null)?.code;
-        if (code !== 85 && code !== 86) throw error;
-      });
+    const { keys, options } = keyIndexOn(field);
+    await buildIndex(this.db.collection(model), keys, options).catch((error: unknown) => {
+      const code = errorCode(error);
+      if (code !== 85 && code !== 86) throw error;
+    });
   }
 
   /**
@@ -1145,18 +1164,87 @@ export class MongoBackend
     const collection = this.db.collection(model);
     if (typeof collection.listIndexes !== "function") return [];
     try {
-      return (await collection.listIndexes().toArray()) as ListedIndex[];
+      // From the primary, whatever the client reads from: a secondary may not have an index just built.
+      return (await collection.listIndexes({ readPreference: "primary" }).toArray()) as ListedIndex[];
     } catch (error) {
-      if ((error as { code?: unknown } | null)?.code === 26) return []; // NamespaceNotFound
+      if (errorCode(error) === 26) return []; // NamespaceNotFound
       throw error;
     }
   }
 
   /**
-   * Build the indexes for a model. Awaited rather than fire-and-forget: a `createIndex` that fails —
-   * a unique index over already-duplicate data, most often — would otherwise surface as an unhandled
-   * rejection with nothing tying it back to the model. Every index is checked before any is built,
-   * so one this backend refuses fails the model's registration whole.
+   * Build indexes, and check that they are there: resolves with the collection's indexes. Awaited rather
+   * than fire-and-forget: a `createIndex` that fails — a unique index over already-duplicate data, most
+   * often — would otherwise surface as an unhandled rejection with nothing tying it back to the model.
+   *
+   * A `createIndex` that answers success is not enough. On a collection that doesn't exist yet each one
+   * creates it, and one that sees the collection just before another's creation of it commits builds
+   * nothing ("Index build: failed because collection dropped" in the server's log) and still answers ok.
+   * A unique index lost that way would let duplicates in without any error. `issue` doesn't start that
+   * race, but another process provisioning the same empty database can: so what was built is looked up
+   * afterwards, and built again when it is missing. Still missing after `INDEX_ATTEMPTS`, it fails the
+   * build. A driver view without `listIndexes` can't be asked, and is taken at its word. (An index that another
+   * process drops on purpose in the moment between is put back too, as by any older build that starts after that.)
+   */
+  private async buildIndexes(model: string, builds: readonly IndexBuild[]): Promise<ListedIndex[]> {
+    const canList = typeof this.db.collection(model).listIndexes === "function";
+    const built = new Set<IndexBuild>();
+    let missing = builds;
+    for (let attempt = 1; ; attempt++) {
+      await this.issue(model, missing, built);
+      const listed = await this.listIndexes(model);
+      // (Under another name, the same index counts: a server that is no Mongo may answer that it is there already.)
+      // Nor is a plain one of the name, which an older build beside this one has made meanwhile, the unique one asked for.
+      const isNamed = (build: IndexBuild) => listed.some(({ name, unique }) => name === indexName(build) && (unique || !build.options.unique));
+      const isThere = (build: IndexBuild) => isNamed(build) || sameIndex(listed, build.keys, build.options) !== undefined;
+      missing = canList ? [...built].filter((build) => !isThere(build)) : [];
+      if (!missing.length) return listed;
+      if (attempt === INDEX_ATTEMPTS) {
+        const names = missing.map((build) => `"${indexName(build)}"`).join(", ");
+        const them = missing.length === 1 ? "it" : "them";
+        throw new Error(
+          `MongoBackend can't provision "${model}": Mongo reported ${names} as built ${INDEX_ATTEMPTS} times, but the collection doesn't list ${them}. ` +
+            `The model's next write builds ${them} again.`
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, INDEX_RETRY_MS * attempt));
+    }
+  }
+
+  /**
+   * Send the `createIndex` requests: the first alone, so that the collection exists before several run at
+   * once (see `buildIndexes`), then the rest together. `built` is left holding the ones Mongo reported as built.
+   *
+   * What it refused is dealt with once no build is under way, for Mongo changes no index (`collMod`) while it builds
+   * another. All of that is done even when one fails. Then a failure is thrown: of several, one that documents with the
+   * same value are the cause of, since the next tries are spaced out after that one (`DuplicateTries`).
+   */
+  private async issue(model: string, builds: readonly IndexBuild[], built: Set<IndexBuild>): Promise<void> {
+    const collection = this.db.collection(model);
+    const refused = new Map<IndexBuild, unknown>();
+    const send = async (build: IndexBuild): Promise<void> => {
+      built.delete(build);
+      try {
+        await buildIndex(collection, build.keys, build.options);
+      } catch (error) {
+        refused.set(build, error);
+        return;
+      }
+      built.add(build);
+      build.built?.();
+    };
+    await Promise.all(builds.slice(0, 1).map(send));
+    await Promise.all(builds.slice(1).map(send));
+    const failures: unknown[] = [];
+    for (const build of builds) {
+      if (refused.has(build)) await build.refused(refused.get(build)).catch((error: unknown) => failures.push(error));
+    }
+    if (failures.length) throw failures.find((error) => errorCode(error) === 11000) ?? failures[0];
+  }
+
+  /**
+   * Build the indexes for a model (`buildIndexes`), `first` before them: resolves with the collection's indexes. Every index
+   * is checked before any is built, so one this backend refuses fails the model's registration whole.
    *
    * Mongo builds no index under a name that another has. A plain one gives way to a declared unique one
    * (`replaceIndex`): until then a constraint is missing, and none is lost. Otherwise a declared unique index
@@ -1168,16 +1256,15 @@ export class MongoBackend
   private async provisionIndexes(
     model: string,
     indexes: IndexSpec[],
-    types: ReadonlyMap<string, string> = this.fieldTypes.get(model) ?? new Map(),
-    notices: string[] = [],
-    listed?: Promise<ListedIndex[]>,
-    migrating = false
-  ): Promise<void> {
+    types: ReadonlyMap<string, string>,
+    notices: string[],
+    { first = [], migrating = false }: { first?: readonly IndexBuild[]; migrating?: boolean }
+  ): Promise<ListedIndex[]> {
     const planned = indexes.filter((index) => !index.vector).map((index) => ({ index, ...this.planIndex(model, index, types) }));
     // A collection takes one text index: the first declared. Asked for all at once, it would be whichever came first.
     const [, ...unbuilt] = planned.filter(({ index }) => index.text).map(({ index }) => index);
     const collection = this.db.collection(model);
-    let existing = listed;
+    const canList = typeof collection.listIndexes === "function";
     if (!migrating) this.textIndexes.delete(model);
     const serves = (index: IndexSpec) => void (index.text && this.textIndexes.set(model, index.name));
     const covers = (index: IndexSpec, { weights }: ListedIndex) =>
@@ -1185,22 +1272,35 @@ export class MongoBackend
     const portable = (index: IndexSpec, why: string) =>
       `The text index "${index.name}" on "${model}" isn't built: Mongo keeps one text index to a collection, and ${why}. ` +
       `Writes go on, and a search through "${index.name}" reads the records.`;
-    // Every request is issued before the first is awaited: they're independent, and deferring the
-    // later ones behind each other would make provisioning observably incomplete mid-flight.
-    await Promise.all(
-      planned.filter(({ index }) => !unbuilt.includes(index)).map(({ index, keys, options }) =>
-        buildIndex(collection, keys, options).then(async () => {
-          serves(index);
-          // One that a process left which died while it replaced the plain index: this one is there now.
-          const left = index.unique && (await listed)?.some(({ name }) => name === besideName(index.name));
-          if (left) await this.dropIndexNamed(model, besideName(index.name));
-        }, async (error: unknown) => {
-          const code = (error as { code?: number }).code;
+    const builds = planned
+      .filter(({ index }) => !unbuilt.includes(index))
+      .map(({ index, keys, options }): IndexBuild => ({
+        keys,
+        options,
+        built: () => serves(index),
+        refused: async (error) => {
+          const code = errorCode(error);
           if (code !== 85 && code !== 86) throw error;
-          existing ??= this.listIndexes(model);
-          const found = (await existing).find((candidate) => candidate.name === index.name);
+          const existing = await this.listIndexes(model);
+          const found = existing.find((candidate) => candidate.name === index.name);
+          /** Asks for it once more, where what is there has changed since the refusal: whether it is built. */
+          const isBuiltNow = async (): Promise<boolean> => {
+            try {
+              await buildIndex(collection, keys, options);
+              return true;
+            } catch (again) {
+              if (errorCode(again) !== 85 && errorCode(again) !== 86) throw again;
+              return false;
+            }
+          };
+          // Another process that starts beside this one has changed it. It is there as declared by now (asked, for Mongo
+          // compares more than is looked at here, a collation say), or on its way (`replaceIndex`).
+          if (found && !index.text && sameIndex([found], keys, options) && (await isBuiltNow())) return;
+          const canReplace = index.unique && !index.text && !options.sparse && canList && typeof collection.dropIndex === "function";
+          const isPlain = ({ name, unique }: ListedIndex) => name === index.name && !unique;
+          if (!found && code === 86 && canReplace) return this.replaceIndex(model, keys, options, isPlain);
           // Whatever else is said of it below, the text index that is there answers where it covers the same fields.
-          if (index.text && (migrating ? found && covers(index, found) : (await existing).some((there) => covers(index, there)))) serves(index);
+          if (index.text && (migrating ? found && covers(index, found) : existing.some((there) => covers(index, there)))) serves(index);
           const sameKey = sameValue(found?.key, keys);
           const filter = options.partialFilterExpression as Record<string, unknown> | undefined;
           const sameFilter = sameValue(found?.partialFilterExpression ?? null, filter ?? null);
@@ -1209,17 +1309,21 @@ export class MongoBackend
           // expireAfterSeconds in place, for a unique index as for a plain one.
           const otherTtl = index.ttlSeconds !== undefined && found?.expireAfterSeconds !== undefined && sameKey && sameUnique && sameFilter;
           if (code === 85 && otherTtl && typeof this.db.command === "function") {
-            try {
-              await this.db.command({ collMod: model, index: { name: index.name, expireAfterSeconds: index.ttlSeconds } });
-              return;
-            } catch {
-              // fall through: reported or rethrown below
+            // (Refused while another process builds an index of the collection: BackgroundOperationInProgressForNamespace.)
+            for (let attempt = 1; attempt <= 10; attempt++) {
+              try {
+                await this.db.command({ collMod: model, index: { name: index.name, expireAfterSeconds: index.ttlSeconds } });
+                return;
+              } catch (refusal) {
+                if (errorCode(refusal) !== 12587) break; // reported or rethrown below
+                await new Promise((resolve) => setTimeout(resolve, 20 * attempt));
+              }
             }
           }
           // Renamed in the declaration: the one that is there holds what is declared, and can't be built twice. It
           // keeps its name, by which the build of the application before this one knows it, until a migration drops it.
           // (Listed again, for one of the model's own that has been built since.)
-          const twin = found || index.text ? undefined : (sameIndex(await existing, keys, options) ?? sameIndex(await this.listIndexes(model), keys, options));
+          const twin = found || index.text ? undefined : (sameIndex(existing, keys, options) ?? sameIndex(await this.listIndexes(model), keys, options));
           if (twin) {
             const [asked, there] = [JSON.stringify(index.name), JSON.stringify(twin.name)];
             if (migrating) throw new IndexConflictError(model, String(twin.name), `is the one asked for as ${asked}, which Mongo doesn't build twice`);
@@ -1232,9 +1336,11 @@ export class MongoBackend
             return;
           }
           if (!found) {
+            // What was in its way has gone: a plain index on its key that the model's own unique one has replaced, say.
+            if (canList && !index.text && (await isBuiltNow())) return;
             // A driver view that lists none, or a text index beside another: Mongo says which.
             if (index.unique || migrating) throw error;
-            const other = index.text && (await existing).find(({ weights }) => weights);
+            const other = index.text && existing.find(({ weights }) => weights);
             if (other && !covers(index, other)) {
               const instead = `m.dropIndex(${JSON.stringify(model)}, ${JSON.stringify(other.name)}); m.addIndex(${JSON.stringify(model)}, ${JSON.stringify(index)});`;
               notices.push(`${portable(index, `"${other.name}" is there already`)} The migration to write to have it instead: ${instead}`);
@@ -1245,8 +1351,7 @@ export class MongoBackend
           }
           // (Not a TTL index, by which documents are deleted, nor a text one, without which `$text` fails.)
           const plain = !found.unique && found.expireAfterSeconds === undefined && !("_fts" in (found.key ?? {}));
-          const replaceable = index.unique && plain && !options.sparse && typeof collection.dropIndex === "function";
-          if (replaceable) return this.replaceIndex(model, keys, options, ({ name, unique }) => name === index.name && !unique);
+          if (plain && canReplace) return this.replaceIndex(model, keys, options, isPlain);
           const migration =
             `m.dropIndex(${JSON.stringify(model)}, ${JSON.stringify(index.name)}); ` +
             `m.addIndex(${JSON.stringify(model)}, ${JSON.stringify(index)});`;
@@ -1307,15 +1412,23 @@ export class MongoBackend
             `The index "${index.name}" on "${model}" ${message} Writes go on; the old index stays until it is dropped: ` +
               `db.${model}.dropIndex("${index.name}"), then register the model again. Or in a migration: ${migration}`
           );
-        })
-      )
-    );
+        }
+      }));
+    // (One that the model declares itself, unique on the key and sparse, is the key's index as well: Mongo builds one of them.)
+    const isDeclared = ({ keys, options }: IndexBuild) => builds.some((build) => sameIndex([{ ...build.options, key: build.keys }], keys, options) !== undefined);
+    const listed = await this.buildIndexes(model, [...first.filter((build) => !isDeclared(build)), ...builds]);
+    for (const { index, keys, options } of migrating || typeof collection.dropIndex !== "function" ? [] : planned) {
+      // One that a process left which died while it replaced the plain index: this one is there now, as declared.
+      const beside = besideName(index.name);
+      if (!index.unique || indexes.some(({ name }) => name === beside) || !listed.some(({ name }) => name === beside)) continue;
+      if (sameIndex(listed.filter(({ name }) => name === index.name), keys, options)) await this.dropIndexNamed(model, beside);
+    }
     for (const index of unbuilt) {
-      existing ??= this.listIndexes(model);
       // One that is there, for an earlier release or deploy built it, keeps the first from being built, and serves.
-      if (!this.textIndexes.has(model) && (await existing).some((there) => covers(index, there))) serves(index);
+      if (!this.textIndexes.has(model) && listed.some((there) => covers(index, there))) serves(index);
       else if (this.textIndexes.get(model) !== index.name) notices.push(portable(index, "another is declared before it"));
     }
+    return listed;
   }
 
   /**
@@ -1786,7 +1899,7 @@ export class MongoBackend
         this.ciFields.set(op.model, [...new Set([...(this.ciFields.get(op.model) ?? []), ...folded])]);
         await this.fold(op.model, folded);
       }
-      await this.provisionIndexes(op.model, [op.index], types, [], undefined, true);
+      await this.provisionIndexes(op.model, [op.index], types, [], { migrating: true });
       if (op.index.ttlSeconds === undefined) return { rows: 0 };
       const path = op.index.fields[0]!.path;
       this.ttlFields.set(op.model, [...new Set([...(this.ttlFields.get(op.model) ?? []), path])]);
