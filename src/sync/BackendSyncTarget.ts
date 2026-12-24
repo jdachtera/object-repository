@@ -25,7 +25,7 @@ import { sameValue } from "../repository/patch.ts";
 import type { SyncJudge, SyncRejection } from "../core/SyncTarget.ts";
 import { FIELD_VERSIONS_FIELD, SYSTEM_CONTEXT, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
 import { HybridLogicalClock, hlcInPlace, hlcIsEdit, hlcMadeAt, hlcNode, hlcPast } from "./hlc.ts";
-import { fieldOf, isData, LoggedRecord, recordKey, restamped, versionsOf } from "./merge.ts";
+import { fieldOf, isData, isUnaware, LoggedRecord, recordKey, restamped, versionsOf } from "./merge.ts";
 import { refusing } from "./refusedPush.ts";
 
 /** What a `merge` hook is given: the record at the change's base, the pushed change, and the stored one it missed. */
@@ -713,8 +713,8 @@ export class BackendSyncTarget implements SyncTarget {
     const logged = judge || this.stamp ? await this.readLogged(changes, stored) : undefined;
     // Read after those: a removal another process dropped before they were read is told of here.
     let { version: forgotten } = await this.forgotten();
-    // Field-level changes a stored removal beats.
-    const beaten: SyncChange[] = [];
+    // Field-level changes made without knowing of a stored removal, which some of them beat.
+    const unaware: SyncChange[] = [];
     // Changes without a base that are stored as something else than they were sent.
     const altered: SyncChange[] = [];
     // Records of which a field-level change came again that had been stored.
@@ -797,7 +797,11 @@ export class BackendSyncTarget implements SyncTarget {
       // field must survive. Append + acknowledge; clients merge per-field on pull (matches the reference).
       const current = change.fieldVersions ? null : stored.get(key);
       const version = latest.get(key) ?? current?.version;
-      if (change.fieldVersions && change.kind === "saved" && record.covers(change)) {
+      if (unknown && change.kind === "removed") {
+        // Nothing of the record is left to remove. Stored past what the log has forgotten, it would beat every edit until then.
+        acknowledged.push(change.uuid);
+        known.push(change);
+      } else if (change.fieldVersions && change.kind === "saved" && record.covers(change)) {
         // Nothing of it is new here: it was pushed before, and the answer was lost.
         acknowledged.push(change.uuid);
         known.push(change);
@@ -811,7 +815,7 @@ export class BackendSyncTarget implements SyncTarget {
         record.add(entry);
         if (entry.version !== sent.version) altered.push(entry);
         if (!entry.fieldVersions) standing.set(key, entry);
-        else if (stored.get(key)?.kind === "removed" && entry.version <= stored.get(key)!.version) beaten.push(entry);
+        else if (stored.get(key)?.kind === "removed" && isUnaware(entry, stored.get(key)!)) unaware.push(entry);
       } else {
         // Beaten by the stored change, or by one earlier in this batch.
         const winner = current && current.version === version ? toChange(current) : [...accepted].reverse().find((a) => `${a.model}\u0000${a.uuid}` === key)!;
@@ -852,13 +856,15 @@ export class BackendSyncTarget implements SyncTarget {
     }
     for (const record of again) altered.push(...record.parts().filter((part) => part.version === record.standing!.version));
     conflicts.push(...altered);
-    if (beaten.length) {
-      // Told as well: a record its device made anew has to be made past the removal, or it is gone for everyone.
-      const told = new Map(beaten.map((change) => [recordKey(change), toChange(stored.get(recordKey(change))!)]));
+    if (unaware.length) {
+      // Told as well: a record its device made anew has to be made past the removal. It is gone for everyone else where that
+      // beats it, and mixed with what the one before it held where it doesn't. (Only its device can tell it from an edit.)
+      const told = new Map(unaware.map((change) => [recordKey(change), toChange(stored.get(recordKey(change))!)]));
       // Another process may have dropped the removal while they were stored, and not them with it. It says so before
       // it reads what to drop: said by now, they are taken as of a record the log doesn't know; if not, it finds them.
       const { upTo, version } = await this.forgotten();
-      const late = beaten.filter((change) => stored.get(`${change.model}\u0000${change.uuid}`)!.seq <= upTo);
+      const isLate = (change: SyncChange, removal: ChangeRow): boolean => change.version <= removal.version && removal.seq <= upTo;
+      const late = unaware.filter((change) => isLate(change, stored.get(recordKey(change))!));
       if (late.length) await this.append(late.map((change) => this.pastForgotten(change, version)), new Map(), ctx);
       for (const change of late) told.delete(recordKey(change));
       for (const removal of told.values()) conflicts.push(removal);

@@ -45,8 +45,8 @@ import { forgetFlush, isKeptFor, keepingFlush } from "../backends/util/keptFlush
 import { unmet } from "../backends/util/removals.ts";
 import { UniqueConstraintError, uniqueKeySpecs, type UniqueKeySpec } from "../backends/util/unique.ts";
 import { messageOf, storeFitting, type Blocker, type LocalWrite } from "./fit.ts";
-import { HybridLogicalClock } from "./hlc.ts";
-import { applyChange, changeOf, fieldOf, hasField, isData, isLive, isTombstone } from "./merge.ts";
+import { HybridLogicalClock, hlcInPlace } from "./hlc.ts";
+import { applyChange, changeOf, fieldOf, hasField, isData, isLive, isTombstone, isUnaware } from "./merge.ts";
 import { lastWriteWins, putField, received, revives, versionOf, versionsOf } from "./merge.ts";
 import { answerRefused } from "./refusedPush.ts";
 import { ObjectRepositoryError, RemoteError } from "../core/errors.ts";
@@ -354,6 +354,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   private readonly remote: SyncTarget;
   private readonly onRejected: SyncBackendOptions["onRejected"];
   private readonly conflict: ConflictPolicy;
+  private readonly nodeId: string;
   private readonly hlc: HybridLogicalClock;
   private readonly fieldLevel: boolean;
   private readonly schema: SchemaAdvertisement | undefined;
@@ -395,6 +396,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   private readonly aside = new Map<string, Aside>();
   /** Those whose row isn't stored yet, or not gone yet: the next `write` sees to it. */
   private readonly asideChanged = new Set<string>();
+  /** The outbox entries that have been given what others wrote (`bringAlong`), since the last answer to a push began to be stored. */
+  private readonly brought = new Set<string>();
   /** While those that wait are tried again. */
   private retrying = false;
   /** Those of them the store refused in this session for another reason than a unique index. */
@@ -411,9 +414,9 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   /** Those among them whose first push is being answered: what the answer doesn't take, the server hasn't got. */
   private answered: ReadonlySet<string> = new Set();
   /**
-   * Based mode: the versions a push of this session carried without an answer. The server may get that push only now,
-   * so what was edited since names a base the record may be past by the time it is pushed. (`sent` outlives the session,
-   * and costs a write.)
+   * The versions a push of this session carried without an answer. The log may show that the server has them. In based mode
+   * it may get that push only now, so what was edited since names a base the record may be past by the time it is pushed.
+   * (`sent` outlives the session, and costs a write.)
    */
   private readonly unanswered = new Set<string>();
   /** Who listens to this store's changes, … */
@@ -465,7 +468,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     this.remote = options.remote;
     this.conflict = options.conflict ?? lastWriteWins;
     this.onRejected = options.onRejected;
-    this.hlc = new HybridLogicalClock(options.nodeId ?? generateUuid().slice(0, 8));
+    this.nodeId = options.nodeId ?? generateUuid().slice(0, 8);
+    this.hlc = new HybridLogicalClock(this.nodeId);
     this.fieldLevel = options.fieldLevel ?? false;
     this.schema = options.schema;
     this.based = options.based ?? false;
@@ -906,10 +910,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
 
   /**
    * Queue one write on the local store, stamped, with its outbox entry, given what the store holds (`rows`).
-   * An insert of a record that is there is refused or left out; a removed one isn't there. `waits`: a record made here
-   * before is made again, and is put aside like one of the server's where it doesn't fit any more.
+   * An insert of a record that is there is refused or left out; a removed one isn't there. `again`: the change of a record
+   * made here before that is made again past the removal stored now. It is put aside like one of the server's where it
+   * doesn't fit any more, and keeps the stamps that are later than the removal: the server may have it under them already,
+   * and what others have done to it since, a removal too, is to count for more.
    */
-  private apply(write: Write, rows: Rows, waits = false): { change: SyncChange; entry: string } | null {
+  private apply(write: Write, rows: Rows, again?: SyncChange): { change: SyncChange; entry: string } | null {
     const { kind, model, record, ctx, insert } = write;
     if (isLocalOnly(model)) {
       const { dirty, where, unmet } = write;
@@ -925,16 +931,18 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     }
     if (write.where && !(live && parse(write.where).match(live)) && !unmet({ model, record, unmet: write.unmet })) return null;
     this.models.add(model);
-    const version = insert && !stored ? this.hlc.created() : this.hlc.after(versionOf(stored));
+    const at = versionOf(stored);
+    const isLater = again !== undefined && again.version > (at ?? "");
+    const version = insert && !stored ? this.hlc.created() : isLater ? hlcInPlace(again.version, this.nodeId) : this.hlc.after(at);
     if (kind === "remove") return this.queueChange(removal(model, uuid, version), rows, ctx);
     // A record that isn't there goes in as an insert: what another connection stores meanwhile is never overwritten.
-    const how = { insert, insertOnly: stored ? undefined : insert, waits };
+    const how = { insert, insertOnly: stored ? undefined : insert, waits: again !== undefined };
     if (!this.fieldLevel) return this.queueChange(stamped(model, record, version), rows, ctx, how);
 
     // Only the fields it changed are stamped, and the others kept as they are stored: a pull may have brought
     // them since. A record that is new here, or has no field versions yet, is stamped whole; one made again
     // after its removal carries that along, so a merge knows the fields of the one before as gone.
-    const prior = live ? versionsOf(live) : stored ? { [TOMBSTONE_FIELD]: versionOf(stored) ?? "" } : {};
+    const prior = live ? versionsOf(live) : stored ? { [TOMBSTONE_FIELD]: at ?? "" } : {};
     const whole = Object.keys(prior).every((field) => field === TOMBSTONE_FIELD);
     const changed = whole
       ? Object.keys(record).filter(isData)
@@ -947,8 +955,10 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     const written = withDerivedDirty(this.derived.get(model) ?? [], changed);
     const next = whole ? { ...record } : { ...live! };
     if (!whole) for (const field of written) putField(next, field, fieldOf(record, field));
-    const fieldVersions = { ...prior, ...Object.fromEntries(changed.map((field) => [field, version])) };
-    return this.queueChange(stamped(model, next, whole || changed.length ? version : (versionOf(stored) ?? ""), fieldVersions), rows, ctx, {
+    const madeAt = (field: string): string => fieldOf(again?.fieldVersions ?? {}, field) ?? "";
+    const stamps = changed.map((field) => [field, madeAt(field) > (at ?? "") ? madeAt(field) : version]);
+    const fieldVersions = { ...prior, ...Object.fromEntries(stamps) };
+    return this.queueChange(stamped(model, next, whole || changed.length ? version : (at ?? ""), fieldVersions), rows, ctx, {
       ...how,
       dirty: whole ? undefined : [...written, VERSION_FIELD, FIELD_VERSIONS_FIELD]
     });
@@ -1185,6 +1195,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       const { changes: page, cursor, hasMore, reset } = await this.askChanges(from, ctx);
       if (reset && !(from === null && this.startOver && this.named)) {
         this.named = new Set();
+        if (this.fieldLevel) await this.exclusive(() => this.bringAll(ctx));
         if (from !== null) {
           if (++starts > MAX_STARTS) throw new Error("SyncBackend: the server keeps asking to start the pull over.");
           this.cursor = null;
@@ -1192,7 +1203,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
         }
       }
       if (from === null) this.startOver = false; // from here on, all of it comes
-      if (from === null || !this.uncounted) this.uncounted = { all: from === null, named: new Set() };
+      // (With what a pull that starts over had named already: the server has had that, whatever its log says now.)
+      if (from === null || !this.uncounted) this.uncounted = { all: from === null, named: new Set(this.uncounted?.named) };
       await this.exclusive(async () => this.takePage(await this.placed(page, ctx), unsent, from === null, ctx));
       this.cursor = cursor;
       if (hasMore && cursor !== from) continue;
@@ -1309,7 +1321,9 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   private async receiveAll(changes: readonly SyncChange[], ctx: Context): Promise<void> {
     const rows = await this.localRecords(changes, ctx);
     const removes = changes.some((change) => change.kind === "removed" && isLive(rows.get(keyOfChange(change))));
-    const queued = this.named || removes ? grouped(await this.outbox(ctx)) : null;
+    // One pushed from here whose answer was lost, in this session or one before, may be among them.
+    const isInDoubt = this.unanswered.size > 0 || this.page?.first === true;
+    const queued = this.named || isInDoubt || removes ? grouped(await this.outbox(ctx)) : null;
     // Whether the server may have had what is removed: another tab may have pushed it (`unknownThere`).
     const isMade = (change: SyncChange) => change.kind === "removed" && queued?.get(keyOfChange(change))?.some((entry) => entry.insert);
     if (changes.some(isMade)) await this.readSent(ctx);
@@ -1330,8 +1344,26 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     }
     if (!changes.length) return;
     await this.write(() => {
-      for (const change of changes) this.receive(change, rows, queued?.get(keyOfChange(change)), ctx);
+      for (const change of changes) {
+        const key = keyOfChange(change);
+        const entries = queued?.get(key) ?? [];
+        if (isOwn(entries, change.version)) {
+          // Pushed from here, and the answer lost: the server has it, with those it was made from. What is done to the record
+          // from here on in the log was done to it too, and pushing it again would undo that where the log forgets it.
+          const isPushed = (entry: OutboxEntry): boolean =>
+            entry.change.version < change.version || (entry.change.version === change.version && this.isWhole(change, entry));
+          this.dropEntries(entries.filter(isPushed), ctx);
+          queued!.set(key, entries.filter((entry) => !isPushed(entry)));
+        }
+        this.receive(change, rows, queued?.get(key), ctx);
+      }
     }, ctx);
+  }
+
+  /** Whether the server has all of a queued change by what it logged of it: not what that was given since (`bringAlong`, `bringAll`). */
+  private isWhole(logged: SyncChange, { uuid, change }: OutboxEntry): boolean {
+    const versions = logged.fieldVersions ?? {};
+    return !this.brought.has(uuid) && Object.entries(change.fieldVersions ?? {}).every(([field, at]) => at <= (fieldOf(versions, field) ?? ""));
   }
 
   /** `local.query` of a model of this layer's, or of records by a filter of its own. */
@@ -1601,7 +1633,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
           throw new RemoteError("PAYLOAD_TOO_LARGE", `${why}: ${(error as Error).message} None was pushed; all are kept to push.`);
         }
         if (!isTooLarge(error)) {
-          if (this.based && !isAtomic(error)) for (const { version } of chunk) this.unanswered.add(version);
+          if (!isAtomic(error)) for (const { version } of chunk) this.unanswered.add(version);
           // A connection cut or timed out may be what a large push comes to: the next one carries less.
           const broke = !(error instanceof ObjectRepositoryError) || error.code === "TIMEOUT";
           if (broke && chunk.length > 1) this.pushSize = Math.max(MIN_PUSH_SIZE, Math.floor(size / 2));
@@ -1678,15 +1710,17 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   private inDoubt = (change: SyncChange): boolean => this.sent.has(change.version) && !this.answered.has(change.version);
 
   /**
-   * The latest change of a record that was made here (`create()`) and that no push has carried to the server: a
-   * removal from there is of an earlier record of its uuid, and says nothing about this one.
+   * The latest change of a record that was made here (`create()`) and that whoever made this `removal` didn't know of: no
+   * push has carried it to the server, or only under a later stamp than the removal has. That is of an earlier record of
+   * its uuid then, and says nothing about this one. (Without a `removal`: no push has carried it.)
    */
-  private unknownThere(entries: readonly OutboxEntry[] | undefined): SyncChange | undefined {
+  private unknownThere(entries: readonly OutboxEntry[] | undefined, removal?: SyncChange): SyncChange | undefined {
     const inOrder = [...(entries ?? [])].sort((a, b) => (a.change.version < b.change.version ? -1 : 1));
     const made = inOrder.map((entry) => entry.insert !== undefined).lastIndexOf(true);
     const since = made < 0 ? [] : inOrder.slice(made).map((entry) => entry.change);
     const latest = since[since.length - 1];
-    return latest?.kind === "saved" && !since.some(this.inDoubt) ? latest : undefined;
+    const isKnown = (change: SyncChange): boolean => this.inDoubt(change) && !(removal && change.version > removal.version);
+    return latest?.kind === "saved" && !since.some(isKnown) ? latest : undefined;
   }
 
   /**
@@ -1798,7 +1832,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
         if (!rejection) this.isTheirs(change, ctx);
         if (rejection) {
           if (yields) this.storeTheirs(rejection.current!, ctx);
-          else this.adoptRejected(rejection, change, rows, ctx);
+          else this.adoptRejected(rejection, change, rows, ctx, []);
           const current = rejection.current;
           // Refused for its stamp alone, the edit is queued again, from the same base.
           if (current !== undefined && rejection.code !== "VERSION_AHEAD") {
@@ -1890,11 +1924,13 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     }
   }
 
-  /** Plain and field-level mode: push the latest queued change of each record. */
-  private async push(ctx: Context): Promise<void> {
+  /** Plain and field-level mode: push the latest queued change of each record. `isLast`: what is to go again waits for the next. */
+  private async push(ctx: Context, isLast = false): Promise<void> {
     let entriesOf = await this.unsent(ctx);
     await this.forgetSent(entriesOf, ctx);
     let tooLarge: Error | null = null;
+    /** Whether there is something to push again: a record made anew, or what an edit has brought along. */
+    let again = false;
     for (let first = true; entriesOf.size; first = false) {
       // An edit the server refuses doesn't stand for the ones before it: those then go on their own. Not where a push
       // is all or nothing: without the rest of what they were made with, they would be a part of it.
@@ -1905,19 +1941,37 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
           const rows = await this.localRecords(chunk, ctx);
           const rejected = byKey(answer.rejected);
           const atomic = [...rejected.values()].some(({ code }) => code === "NOT_APPLIED");
+          const current = [...answer.conflicts, ...[...rejected.values()].flatMap((rejection) => rejection.current ?? [])];
           // With what was done to those records while the push was under way.
-          const queued = answer.conflicts.some((conflict) => conflict.kind === "removed" && this.edited.has(keyOfChange(conflict))) ? grouped(await this.outbox(ctx)) : sending;
+          const isEdited = current.some((change) => change.kind === "removed" && this.edited.has(keyOfChange(change)));
+          const queued = isEdited ? grouped(await this.outbox(ctx)) : sending;
+          const isAnew = (removal: SyncChange): boolean => {
+            const own = this.unknownThere(queued.get(keyOfChange(removal)), removal);
+            return own !== undefined && isUnaware(own, removal);
+          };
+          this.brought.clear();
           await this.write(() => {
             // The remote rejected some in favour of a newer version: adopt it locally.
-            for (const conflict of answer.conflicts) this.receive(conflict, rows, queued.get(keyOfChange(conflict)), ctx);
+            for (const conflict of answer.conflicts) {
+              again ||= conflict.kind === "removed" && isAnew(conflict);
+              this.receive(conflict, rows, queued.get(keyOfChange(conflict)), ctx);
+            }
+            again ||= this.brought.size > 0;
             for (const change of chunk) {
               const key = keyOfChange(change);
               let settled = sending.get(key)!;
               const rejection = rejected.get(key);
-              if (rejection) {
-                this.adoptRejected(rejection, change, rows, ctx);
-                const others = settled.filter((entry) => entry.change.version !== change.version);
-                if (rejection.code !== "VERSION_AHEAD" && others.length && !atomic) {
+              const isAlone = !rejection || rejection.code === "VERSION_AHEAD" || atomic;
+              const others = isAlone ? [] : settled.filter((entry) => entry.change.version !== change.version);
+              const removal = rejection?.current?.kind === "removed" ? rejection.current : undefined;
+              if (rejection?.code === "FORBIDDEN" && removal && this.fieldLevel && !atomic && isAnew(removal)) {
+                // Refused as an edit of what somebody else had removed. A record made here isn't that one, and goes as what it is.
+                again = true;
+                this.receive(removal, rows, queued.get(key), ctx);
+                settled = settled.filter((entry) => !others.includes(entry)); // refused as that too, it leaves them to go
+              } else if (rejection) {
+                this.adoptRejected(rejection, change, rows, ctx, others);
+                if (others.length) {
                   settled = settled.filter((entry) => !others.includes(entry));
                   earlier.set(key, others);
                 }
@@ -1926,7 +1980,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
                 if (!first) this.receive(change, rows, undefined, ctx); // its refused successor was taken back here
               }
               // Pushed or superseded: either way resolved.
-              this.dropEntries(settled, ctx);
+              this.dropEntries(settled.filter((entry) => !this.brought.has(entry.uuid)), ctx);
             }
           }, ctx);
         });
@@ -1944,6 +1998,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       if (atomic) await this.exclusive(() => this.write(() => sending.forEach((entries) => this.dropEntries(entries, ctx)), ctx));
       entriesOf = earlier;
     }
+    // At once: until then, others have a record that is mixed with the one before it, or lacks something.
+    if (again && !isLast) await this.push(ctx, true);
     if (tooLarge) throw tooLarge;
   }
 
@@ -1951,9 +2007,10 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
    * Queue what a change the server refused leaves here: the server's version replaces the local one whatever
    * the clocks say (the local edit will never be accepted), or the local copy goes where the server has none
    * this client may see. Then `onRejected` hears of it. The local record is left alone where it was edited since:
-   * that edit is still to be pushed.
+   * that edit is still to be pushed. `earlier`: those before it that are too now. They count here until they are answered,
+   * as their push may not get through: a record that isn't here could be made once more meanwhile.
    */
-  private adoptRejected(rejection: SyncRejection, change: SyncChange, rows: Rows, ctx: Context): void {
+  private adoptRejected(rejection: SyncRejection, change: SyncChange, rows: Rows, ctx: Context, earlier: readonly OutboxEntry[]): void {
     const { model, uuid, current } = rejection;
     const edited = this.editedSince(change);
     const key = keyOf(model, uuid);
@@ -1980,7 +2037,10 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     } else {
       this.isTheirs(rejection, ctx);
       // Where the server has nothing for it this client may see, its copy goes too.
-      this.replace(model, uuid, current?.record ? received(current) : null, rows, ctx, current ?? undefined, versionOf(rows.get(key)) ?? "");
+      const theirs = current?.record ? received(current) : undefined;
+      const ours = earlier.length ? applyChange(theirs, latestOf(earlier), this.fieldLevel, this.conflict) : undefined;
+      const adopted = ours ? changeOf(change, ours) : (current ?? undefined);
+      this.replace(model, uuid, ours ?? theirs ?? null, rows, ctx, adopted, versionOf(rows.get(key)) ?? "");
       // Field by field, the server's latest change isn't all it has of the record.
       this.startOver ||= this.fieldLevel;
     }
@@ -2024,9 +2084,9 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
 
     if (this.takenAside(incoming)) return false;
     let next = applyChange(local, incoming, this.fieldLevel, this.conflict);
-    const own = incoming.kind === "removed" ? this.unknownThere(entries) : undefined;
+    const own = incoming.kind === "removed" ? this.unknownThere(entries, incoming) : undefined;
     // Field by field, an edit since would else bring back what that record had, among what this one has.
-    const mixes = own !== undefined && this.fieldLevel && (own.fieldVersions?.[TOMBSTONE_FIELD] ?? "") < incoming.version;
+    const mixes = own !== undefined && this.fieldLevel && isUnaware(own, incoming);
     if (next === undefined && mixes) next = incoming.record ? received(incoming) : null;
     if (next === undefined) {
       this.foundHere(key, incoming, local);
@@ -2043,7 +2103,9 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     if (next && own) {
       // The removal of an earlier record of this uuid, unknown when the one here was created: that one stays.
       const record = Object.fromEntries(Object.entries(own.record!).filter(([name]) => !RESERVED.has(name)));
-      this.apply({ kind: "save", model, record: this.withDerived(model, record), ctx }, rows, true);
+      // (Another removal in the same page has had it made again before.)
+      const again = { ...own, version: [own.version, versionOf(local) ?? ""].reduce((a, b) => (b > a ? b : a)) };
+      this.apply({ kind: "save", model, record: this.withDerived(model, record), ctx }, rows, again);
     } else {
       this.startOver ||= this.fieldLevel && revives(local, next); // those from before the removal are in the server's log
     }
@@ -2053,13 +2115,15 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   /**
    * Queued edits of `local` beat a removal, and bring the record back as they have it. The server may forget what it was
    * before the removal (`compact`), so they are to have what others wrote until then, which came here after they were made.
+   * (Not what is older than a removal here that one was made again after: that is of the record before.)
    */
   private bringAlong(local: JsonObject, entries: readonly OutboxEntry[] = [], ctx: Context): void {
     const stands = versionsOf(local);
     for (const entry of entries) {
       const { record, fieldVersions, version } = entry.change;
       if (!isLive(record) || !fieldVersions) continue;
-      const isSince = (field: string): boolean => stands[field]! > (fieldOf(fieldVersions, field) ?? "") && stands[field]! < version;
+      const from = fieldOf(fieldVersions, TOMBSTONE_FIELD) ?? "";
+      const isSince = (field: string): boolean => stands[field]! > (fieldOf(fieldVersions, field) ?? from) && stands[field]! < version;
       const since = Object.keys(stands).filter((field) => isData(field) && isSince(field));
       if (!since.length) continue;
       const next = { ...record! };
@@ -2071,7 +2135,38 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       }
       const change = { ...entry.change, record: { ...next, [FIELD_VERSIONS_FIELD]: versions }, fieldVersions: versions };
       this.put(OUTBOX_MODEL, { ...entry, change } as unknown as JsonObject, ctx);
+      this.brought.add(entry.uuid);
     }
+  }
+
+  /**
+   * The server's log has forgotten records, so what is here of one may be gone from everywhere else, and what others wrote
+   * to it after it was edited here with it. The edit goes with all there is of the record, as that stays here with it. But
+   * one made here that the server never had is that alone, whatever the log had of an earlier one: all of it comes again.
+   */
+  private async bringAll(ctx: Context): Promise<void> {
+    const queued = [...grouped(await this.outbox(ctx)).values()];
+    if (!queued.length) return;
+    const rows = await this.localRecords(queued.map((entries) => entries[0]!.change), ctx);
+    await this.readSent(ctx);
+    await this.write(() => {
+      for (const entries of queued) {
+        const local = rows.get(keyOfChange(entries[0]!.change));
+        const change = latestOf(entries);
+        if (!isLive(local) || !local![FIELD_VERSIONS_FIELD] || !isLive(change.record)) continue;
+        const own = this.unknownThere(entries);
+        if (own) {
+          this.replace(own.model, own.uuid, received(own), rows, ctx, own);
+          continue;
+        }
+        // Under its own version, unless something here is later: that is a change of its own then, just past that.
+        const at = versionOf(local)!;
+        const version = change.version === at ? at : hlcInPlace(at, this.nodeId);
+        const entry = entries.find((each) => each.change.version === version) ?? { uuid: generateUuid() };
+        const whole = changeOf(change, { ...withoutDerived(local!), [VERSION_FIELD]: version });
+        this.put(OUTBOX_MODEL, { ...entry, change: whole } as unknown as JsonObject, ctx);
+      }
+    }, ctx);
   }
 
   private excludeTombstones<Plan extends { where: ExpressionNode }>(plan: Plan): Plan {

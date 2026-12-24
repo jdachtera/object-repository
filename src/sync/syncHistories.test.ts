@@ -170,6 +170,61 @@ describe.each(MODES)("sync histories [%s]", (mode) => {
     expect(rows[0]).toEqual([{ uuid: "n1", title: "A's title", tag: "A's tag", body: mode === "field" ? "B's body" : "b0" }]);
   });
 
+  it("nor where the removal reaches the server, and it forgets that, just before the edit", async () => {
+    if (mode === "based") return;
+    for (const { lost, restarted } of [{ lost: false, restarted: false }, { lost: true, restarted: false }, { lost: true, restarted: true }]) {
+      const { remote, target, devices } = await sharing(mode, ["A", "B", "D"]);
+      const [, b, d] = devices as [Replica, Replica, Replica];
+      let between: (() => Promise<void>) | null = null;
+      const slow: SyncTarget = {
+        pull: (cursor, c, options) => remote.pull(cursor, c, options),
+        push: async (changes, c, options) => {
+          const isRaced = between !== null;
+          await between?.();
+          between = null;
+          const answer = await remote.push(changes, c, options);
+          if (isRaced && lost) throw new Error("answer lost");
+          return answer;
+        }
+      };
+      let a = open(slow, "A", mode, { local: devices[0]!.local });
+      await b.edit("n1", { body: "B's body" });
+      await b.sync();
+      await withClock(5_000, () => a.edit("n1", { tag: "A's tag" }));
+      between = async () => {
+        await b.remove("n1");
+        await b.sync();
+        await target.compact();
+      };
+      await a.sync().catch((error: Error) => expect(error.message).toBe("answer lost")); // its pull brings B's body
+      if (restarted) a = open(slow, "A", mode, { local: a.local });
+      if (lost) await a.sync();
+      const fresh = open(remote, "C", mode);
+      await fresh.sync();
+      const expected = { uuid: "n1", title: "t0", tag: "A's tag", body: mode === "field" ? "B's body" : "b0" };
+      expect([lost, restarted, await fresh.rows()]).toEqual([lost, restarted, [expected]]);
+      await settle([a, b, d, fresh]);
+      for (const rows of await all([a, b, d, fresh])) expect([lost, restarted, rows]).toEqual([lost, restarted, [expected]]);
+      expect(await a.outbox()).toEqual([]);
+    }
+  });
+
+  it("but nothing of a record that was made again since, of what its maker had removed", async () => {
+    if (mode !== "field") return;
+    const { remote, devices } = await sharing(mode, ["A", "B", "C"]);
+    const [a, b, c] = devices as [Replica, Replica, Replica];
+    await c.remove("n1");
+    c.notes.save(c.notes.createInstance({ uuid: "n1", tag: "C's" }));
+    await c.notes.persist();
+    await withClock(1_000, () => a.remove("n1"));
+    await a.sync();
+    await withClock(2_000, () => b.edit("n1", { body: "B's body" })); // not knowing of either
+    await settle([b, c, a, b], 2);
+    const fresh = open(remote, "D", mode);
+    await fresh.sync();
+    for (const rows of await all([a, b, c, fresh])) expect(rows).toEqual([{ uuid: "n1", tag: "C's", body: "B's body" }]);
+  });
+
   it("queued edits of one record go as one, the latest", async () => {
     const { devices, target } = await sharing(mode, ["A", "B"]);
     const [a, b] = devices as [Replica, Replica];
@@ -193,6 +248,31 @@ describe.each(MODES)("sync histories [%s]", (mode) => {
     expect(await all([a, b])).toEqual([[{ uuid: "n1", title: "fine", body: "b0" }], [{ uuid: "n1", title: "fine", body: "b0" }]]);
     expect(a.heard).toEqual(["rejected FORBIDDEN n1"]);
     expect(await a.outbox()).toEqual([]);
+  });
+
+  it("nor does it where their push doesn't get through: the record is here as they left it", async () => {
+    if (mode === "based") return;
+    for (const arrives of [true, false]) {
+      const { remote } = serve(mode, { adapter: { policy: { write: (_model, record) => record.tag !== "bad" } } });
+      let pushes = 0;
+      const breaking: SyncTarget = {
+        pull: (cursor, c, options) => remote.pull(cursor, c, options),
+        push: async (changes, c, options) => {
+          if (++pushes !== 2) return remote.push(changes, c, options);
+          if (arrives) await remote.push(changes, c, options);
+          throw new Error("broken off");
+        }
+      };
+      const [a, b] = [open(breaking, "A", mode), open(remote, "B", mode)];
+      await a.notes.create({ uuid: "n1", title: "made here" });
+      await a.edit("n1", { tag: "bad" });
+      await expect(a.sync()).rejects.toThrow("broken off");
+      expect([arrives, await a.rows()]).toEqual([arrives, [{ uuid: "n1", title: "made here" }]]);
+      // Were it gone, this would make another one, of which the server never hears.
+      expect((await a.notes.create({ uuid: "n1", body: "made again" }, { onConflict: "ignore" })).inserted).toBe(false);
+      await settle([a, b]);
+      for (const replica of [a, b]) expect([arrives, await replica.rows(), await replica.outbox()]).toEqual([arrives, [{ uuid: "n1", title: "made here" }], []]);
+    }
   });
 
   it("the application is handed what was refused, as it was here", async () => {

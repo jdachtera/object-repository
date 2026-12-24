@@ -651,7 +651,17 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   the other tab pulled. Saving a stale record undid another device's edit. In based mode, an edit made in one tab
   while another syncs is no longer pushed as made from a version it never saw.
 - Field-level sync: an edit that beats another device's removal brings back what others had written before it, also
-  where the server has compacted its log since.
+  where the server has compacted its log since, or compacts it just before the edit gets there.
+- Field-level sync: a record created under the uuid of one another device had made, and removed just before the push,
+  came out mixed with that one's fields, on every device (3.0.0-rc.12 and before). Where the other was another user's,
+  it was refused. It is the new record alone now, also for clients on rc.12 once the server is updated.
+- Sync: after a refused edit of a record made on the device, the record as it was before the edit was gone from there until
+  its own push got through. Where that broke off, and the uuid was created once more, the devices held different records
+  for good. It stays now.
+- Sync with `compact({ keepRemovalsMs })`: a removal that came in after the log had forgotten the record beat later edits of
+  it. An edit whose push got no answer brought back a record removed since, though its device had seen the edit in the
+  log. A device whose first pull had broken off could keep a record that was gone. Where an edit does bring a forgotten
+  record back, all devices have the same fields of it.
 - `atomic` pushes: one that breaks a unique key of a table kept in `beforeCommit` no longer blocks its client for good.
   All of it is refused as `UNIQUE_CONSTRAINT`, and `onRejected` hears of each change. A last-write-wins client that
   sends a stored change again together with new edits no longer has the new ones refused.

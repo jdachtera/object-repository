@@ -119,7 +119,10 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
       await lag();
       const answer = await users.push(changes, () => wire.push(changes, c));
       await lag();
-      if (!calm && chance(lossy)) throw new Error("answer lost");
+      if (!calm && chance(lossy)) {
+        users.lost(changes);
+        throw new Error("answer lost");
+      }
       return answer;
     }
   };
@@ -277,8 +280,8 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
     const standing = [...logged.values()].map((record) => record.standing!).filter(({ kind }) => kind === "saved");
     expect(Object.fromEntries(standing.map(({ uuid, record }) => [uuid, data(record)])), `the server, ${where}`).toEqual(want);
     // (The row below 0 says up to which removal the log has forgotten.)
-    const has = new Set((await store.query(plan("__sync_changes__"), ctx)).filter((row) => Number(row.seq) > 0).map((row) => String(row.version)));
-    for (const uuid of UUIDS) expect(users.verdict(uuid, want[uuid], (version) => options.forget && !has.has(version)), where).toBeNull();
+    const has = new Set((await store.query(plan("__sync_changes__"), ctx)).filter((row) => Number(row.seq) > 0).map((row) => `${row.srcUuid} ${row.version}`));
+    for (const uuid of UUIDS) expect(users.verdict(uuid, want[uuid], (version) => options.forget && !has.has(`${uuid} ${version}`)), where).toBeNull();
     return want;
   };
 
@@ -307,7 +310,7 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
   for (const d of devices) (d.local as Partial<{ close(): void }>).close?.();
 }
 
-const SEEDS = Number(process.env.SYNC_CONVERGENCE_SEEDS ?? 50);
+const SEEDS = Number(process.env.SYNC_CONVERGENCE_SEEDS ?? 150);
 const FROM = Number(process.env.SYNC_CONVERGENCE_FROM ?? 1);
 
 describe.each(MODES)("replicas converge [%s]", (mode) => {

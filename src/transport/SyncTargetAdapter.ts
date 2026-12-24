@@ -371,10 +371,13 @@ export class SyncTargetAdapter implements TransportAdapter {
 
   /**
    * A push's answer as `ctx` may see it. It has each record once, however many changes of it were pushed: with every one
-   * of them, a small push would have an answer of any size. (A client takes the last there is of a record.)
+   * of them, a small push would have an answer of any size. (A client takes the last there is of a record.) A removal the
+   * record was pushed without knowing of comes besides what the record is stored as.
    */
   private async scopeConflicts(result: SyncPushResult, ctx: Context): Promise<SyncPushResult> {
-    const [conflicts, merged] = [lastOfEach(result.conflicts), lastOfEach(result.merged)];
+    const isRemoval = ({ kind }: SyncChange): boolean => kind === "removed";
+    const conflicts = [...lastOfEach(result.conflicts.filter((change) => !isRemoval(change))), ...lastOfEach(result.conflicts.filter(isRemoval))];
+    const merged = lastOfEach(result.merged);
     // Field by field, what beat a change is the record as it stands (now, with what else of this push went through).
     const refused = lastOfEach(result.rejected).flatMap((rejection) => rejection.current ?? []);
     const beaten = [...conflicts, ...refused].filter((change) => change.fieldVersions);

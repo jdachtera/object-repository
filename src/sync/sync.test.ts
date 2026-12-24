@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SyncBackend } from "./SyncBackend.js";
+import { BackendSyncTarget } from "./BackendSyncTarget.js";
 import { InMemorySyncTarget } from "./InMemorySyncTarget.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { text } from "../properties/factories.js";
@@ -124,6 +125,26 @@ describe("InMemorySyncTarget", () => {
     const field = (version: string) => ({ ...change(1, version), fieldVersions: { version } });
     expect((await server.push([field("3"), field("2"), change(1, "3")], ctx)).conflicts.map((each) => each.version)).toEqual(["3"]);
     expect((await server.latest("Note", "n1", ctx))?.version).toBe("3");
+  });
+});
+
+describe("a sync target", () => {
+  it("answers a field-level change with the removal it was made without knowing of, also where that is older", async () => {
+    for (const target of [new InMemorySyncTarget(), new BackendSyncTarget(new InMemoryBackend())]) {
+      const saved = (uuid: string, version: string, fieldVersions?: Record<string, string>) => ({
+        model: "Note", uuid, kind: "saved" as const, version, record: { uuid, text: version }, ...(fieldVersions ? { fieldVersions } : {})
+      });
+      const uuids = ["whole", "before", "after", "aware"];
+      await target.push(uuids.map((uuid) => ({ model: "Note", uuid, kind: "removed" as const, version: "5", record: { uuid, _version: "5", _deleted: true } })), ctx);
+      const answer = await target.push([
+        saved("whole", "7"), // takes the place of all there was
+        saved("before", "3", { text: "3" }),
+        saved("after", "7", { text: "7", _deleted: "2" }),
+        saved("aware", "7", { text: "7", _deleted: "5" })
+      ], ctx);
+      expect(answer.acknowledged).toEqual(uuids);
+      expect(answer.conflicts.map(({ uuid, kind, version }) => [uuid, kind, version])).toEqual([["before", "removed", "5"], ["after", "removed", "5"]]);
+    }
   });
 });
 

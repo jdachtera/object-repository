@@ -68,6 +68,13 @@ export function applyChange(local: JsonObject | undefined, incoming: SyncChange,
 export const revives = (local: JsonObject | undefined, next: JsonObject | null): boolean =>
   isLive(next) && isTombstone(local) && (versionsOf(next!)[TOMBSTONE_FIELD] ?? "") < (versionOf(local) ?? "");
 
+/**
+ * Whether a save was made without knowing of this removal of its record: an earlier one, or a field-level one that says so.
+ * (Of a later one of the whole record nobody has to know: it takes the place of all there was.)
+ */
+export const isUnaware = ({ version, fieldVersions }: SyncChange, removal: Pick<SyncChange, "version">): boolean =>
+  version < removal.version || (fieldVersions !== undefined && (fieldOf(fieldVersions, TOMBSTONE_FIELD) ?? "") < removal.version);
+
 /** A change as one made at `version`, of all the fields it has versions of. */
 export function restamped(change: SyncChange, version: string): SyncChange {
   const fieldVersions = change.fieldVersions && Object.fromEntries(Object.keys(change.fieldVersions).map((field) => [field, version]));

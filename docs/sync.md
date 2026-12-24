@@ -106,7 +106,11 @@ which gives way.
 **A removal and an edit made at the same time**: the later one counts. An edit that is later than a removal it
 didn't know of brings the record back, on every device, with all the fields it had. A record created on a device
 that no push has carried to the server yet isn't what another device removed: that was an earlier record of the
-same uuid, and the new one stays. Once a push has, the removal counts, also where its answer was lost.
+same uuid, and the new one stays, without anything the other held (field by field too, whichever of the two is
+later, and also where the removal reaches the server just before the new record does). Once a push has carried it
+there, or may have (its answer was lost), a later removal counts. Two devices' records of one uuid that the server
+has both had are one record: with `fieldLevel`, an edit of either that is later than a removal brings back what both
+held.
 
 ## No overwritten edits (based mode)
 
@@ -264,9 +268,11 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
   A device that was away for longer is told to start over (`SyncPullResult.reset`): it pulls the log from the
   beginning and then drops the records it holds that the server had and no longer has, also of models the app
   hasn't defined yet. Edits it hasn't pushed stay and are pushed; one of a record removed that long ago brings the
-  record back. What the server never had stays: records of a model it doesn't serve, ones it refused without saying
-  what it has instead, ones from before the store was synced. A record the policy has since hidden from the device
-  goes. Clients up to 3.0.0-rc.9 don't know of starting over and keep their copies, so set it once those are gone.
+  record back, as the device has it. So does one it did push, if the answer was lost and the log has forgotten the
+  record since: the device can't tell the two apart. What the server never had stays: records of a model it doesn't
+  serve, ones it refused without saying what it has instead, ones from before the store was synced. A record the policy
+  has since hidden from the device goes. Clients up to 3.0.0-rc.9 don't know of starting over and keep their copies, so
+  set it once those are gone.
   A device that is updated from one of those doesn't know what it was refused then: what it has of a model of which
   the log names no record stays for good, though the server may have served and lost all of it.
 - **Several tabs** over one IndexedDB may each have a `SyncBackend`, under one `nodeId` or under their own. A tab
@@ -334,9 +340,9 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
   `rejected` with the server's current version of the record (once for each record); the rest of the push goes
   through. `SyncBackend` drops the refused change from its outbox, takes the server's version (or drops
   its copy if the server has none it may see), and calls `onRejected`, whose `local` is the refused record as the
-  user had it: the place to keep it for them. Earlier edits of the record still queued
-  then go on their own (not in based mode, which pushes one change per record, nor where pushes are `atomic`). A change refused only for its
-  stamp (`VERSION_AHEAD`) keeps the edit and is pushed again under a new stamp.
+  user had it: the place to keep it for them. Earlier edits of the record still queued stay on the device and go on
+  their own (not in based mode, which pushes one change per record, nor where pushes are `atomic`). A change refused
+  only for its stamp (`VERSION_AHEAD`) keeps the edit and is pushed again under a new stamp.
 - **Versions are bounded.** The server refuses (`VERSION_AHEAD`) a version that isn't a well-formed HLC
   timestamp or is more than `maxClockSkewMs` (default 5 minutes) ahead of its clock, field versions
   included. A counter of more than six digits counts for the time it would carry over to.

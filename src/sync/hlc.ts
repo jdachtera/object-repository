@@ -132,7 +132,7 @@ export function hlcPast(version: string, nodeId: string): string | null {
 
 /**
  * A version just past `version` and before any its device makes after that: for what a server stores in place of that
- * device's change, which an edit made since goes over all the same.
+ * device's change, or the device itself, which an edit made since goes over all the same.
  */
 export const hlcInPlace = (version: string, nodeId: string): string => `${version}~${nodeId}`;
 

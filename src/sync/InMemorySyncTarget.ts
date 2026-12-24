@@ -1,5 +1,5 @@
 import type { Context } from "../core/types.ts";
-import { LoggedRecord, recordKey } from "./merge.ts";
+import { LoggedRecord, isUnaware, recordKey } from "./merge.ts";
 import { notifyAll } from "./notify.ts";
 import type {
   SyncChange,
@@ -75,9 +75,9 @@ export class InMemorySyncTarget implements SyncTarget {
           this.append(change);
           acknowledged.push(change.uuid);
           accepted.push(change);
+          if (change.version !== sent.version) conflicts.push(change); // its device is to have it as it is stored
           // … but a removal counts for all of them: a record its device made anew has to be made past it.
-          if (current?.kind === "removed" && change.version <= current.version) conflicts.push(current);
-          else if (change.version !== sent.version) conflicts.push(change); // its device is to have it as it is stored
+          if (current?.kind === "removed" && isUnaware(change, current)) conflicts.push(current);
         } else {
           // Server already holds a newer version — report it so the client adopts it.
           conflicts.push(current);

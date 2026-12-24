@@ -198,8 +198,10 @@ export interface SyncPushResult {
   /** Server-acknowledged uuids; the client may drop these from its outbox. */
   acknowledged: Uuid[];
   /**
-   * What the server holds in place of changes it rejected as conflicts, for the client's merge policy to resolve; also a
-   * removal that beats a field-level change it took.
+   * What the server holds in place of changes it rejected as conflicts, for the client's merge policy to resolve; also the
+   * removal a record stands at where the server took a field-level change of it that was made without knowing of that
+   * (`_deleted` among its `fieldVersions` is older, or missing), whichever of the two is later. Only the client can tell an
+   * edit, which brings the record back, from a record it has made anew under the uuid, which it then pushes as that.
    */
   conflicts: SyncChange[];
   /**

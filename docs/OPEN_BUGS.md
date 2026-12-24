@@ -29,7 +29,6 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 - `newly-hidden-field-refuses-edit`, probed in every mode: when a policy starts to hide a field, devices still hold it and send it with their next edit of each record. The server refuses that push (`FORBIDDEN`), and the edit goes to `onRejected`. The edit after it goes through. Needs a decision: refuse, or keep the stored value and take the rest.
 - `partition-move-field-level`, probed: with `fieldLevel`, a log split with `partition` and no `read` rule on the adapter, a record moved to another partition by a device that doesn't know a concurrent edit of another field arrives there with the old value of that field, and keeps it. With a `read` rule, as sync.md advises, it is right.
 - `whole-record-sync-loses-field`, probed, on rc.9 too: a `SyncBackend` without `fieldLevel` stores the whole record as its instance shows it. Where a transaction or a second manager writes another field of it at the same time, one of the two is lost though both are told it is stored. Turn `fieldLevel` on where that can happen.
-- `field-mode-seed-20040`, probed: one of 400 random histories of field-level sync ends with a value of a record that was removed. Not analysed.
 
 ## Low
 
