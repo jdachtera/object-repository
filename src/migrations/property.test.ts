@@ -49,6 +49,7 @@ import {
   plan,
   readBack,
   recordsOf,
+  ReferenceStore,
   scriptOf,
   seed,
   wrongCopies,
@@ -149,7 +150,7 @@ afterAll(async () => {
 let dbSeq = 0;
 const BACKENDS: Array<[string, () => Promise<Backend | null>]> = [
   // The reference itself: several migrations in one run against a run for each.
-  ["in-memory", async () => new InMemoryBackend()],
+  ["in-memory", async () => new ReferenceStore()],
   ["SQLite", async () => new SQLiteBackend(new DatabaseSync(":memory:"))],
   ["IndexedDB", async () => new IndexedDBBackend({ name: `property-${dbSeq++}` })],
   [
@@ -280,6 +281,16 @@ const REGRESSIONS: Scenario[] = ([
       mode: "plain",
       late: []
     },
+    // The same by a later deploy, whose application doesn't declare the index: every database refuses it, and the reference
+    // took it (found by crash.test.ts)
+    {
+      initial: [{ name: "d", type: "integer" }, { name: "g", type: "text" }, { name: "b", type: "boolean" }],
+      rows: [{ uuid: "r00", b: true }, { uuid: "r01", g: "true" }],
+      intents: [I("index", 2, 0, "text", true), I("copy", 1, 2)],
+      mode: "plain",
+      late: [],
+      cuts: [true]
+    },
     // a gated rename's release re-copied a scalar read as text: 0 became "0"
     {
       initial: [{ name: "b", type: "boolean" }, { name: "e", type: "json" }, { name: "a", type: "scalar" }, { name: "g", type: "text" }, { name: "h", type: "json" }],
@@ -347,7 +358,7 @@ describe("random migrations over random records", () => {
           const description = [`(${mode})`, ...describeSteps(planned, cuts)];
           if (!planned.steps.length) return;
           fc.pre(!(name === "MySQL (real)" && mariaDb && exceeds15Digits([...rows, ...late])));
-          const expected = await outcome(new InMemoryBackend(), initial, rows, scriptOf(planned, mode, late, cuts, true));
+          const expected = await outcome(new ReferenceStore(), initial, rows, scriptOf(planned, mode, late, cuts, true));
           // The one thing the reference could get wrong with every store: a rolled back index keeps nothing.
           if ("rows" in expected && mode !== "rollback") expect(wrongCopies(expected.rows, planned.indexes)).toEqual([]);
           const backend = (await make())!;
