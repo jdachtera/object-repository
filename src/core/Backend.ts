@@ -36,19 +36,38 @@ export interface Backend<_T = JsonObject> {
   /**
    * Queue a record to be written to `model` on the next `persist()`. `dirty`, when present, names
    * the top-level fields that actually changed since the caller's last-known-persisted state (an
-   * optimization hint, computed by `Repository` from its write baseline — ARCHITECTURE.md §12): a
-   * backend *may* use it to write only those fields instead of the whole record, but `record` is
-   * always the complete, authoritative row, so ignoring `dirty` is always correct.
+   * hint, computed by `Repository` from its write baseline — ARCHITECTURE.md §12): `record` is always the
+   * complete row, but the fields not named are in it as the caller knew them. The library's stores write
+   * only those named, and what another writer has changed of the others stays. A backend that ignores
+   * `dirty` stores what this caller has seen of the record.
    */
   save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[], insert?: InsertMode): void;
 
-  /** Queue a removal from `model` (soft-delete/tombstone for sync, §9) for the next `persist()`. */
-  remove(model: string, record: JsonObject, ctx: Context): void;
+  /**
+   * Queue a save in which nothing has changed since the record was read or stored. There is nothing to store for
+   * it, and writing the record all the same would undo what others have written since: so a repository queues it
+   * only where a backend asks for it with this method. A `SyncBackend` does: it tells it of a record the server
+   * hasn't got as it is here. Not sent over the wire: a server knows of no other copy than its own.
+   */
+  resave?(model: string, record: JsonObject, ctx: Context): void;
+
+  /**
+   * Queue a removal from `model` (soft-delete/tombstone for sync, §9) for the next `persist()`.
+   *
+   * With `where`, only while the record still matches it: that is judged in the flush, in one step with the
+   * removal, on the record as the flush's own saves leave it. One that doesn't match (or isn't there) is left
+   * alone, is not in `PersistResult.removed` and sends no event. With `unmet: "fail"` it fails the flush instead,
+   * which then stores nothing (`RemovalConditionError`), for a removal that others in the flush depend on.
+   * A backend from before 3.0.0 doesn't know these arguments and removes the record in any case.
+   */
+  remove(model: string, record: JsonObject, ctx: Context, where?: ExpressionNode, unmet?: UnmetRemoval): void;
 
   /**
    * Flush queued writes/removes. Resolves with what changed (drives cache + changelog). Takes the
    * whole queue in the call's first synchronous step, before any `await`; a flush that fails leaves
-   * nothing queued (and, where `capabilities.transactions` is set, stores none of it).
+   * nothing queued (and, where `capabilities.transactions` is set, stores none of it). But a flush a store
+   * couldn't begin (IndexedDB, while another tab keeps it from opening) goes back on the queue for the next one. A
+   * repository takes it off again for a transaction and for a write that is stored at once (`Repository.create`).
    */
   persist(ctx: Context): Promise<PersistResult>;
 
@@ -60,7 +79,8 @@ export interface Backend<_T = JsonObject> {
    * callback throws, and how a migration drops a page that failed half-queued. Without it, the next
    * `persist()` — anyone's — commits what was rolled back. So `RepositoryManager.transaction()`,
    * `migrate()` and `rollback()` refuse such a backend rather than leave it to chance. A decorator that
-   * forwards writes to an inner backend must forward this too.
+   * forwards writes to an inner backend must forward this too, unless it queues them itself and hands them on only in
+   * the step that flushes them (`PolicyBackend`): what is queued there then is someone else's.
    *
    * Optional in the type only so that a backend that never runs those (a read model, a test double)
    * needn't implement it.
@@ -81,7 +101,8 @@ export interface Backend<_T = JsonObject> {
   takePending?(): PendingQueue | undefined;
 
   /**
-   * Put writes `takePending` took back on the queue, ahead of anything queued since, in their order.
+   * Put writes `takePending` took back on the queue, ahead of anything queued since, in their order. The same ones may
+   * be put back once more, when a flush of them failed for a removal's condition (`RemovalConditionError`).
    */
   restorePending?(taken: PendingQueue): void;
 
@@ -111,6 +132,9 @@ export interface Backend<_T = JsonObject> {
  */
 export type InsertMode = "fail" | "ignore";
 
+/** What becomes of a removal whose condition isn't met (`Backend.remove`): it is left out, or it fails the flush. */
+export type UnmetRemoval = "ignore" | "fail";
+
 /** Writes `Backend.takePending` took off a queue: opaque, handed back to the same backend's `restorePending`. */
 export type PendingQueue = { readonly __pendingQueue: unique symbol };
 
@@ -127,6 +151,9 @@ export interface PersistedChange {
   dirty?: readonly string[];
   /** Set when queued via `save(..., insert)`: this write must not overwrite an existing record. */
   insert?: InsertMode;
+  /** Set when queued via `remove(..., where, unmet)`: what the record has to match to be removed. */
+  where?: ExpressionNode;
+  unmet?: UnmetRemoval;
 }
 
 /** One field of an index, with sort direction. */
@@ -173,14 +200,14 @@ export interface IndexSpec {
   /** A text index's language: Postgres's text search configuration, Mongo's `default_language`. Default: none (no stemming, no stop words). */
   language?: string;
   /**
-   * On a `text` index: the repository also stores the distinct words of the fields with every record
-   * (`__words_<name>`), which `search(query, { index })` reads through where the engine has no text search
+   * On a `text` index: the repository also stores the distinct words of each field with every record
+   * (`__words_<field>`), which `search(query, { index })` reads through where the engine has no text search
    * of its own (docs/VECTOR_SEARCH.md).
    */
   portable?: boolean;
   /**
    * A vector index over the one `vector()` field: HNSW on Postgres with pgvector. `portable: "compact"` also
-   * stores one bit per dimension with every record (`__vec_<name>`), which `nearest` ranks by where the
+   * stores about one bit per dimension with every record (`__vec_<field>`), which `nearest` ranks by where the
    * engine has no vector search of its own. Other engines build nothing for it.
    */
   vector?: { metric: VectorMetric; dimensions: number; portable?: "compact" };
@@ -200,7 +227,10 @@ export interface IndexSpec {
 /** One scalar field of a model, with its stored type — enough for a backend to build a real column. */
 export interface FieldSpec {
   name: string;
-  /** The stored-type tag (`text` / `integer` / `float` / `boolean` / `date` / `json` / `array` / `scalar`). */
+  /**
+   * The stored-type tag (`text` / `integer` / `float` / `boolean` / `date` / `json` / `array` / `scalar`), also
+   * `decimal(p,s)`, and `vector(n)`: text (`[0.1,0.2]`) that a store may keep in a vector column of its own.
+   */
   type: string;
   /**
    * While a rename's compatibility window is open, the legacy field that actually holds this field's
@@ -230,6 +260,12 @@ export interface SchemaAwareBackend {
    * store it has no model layout for can register the rest unchanged rather than lose them.
    */
   registeredIndexes?(model: string): IndexSpec[] | undefined;
+  /**
+   * The registered model that a read of `model` would read: `model` itself, or another one that the store takes it for
+   * (SQLite and, on some systems, MySQL compare the names of tables without case; Postgres cuts one to 63 bytes).
+   * `undefined` for none.
+   */
+  registeredAs?(model: string): string | undefined;
 }
 
 /**
@@ -444,19 +480,33 @@ export function isRelatedPushdown(backend: object): backend is RelatedPushdownBa
 
 /**
  * Optional capability: search a declared `text` index with the engine's own full-text search — Postgres
- * `tsvector @@ websearch_to_tsquery`, Mongo `$text` — ranked best first, under the plan's filter.
- * Matching and ranking are the engine's (stemming, stop words, its own score), so results differ between
- * engines; `null` where it can't (no such index, or a filter it can't compile), and `search` falls back
- * to the portable one. A `PolicyBackend` passes it on with its read filter in the plan.
+ * `tsvector @@ tsquery`, Mongo `$text`, SQLite's FTS5 — ranked best first, under the plan's filter. The query
+ * is the library's (`parseTextQuery`): what a person types is never the engine's syntax. Stemming, stop words, what
+ * a stored text's words are and how hits rank are the engine's, so results differ between engines; `null` where it
+ * can't (no such index, or a filter it can't compile), and `search` falls back to the portable one. A
+ * `PolicyBackend` passes it on with its read filter in the plan.
  */
 export interface TextSearchingBackend {
   /**
-   * Set where a score depends on records outside the plan's filter (SQLite's `bm25` weighs a word by how
+   * Whether a score depends on records outside the plan's filter (SQLite's `bm25` weighs a word by how
    * rare it is in the whole table). Under a read filter a `PolicyBackend` then answers `null`, since the
-   * scores would tell something about the records the filter leaves out.
+   * scores would tell something about the records the filter leaves out. So it does where this isn't said: `false`
+   * has to be.
    */
   readonly textScoresSpanTable?: boolean;
-  textSearch(plan: QueryPlan, index: string, query: string, ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null>;
+  /**
+   * Set where `textSearch` heeds its `options`. A backend or a layer from before 3.0.0 has it without them, and would
+   * answer for every word of the query where any of them is asked for: it isn't asked for that, and `search` is portable.
+   */
+  readonly textMatchesAny?: boolean;
+  /** `null` for a `match` it doesn't know, too. */
+  textSearch(plan: QueryPlan, index: string, query: string, ctx: Context, options?: TextSearchOptions): Promise<Array<{ row: JsonObject; score: number }> | null>;
+}
+
+/** How a text search reads its query. */
+export interface TextSearchOptions {
+  /** Whether a record has to hold every word and phrase of the query (`"all"`, the default) or any of them (`"any"`). */
+  match?: "all" | "any";
 }
 
 /** Narrow a backend to the native text search interface. */
@@ -472,6 +522,8 @@ export interface VectorSearch {
   metric: VectorMetric;
   /** How many hits to return. */
   limit: number;
+  /** How many records an approximate index should weigh before the best `limit` of them are returned; its own default without it. */
+  candidates?: number;
   /** Compare every matching vector instead of going through an approximate index. */
   exact: boolean;
 }
@@ -605,14 +657,74 @@ export function isPatching(backend: object): backend is PatchingBackend {
  * (Mongo `updateMany`, SQL `UPDATE ... WHERE`). The peer of `PatchingBackend` for the set-based
  * case; backends that can't omit it and the Repository falls back to query-then-write. Returns the
  * number of records the store reports as modified.
+ *
+ * `written`, when given, is for the uuids of those records: a backend that knows them adds each. A repository then
+ * patches several records in one call, each only as it was read and with its own value (an op that branches on
+ * the uuid), and knows which to try again. Without it (a backend may ignore the argument) it patches them one by one.
  */
 export interface MultiPatchingBackend {
-  patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context): Promise<number>;
+  patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context, written?: Uuid[]): Promise<number>;
 }
 
 /** Narrow a backend to the multi-patching interface. */
 export function isMultiPatching(backend: object): backend is MultiPatchingBackend {
   return typeof (backend as Partial<MultiPatchingBackend>).patchMany === "function";
+}
+
+/** What a rewrite makes of a stored record: the record to store (`dirty` as `Backend.save` takes it), its removal, or `null` to leave it. */
+export type Rewritten = { save: JsonObject; dirty?: readonly string[] } | { remove: true } | null;
+
+/**
+ * Optional capability: queue a write computed from the record as it stands when it is written. The migration
+ * runner writes its record passes with it, so the application can go on writing beside one: saved instead, a
+ * record would come back after its removal, and take fields back to what they were when the pass read them. A
+ * repository writes with it the patches a store can't compute (`Repository.patch`).
+ */
+export interface RewritingBackend {
+  /**
+   * Queue a rewrite of `uuid` for the next `persist()`, which hands `change` the stored record and writes what it
+   * returns, with no write of another client's in between: the two are one step for every record. A record that
+   * is gone by then stays gone, and `change` isn't called. `change` is synchronous, computes from its argument
+   * alone, and is called again where the store has to start over. The rewrites of a persist are written in the order
+   * they were queued, before its saves, and count towards its result and its events like those; `discardPending`,
+   * `takePending` and `restorePending` cover them. Queue no other write of the same record beside one.
+   */
+  queueRewrite(model: string, uuid: Uuid, change: (stored: JsonObject) => Rewritten, ctx: Context): void;
+  /**
+   * How many rewrites one `persist()` had better hold, where it has to make all of them again once a record of one was
+   * written meanwhile (D1): many at once would be a long while in which that can happen. Unset: any number.
+   */
+  readonly rewritesPerPersist?: number | undefined;
+  /** Set where a persist writes its rewrites in a step of their own (Mongo): they stay when the rest of it is refused. */
+  readonly rewritesApart?: boolean;
+}
+
+/**
+ * Optional capability: hold a `persist()` to a record that was read before it. A `PolicyBackend` asks its rules about the
+ * record a write replaces, and has the store look at it again as it writes.
+ */
+export interface CheckingBackend {
+  /**
+   * Queue a look at the record `uuid` for the next `persist()`, which hands `check` the record as it is stored (`undefined`:
+   * there is none) before anything of that persist is written, and lets no other client's write of the record in between that
+   * and its own. What `check` throws fails the persist, which stores nothing. It is synchronous, and is called again
+   * where the store has to start over. `discardPending`, `takePending` and `restorePending` cover it as they do the writes.
+   *
+   * It may bring a record that the persist saves with `dirty` up to the one it is handed, in place, in the other fields:
+   * so a store that writes them takes them from the record it was given to save, after its checks, and a layer that
+   * passes this on passes on the records themselves.
+   */
+  queueCheck(model: string, uuid: Uuid, check: (stored: JsonObject | undefined) => void, ctx: Context): void;
+}
+
+/** Narrow a backend to the checking interface. */
+export function isChecking(backend: object): backend is CheckingBackend {
+  return typeof (backend as Partial<CheckingBackend>).queueCheck === "function";
+}
+
+/** Narrow a backend to the rewriting interface. */
+export function isRewriting(backend: object): backend is RewritingBackend {
+  return typeof (backend as Partial<RewritingBackend>).queueRewrite === "function";
 }
 
 /**

@@ -1,5 +1,6 @@
 import type { Context } from "../../core/types.ts";
 import type { Transport, WireError, WireRequest, WireResponse, WireUnsubscribe } from "../../core/Transport.ts";
+import { deliverEvent } from "../deliverEvent.ts";
 import { attachLineReader, type DuplexLike } from "./ndjson.ts";
 
 export type { DuplexLike } from "./ndjson.ts";
@@ -13,7 +14,7 @@ export interface StreamTransportOptions {
   onHello?: (hello: Record<string, unknown>) => void;
   /** Called when the underlying stream closes. */
   onClose?: () => void;
-  /** Called when the server sends an `{ type: "error", error }` frame or the stream errors. */
+  /** Called when the server sends an `{ type: "error", error }` frame, the stream errors, or a listener of the change feed throws. */
   onError?: (error: WireError | Error) => void;
 }
 
@@ -53,6 +54,8 @@ export class StreamTransport implements Transport {
     { resolve: (response: WireResponse) => void; reject: (error: Error) => void }
   >();
   private readonly listeners = new Set<(event: unknown) => void>();
+  /** What an `error` frame said that nothing has followed yet: why the server closes the connection, if it does. */
+  private lastError: string | undefined;
   public serverHello: Record<string, unknown> | null = null;
 
   constructor(
@@ -104,6 +107,7 @@ export class StreamTransport implements Transport {
   }
 
   private wire(stream: DuplexLike): void {
+    this.lastError = undefined;
     if (this.options.hello) {
       stream.write(JSON.stringify({ ...this.options.hello, type: "hello" }) + "\n");
     }
@@ -121,12 +125,12 @@ export class StreamTransport implements Transport {
       onClose: () => {
         if (this.stream === stream) this.stream = null;
         this.connecting = null;
-        this.failAllPending("Stream connection closed");
+        this.failAllPending(this.lastError ?? "Stream connection closed");
         this.options.onClose?.();
       },
       onError: (err) => {
         this.options.onError?.(err);
-        this.failAllPending(err.message || "Stream connection error");
+        this.failAllPending(this.lastError ?? (err.message || "Stream connection error"));
       },
     });
   }
@@ -176,6 +180,7 @@ export class StreamTransport implements Transport {
       return;
     }
     if (!message || typeof message !== "object") return;
+    this.lastError = undefined;
     if (message.type === "response") {
       const entry = this.pending.get(message.id);
       if (entry) {
@@ -183,13 +188,16 @@ export class StreamTransport implements Transport {
         entry.resolve(message.response);
       }
     } else if (message.type === "event") {
-      for (const listener of this.listeners) listener(message.event);
+      deliverEvent(message.event, this.listeners, this.options.onError);
     } else if (message.type === "hello") {
       this.serverHello = message;
       this.options.onHello?.(message);
     } else if (message.type === "error") {
-      this.options.onError?.(message.error);
-      this.failAllPending(message.error?.message ?? "Stream protocol error");
+      // It answers no request: the server refuses a feed opened before the handshake, say, and answers the
+      // handshake all the same. Where it is about the connection, the server closes that, and the requests fail with it.
+      const { code, message: text } = (message.error ?? {}) as { code?: unknown; message?: unknown };
+      this.lastError = typeof text === "string" ? text : "Stream protocol error";
+      this.options.onError?.(typeof code === "string" && text === this.lastError ? message.error : new Error(this.lastError));
     }
   }
 }

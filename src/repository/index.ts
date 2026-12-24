@@ -11,7 +11,9 @@ export type { RepositoryManagerOptions, DefineConfig, TransactionScope } from ".
 export { QueryCollection, type GroupOptions } from "./QueryCollection.ts";
 export type { Queryable, Page, ReadOptions, GroupKey, GroupedRow, VectorKeys } from "./QueryCollection.ts";
 export type { NearestOptions } from "./nearest.ts";
-export { derivedFieldName } from "./derived.ts";
+export type { WordSearch } from "./wordSearch.ts";
+export { mergeRanked } from "./mergeRanked.ts";
+export { derivedFieldNames } from "./derived.ts";
 export { liveQuery } from "./liveQuery.ts";
 export type { LiveQuery, LiveState } from "./liveQuery.ts";
 export { SOFT_DELETE_FIELD } from "./RepositoryManager.ts";

@@ -5,6 +5,7 @@ import type { Expression } from "../../expressions/Expression.ts";
 import { parse } from "../../expressions/parse.ts";
 import { getPath } from "../../expressions/path.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
+import { TextMap } from "../../expressions/textKeys.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
 
 /**
@@ -160,7 +161,7 @@ export function uniqueKey(record: JsonObject, key: string[] | UniqueKeySpec): st
  */
 export function sameBatchConflict(changes: PersistedChange[], keys: ReadonlyArray<string[] | UniqueKeySpec>): string[] | null {
   for (const key of keys) {
-    const seen = new Map<string, string>(); // key → uuid
+    const seen = new TextMap<string, string>(); // key → uuid
     for (const change of changes) {
       const value = uniqueKey(change.record, key);
       if (value === null) continue;

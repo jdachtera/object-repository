@@ -36,8 +36,15 @@ import type { JsonValue } from "../core/types.ts";
 /** A MongoDB filter document. */
 export type MongoFilter = Record<string, unknown>;
 
-/** Parse a MongoDB filter document into the portable expression AST (throws on anything unsupported). */
+/**
+ * Parse a MongoDB filter document into the portable expression AST (throws on anything unsupported).
+ *
+ * The document is a program, not data: a value taken from a request as it is may be `{ "$ne": "" }`, which matches where
+ * the application asks for one text. Check that it is the string or number meant, or build the condition with `eq()`.
+ */
 export function parseMongoFilter(filter: MongoFilter): Expression {
+  // A list or a number has no conditions, and would match everything.
+  if (typeof filter !== "object" || filter === null || Array.isArray(filter)) throw new Error("A Mongo filter is an object of conditions.");
   const clauses: Expression[] = [];
   for (const [key, value] of Object.entries(filter)) {
     if (key === "$and") clauses.push(and(...asFilters(value).map(parseMongoFilter)));
@@ -74,6 +81,7 @@ function fieldClause(field: string, condition: unknown): Expression {
     if (op === "$regex") parts.push(regexClause(field, operand, caseInsensitive));
     else parts.push(fieldOperator(field, op, operand));
   }
+  if (parts.length === 0) throw new Error(`$options on field "${field}" needs a $regex.`); // no condition, it would match everything
   return parts.length === 1 ? parts[0]! : and(...parts);
 }
 

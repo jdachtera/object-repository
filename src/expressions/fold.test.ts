@@ -39,6 +39,21 @@ describe("the reference", () => {
   it("folds case, accents and compatibility forms", () => {
     expect(["Zoë", "ＺＯＥ", "Ñúñez", "Ångström", "ﬁ", "straße"].map(foldText)).toEqual(["zoe", "zoe", "nunez", "angstrom", "fi", "straße"]);
   });
+
+  it("takes a long run of marks out of order as fast as any other text", () => {
+    const start = performance.now();
+    expect(foldText(`Zo${"\u0301\u0327".repeat(50_000)}\u0308e`)).toBe("zoe");
+    expect(performance.now() - start).toBeLessThan(1_000);
+  });
+
+  it("folds the text to look for once, not for each record", () => {
+    const start = performance.now();
+    for (const option of [{ fold: true }, { caseInsensitive: true }]) {
+      const filter = includesText("name", "Aa".repeat(200_000), option);
+      for (let i = 0; i < 500; i++) expect(filter.match({ name: "Ann" })).toBe(false);
+    }
+    expect(performance.now() - start).toBeLessThan(1_500);
+  });
 });
 
 describe("folded matching on every engine", () => {

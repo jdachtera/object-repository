@@ -3,10 +3,13 @@ import { InMemoryBackend } from "./memory/InMemoryBackend.js";
 import { SQLiteBackend } from "./sqlite/SQLiteBackend.js";
 import { PolicyBackend, PolicyError, type AccessPolicy } from "./decorators/PolicyBackend.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
-import { text } from "../properties/factories.js";
-import { all, eq } from "../expressions/index.js";
+import { integer, text } from "../properties/factories.js";
+import { all, any, compare, eq, field, inList, lit, lt, neq, not, or } from "../expressions/index.js";
+import type { Expression } from "../expressions/Expression.js";
+import { onEveryEngine, useEngines } from "../testing/engines.testutil.js";
 import type { Context, JsonObject } from "../core/types.js";
 import type { QueryPlan, ExpressionNode } from "../core/QueryPlan.js";
+import type { PatchOp } from "../core/Backend.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
@@ -55,13 +58,17 @@ describe("PolicyBackend (backend level)", () => {
     expect(denied).toEqual([]);
   });
 
-  it("denies writes to records the context does not own", () => {
-    const inner = new InMemoryBackend();
-    const backend = new PolicyBackend(inner, ownerPolicy);
+  it("denies writes to records the context does not own", async () => {
+    const { backend, inner } = seeded();
+    await backend.persist(ctxFor("alice"));
     expect(() => backend.save("Note", { uuid: "x", owner: "alice" }, ctxFor("bob"))).toThrow(PolicyError);
-    // remove is gated the same way; an owned remove is allowed and reaches the inner store
-    expect(() => backend.remove("Note", { uuid: "x", owner: "alice" }, ctxFor("bob"))).toThrow(PolicyError);
-    expect(() => backend.remove("Note", { uuid: "x", owner: "alice" }, ctxFor("alice"))).not.toThrow();
+    // A removal is judged by the stored record, whatever the caller says of it, so when it is persisted; an
+    // owned one is allowed and reaches the inner store.
+    backend.remove("Note", { uuid: "n1", owner: "bob" }, ctxFor("bob"));
+    await expect(backend.persist(ctxFor("bob"))).rejects.toThrow(PolicyError);
+    backend.remove("Note", { uuid: "n1" }, ctxFor("alice"));
+    await backend.persist(ctxFor("alice"));
+    expect(await inner.queryUuids(plan("Note"), ctxFor("alice"))).toEqual(["n2", "n3"]);
   });
 
   it("queryUuids and count are policy-scoped (native count on a counting store, fallback otherwise)", async () => {
@@ -94,6 +101,19 @@ describe("PolicyBackend (backend level)", () => {
     const seen = aliceListener.mock.calls.map((call) => (call[0] as JsonObject).uuid);
     expect(seen).toContain("n1");
     expect(seen).not.toContain("n2");
+  });
+
+  it("a rule that throws for one listener keeps the event from it, and fails nobody's write", async () => {
+    const backend = new PolicyBackend(new InMemoryBackend(), { ...ownerPolicy, read: (_model, ctx) => eq("owner", ctx.identity!.id) });
+    // As a server's own repositories do, defined under the system context to say what the models are.
+    const anonymous = vi.fn();
+    backend.changes(anonymous, { identity: null });
+    const alice = vi.fn();
+    backend.changes(alice, ctxFor("alice"));
+    backend.save("Note", { uuid: "n1", owner: "alice" }, ctxFor("alice"));
+    await backend.persist(ctxFor("alice"));
+    expect(anonymous).not.toHaveBeenCalled();
+    expect(alice).toHaveBeenCalledTimes(1);
   });
 
   it("drops removed events under a read policy (can't prove the deleted record was visible)", async () => {
@@ -156,6 +176,16 @@ describe("PolicyBackend authorizes the stored row, not just the record a client 
     expect(await stored(inner, "n1")).toMatchObject({ owner: "alice", text: "a1" });
   });
 
+  it("refuses a patch of the uuid, which would write one's own row over another tenant's", async () => {
+    const { inner, backend } = await seededStore();
+    const move: Record<string, PatchOp> = { uuid: { kind: "set", value: "n1" } };
+    for (const secured of [backend, new PolicyBackend(inner, { read: ownerPolicy.read })]) {
+      await expect(secured.patchMany!("Note", eq("uuid", "n3").serialize(), move, ctxFor("bob"))).rejects.toThrow(PolicyError);
+      await expect(secured.patch!("Note", "n3", move, ctxFor("bob"))).rejects.toThrow(PolicyError);
+    }
+    expect(await stored(inner, "n1")).toMatchObject({ owner: "alice", text: "a1" });
+  });
+
   it("refuses to delete another tenant's row", async () => {
     const { inner, backend } = await seededStore();
     backend.remove("Note", { uuid: "n1", owner: "bob" }, ctxFor("bob"));
@@ -213,4 +243,44 @@ describe("PolicyBackend authorizes the stored row, not just the record a client 
     await expect(remote.persist(ctxFor("bob"))).rejects.toThrow();
     expect(await stored(inner, "n1")).toMatchObject({ owner: "alice" });
   });
+});
+
+const engines = useEngines("plb_");
+onEveryEngine(engines, "a rule that compares with what the context doesn't hold gives nobody the records without a value", async (backend) => {
+  const nobody: Context = { identity: null };
+  const own = (ctx: Context) => ctx.identity?.id as never;
+  const rules: Record<string, (ctx: Context) => Expression> = {
+    eq: (ctx) => eq("owner", own(ctx)),
+    in: (ctx) => inList("owner", [own(ctx)]),
+    "beside another": (ctx) => or(eq("n", 1), eq("owner", own(ctx))),
+    "a value": (ctx) => compare(field("owner"), "=", lit(own(ctx))),
+    "no number": (ctx) => lt("n", Number(own(ctx))),
+    "neq, no number": (ctx) => neq("n", Number(own(ctx))),
+    "not": (ctx) => not(eq("owner", own(ctx))),
+    "an element": (ctx) => any("tags", eq("of", own(ctx)))
+  };
+  const answers: Record<string, unknown> = {};
+  for (const [name, rule] of Object.entries(rules)) {
+    const policy: AccessPolicy = { read: (_model, ctx) => rule(ctx), write: () => true };
+    const orm = new RepositoryManager({ backend: new PolicyBackend(backend, policy), context: nobody });
+    const notes = orm.define({ name: "plb_note", properties: { owner: text(), n: integer() } });
+    await orm.ready();
+    if (name === "eq") {
+      const records: JsonObject[] = [{ uuid: "a", owner: "ann", n: 1 }, { uuid: "b", n: 2 }, { uuid: "c" }];
+      for (const record of records) backend.save("plb_note", { ...record, tags: [{ is: "x" }] }, nobody);
+      await backend.persist(nobody);
+    }
+    answers[name] = [(await notes.all().sort("uuid").list()).map((note) => note.uuid).join(), await notes.all().count()];
+  }
+  expect(answers).toEqual({
+    eq: ["", 0],
+    in: ["", 0],
+    "beside another": ["a", 1],
+    "a value": ["", 0],
+    "no number": ["", 0],
+    "neq, no number": ["a,b,c", 3],
+    not: ["a,b,c", 3],
+    "an element": ["", 0]
+  });
+  return answers;
 });

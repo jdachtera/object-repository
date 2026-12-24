@@ -23,7 +23,8 @@
  * deferred contract survives the migration being edited or deleted months later.
  */
 import type { DecimalType } from "../core/decimal.ts";
-import type { FieldSpec, IndexSpec } from "../core/Backend.ts";
+import type { VectorType } from "../core/vector.ts";
+import type { FieldSpec, IndexField, IndexSpec } from "../core/Backend.ts";
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import type { Context, JsonObject, JsonValue } from "../core/types.ts";
 import type { Expression } from "../expressions/Expression.ts";
@@ -33,13 +34,14 @@ export type Phase = "expand" | "contract";
 
 /**
  * The ORM's stored-type tags — the same vocabulary `define` uses, mapped to native column types per
- * dialect, so a migration never hard-codes engine types.
+ * dialect, so a migration never hard-codes engine types. A `vector()` field is `vector(<dimensions>)`.
  */
-export type StoredType = "text" | "integer" | "bigint" | DecimalType | "float" | "boolean" | "date" | "json" | "array" | "scalar";
+export type StoredType = "text" | "integer" | "bigint" | DecimalType | VectorType | "float" | "boolean" | "date" | "json" | "array" | "scalar";
 
 /**
  * A portable per-record rewrite. Returning `null` removes the record. Receives the *stored* JSON form
- * (below the Repository's encode/decode), so it sees exactly what the backend holds.
+ * (below the Repository's encode/decode), so it sees exactly what the backend holds. It is called again for a
+ * record the application changed before the result was written, so it computes from the record alone.
  */
 export type RecordTransform = (record: Readonly<JsonObject>, model: string) => JsonObject | null;
 
@@ -81,10 +83,15 @@ export type MigrationOp =
   /**
    * Compute what a `portable` index keeps, for the records already stored. `addIndex` records one after
    * itself (expand); a gated migration runs it again as a contract, for what older builds wrote meanwhile.
+   * They run after every other op, and a phase gets one for each index whose fields it rewrote natively
+   * (`withFills`).
    */
   | { kind: "fillIndex"; model: string; index: IndexSpec; phase: Phase }
   | { kind: "dropIndex"; model: string; index: string }
   | { kind: "rawSql"; dialect: "postgres" | "mysql" | "*"; statement: string; params: JsonValue[]; phase: Phase };
+
+/** An index as a migration declares it: a field by its name, as `define()` takes one, or as `{ path }`. */
+export type IndexInput = Omit<IndexSpec, "fields"> & { fields: Array<string | IndexField> };
 
 /** A migration's ops split by phase. The contract half is what the version gate withholds. */
 export interface PhasedOps {
@@ -97,7 +104,7 @@ export interface PhasedOps {
  * until the runner has the full op list, classified and phased.
  */
 export interface MigrationBuilder {
-  createModel(model: string, fields: FieldSpec[], indexes?: IndexSpec[]): void;
+  createModel(model: string, fields: FieldSpec[], indexes?: IndexInput[]): void;
   dropModel(model: string): void;
   addField(model: string, field: string, type: StoredType, options?: { fill?: JsonValue }): void;
   dropField(model: string, field: string): void;
@@ -116,8 +123,17 @@ export interface MigrationBuilder {
    * text: an `array`, `scalar` or `json` value arrives as its JSON text.
    */
   copyField(model: string, from: string, to: string, type: StoredType, options?: { overwrite?: boolean; fromType?: StoredType }): void;
-  /** A `portable` index's field is also computed for the stored records (`fillIndex`), page by page. */
-  addIndex(model: string, index: IndexSpec): void;
+  /**
+   * Add an index. For a `portable` one this also creates the fields it keeps (`addField`) and computes them
+   * for the stored records (`fillIndex`), page by page.
+   */
+  addIndex(model: string, index: IndexInput): void;
+  /**
+   * Compute again what a `portable` index keeps, for the stored records whose copy isn't their value's. Only
+   * needed after something the library can't follow has rewritten an indexed field, such as `sql()`: every
+   * other operation leaves the copies right.
+   */
+  fillIndex(model: string, index: IndexInput): void;
   dropIndex(model: string, name: string): void;
   /**
    * Portable record rewrite. `transformId` keys into `Migration.transforms`; `fields` is the dirty hint.
@@ -170,6 +186,13 @@ export interface MigrateOptions {
   /** Overrides the manager's declared value, for a migration run with no model definitions loaded. */
   minSupportedSchemaVersion?: number;
   /**
+   * Contracts to give up, by migration name: what an earlier run left owed is recorded as done, and none of
+   * its steps runs, now or later. For one that a later migration has overtaken (`CONTRACT_OVERTAKEN`), or
+   * that is no longer wanted and holds a later one up (`PHASE_REORDER`). What is still wanted of it goes into
+   * a new migration. A name that owes nothing is passed over, so the option can stay in a deploy script.
+   */
+  settleContracts?: readonly string[];
+  /**
    * How to resume a page an earlier run was interrupted writing, when its op is not safe to apply
    * twice and the store couldn't commit the page with its resume marker (see `MigrationInterruptedError`).
    * `"reapply"` runs the page again; `"skip"` treats it as done. Unset, such a resume refuses.
@@ -199,6 +222,8 @@ export interface MigrationReport {
   deferred: DeferredContract[];
   /** Contracts the gate now permits, which `applyContracts` would run. Empty once they have run. */
   releasable: DeferredContract[];
+  /** Contracts given up in this call (`MigrateOptions.settleContracts`), when there were any. */
+  settled?: DeferredContract[];
 }
 
 /** A destructive change the gate is holding back, and exactly why. */
@@ -218,6 +243,7 @@ export interface DeferredContract {
 }
 
 export type MigrationWarningCode =
+  | "CONTRACT_OVERTAKEN"
   | "COMPAT_WINDOW_OPEN"
   | "LEGACY_COLUMN_AUTHORITATIVE"
   | "RAW_SQL_NOT_PORTABLE"
@@ -231,6 +257,7 @@ export type MigrationBlockerCode =
   | "SCHEMA_UNKNOWN"
   | "NARROWING_RETYPE"
   | "PHASE_REORDER"
+  | "CONTRACT_OVERTAKEN"
   | "INVALID_SCHEMA_VERSION"
   | "JOURNAL_INCONSISTENT"
   | "UNRECOVERABLE_CONTRACT"
@@ -269,6 +296,8 @@ export interface MigrationPlan {
   deferred: DeferredContract[];
   /** What `applyContracts: true` would destroy right now. */
   releasable: DeferredContract[];
+  /** What `settleContracts` would give up, when it names a contract that is owed. */
+  settled?: DeferredContract[];
   warnings: MigrationWarning[];
   blockers: MigrationBlocker[];
 }

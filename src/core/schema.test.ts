@@ -74,6 +74,34 @@ describe("without versions, the fingerprint still rules", () => {
   });
 });
 
+describe("an advertisement that isn't one", () => {
+  const deep = JSON.parse("[".repeat(5_000) + "]".repeat(5_000)) as never;
+  it.each([
+    ["text", "7" as never],
+    ["a list", [7] as never],
+    ["nothing", null as never],
+    ["a version of another type", { schemaVersion: "7" as never }],
+    ["no version", { schemaVersion: null as never }],
+    ["a version nested too deep for the stack", { schemaVersion: deep }],
+    ["a version without a text of its own", { schemaVersion: { toString: 1, toJSON: 1 } as never }],
+    ["a floor of another type", { schemaVersion: 7, minSupportedSchemaVersion: {} as never }],
+    ["a fingerprint of another type", { schemaVersion: 7, fingerprint: 5 as never }],
+    ["a fingerprint nested too deep for the stack", { schemaVersion: 7, fingerprint: deep }],
+    ["a fingerprint without a text of its own", { schemaVersion: 7, fingerprint: { toString: 1 } as never }]
+  ])("is SCHEMA_INVALID, not an exception: %s", (_what, client) => {
+    expect(checkSchemaCompatibility(client, { schemaVersion: 7, fingerprint: "f" })).toMatchObject({ code: "SCHEMA_INVALID" });
+    expect(checkSchemaCompatibility({ schemaVersion: 7, fingerprint: "f" }, client)).toMatchObject({ code: "SCHEMA_INVALID" });
+  });
+
+  it("says what is wrong with a version, briefly", () => {
+    const message = (version: unknown) =>
+      (checkSchemaCompatibility({ schemaVersion: version as number }, { schemaVersion: 7 }) as { message: string }).message;
+    expect(message(NaN)).toBe("The client advertises schemaVersion NaN, which is not a non-negative integer.");
+    expect(message({})).toContain("schemaVersion an object,");
+    expect(message("x".repeat(100_000)).length).toBeLessThan(200);
+  });
+});
+
 describe("drift at the same version", () => {
   it("refuses equal versions whose models differ", () => {
     expect(

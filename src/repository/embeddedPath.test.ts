@@ -7,7 +7,8 @@
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";
 import { embedded, integer, text } from "../properties/factories.js";
-import { eq } from "../expressions/builders.js";
+import { eq, inList, neq, notInList } from "../expressions/builders.js";
+import type { Expression } from "../expressions/Expression.js";
 import { field, concat } from "../expressions/values.js";
 import { inc, set, unset, push } from "./patch.js";
 import { ValidationError } from "../properties/schema.js";
@@ -58,5 +59,29 @@ describe("patching inside an embedded() value", () => {
   });
   onEveryEngine(engines, "the same on every engine", scenario, undefined, {
     "Postgres (pg-mem)": "pg-mem has no row locks: concurrent guarded updates all see the old row and all win (real Postgres locks it)"
+  });
+});
+
+describe("a filter on a whole embedded() field", () => {
+  onEveryEngine(engines, "compares the value itself with a plain one", async (backend) => {
+    const define = () => new RepositoryManager({ backend }).define({ name: "emp_notes", properties: { n: integer(), data: embedded<unknown>() } });
+    const notes = define();
+    for (const [uuid, data] of Object.entries({ object: { city: "a" }, text: "a", number: 1, flag: true, list: ["a"], empty: {} })) await notes.create({ uuid, data });
+    await notes.create({ uuid: "none" });
+    const found = async (filter: Expression) => [(await define().all().filter(filter).list()).map((note) => note.uuid).sort(), await notes.all().filter(filter).count()];
+    const out = {
+      eq: await found(eq("data", "a")),
+      eqNumber: await found(eq("data", 1)),
+      eqFlag: await found(eq("data", true)),
+      neq: await found(neq("data", "a")),
+      inList: await found(inList("data", ["a", true])),
+      notInList: await found(notInList("data", ["a", true])),
+      absent: await found(eq("data", "city"))
+    };
+    expect(out.eq).toEqual([["text"], 1]);
+    expect(out.neq).toEqual([["empty", "flag", "list", "none", "number", "object"], 6]);
+    expect(out.inList).toEqual([["flag", "text"], 2]);
+    await notes.patchWhere(eq("data", "a"), { n: 7 });
+    return { ...out, patched: await found(eq("n", 7)) };
   });
 });

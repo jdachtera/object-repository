@@ -5,6 +5,7 @@
  */
 import { describe, it, expect } from "vitest";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { HooksBackend } from "../backends/decorators/HooksBackend.js";
 import { BackendAdapter } from "./BackendAdapter.js";
 import { InProcessTransport } from "./InProcessTransport.js";
 import { RemoteBackend } from "./RemoteBackend.js";
@@ -76,6 +77,10 @@ describe("BackendAdapter options form: writes are validated against the server's
     ["the sync layer's bookkeeping", { uuid: "p1", title: "x", _version: "9" }],
     ["a field named after an Object.prototype method", { uuid: "p1", title: "x", hasOwnProperty: 1 }],
     ["a constructor field", { uuid: "p1", title: "x", constructor: "x" }],
+    // (JSON's own reader makes infinity of `1e999`, which nothing can write again)
+    ["a number past what a double holds", { uuid: "p1", title: "x", views: JSON.parse("1e999") }],
+    ["one in an embedded() field", { uuid: "p1", title: "x", meta: JSON.parse('{"list":[1,{"n":-1e999}]}') }],
+    ["one in a field nobody declared", { uuid: "p1", title: "x", rank: JSON.parse("1e999") }],
     ["a uuid that isn't a string", { uuid: ["p1"], title: "x" }],
     ["a record that isn't an object", ["p1"]]
   ])("refuses %s with VALIDATION_FAILED and writes nothing", async (_label, record) => {
@@ -93,6 +98,18 @@ describe("BackendAdapter options form: writes are validated against the server's
     const { store, adapter } = server();
     expect((await persist(adapter, [{ model: "Post", record: { uuid: "p1", title: "x", fromNewerBuild: 1 } }])).ok).toBe(true);
     expect((await stored(store, "Post"))[0]).toMatchObject({ fromNewerBuild: 1 });
+  });
+
+  it("refuses in a field the model doesn't declare what no declared one may hold either", async () => {
+    const { store, adapter } = server();
+    const nested = (levels: number): unknown => (levels ? [nested(levels - 1)] : 1);
+    for (const note of ["a\u0000b", { deep: ["a\u0000b"] }, { "a\u0000b": 1 }, nested(501)]) {
+      for (const record of [{ title: "Hi", note }, { title: "Hi", meta: { note } }]) {
+        expect([record, await persist(adapter, [{ model: "Post", record: { uuid: "p1", ...record } }])]).toMatchObject([record, { ok: false, error: { code: "VALIDATION_FAILED" } }]);
+      }
+    }
+    expect(await stored(store, "Post")).toEqual([]);
+    expect(await persist(adapter, [{ model: "Post", record: { uuid: "p1", title: "Hi", note: nested(400), meta: { note: nested(400) } } }])).toMatchObject({ ok: true });
   });
 
   it("checks embedded relations against their own model", async () => {
@@ -247,6 +264,16 @@ describe("BackendAdapter options form: malformed requests", () => {
     store.save = (model, record, c, dirty, insert) => (seen.push(dirty), save(model, record, c, dirty, insert));
     await persist(adapter, [{ model: "Post", record: { uuid: "p1", title: "y" }, dirty: ["title", "constructor", "__proto__", "toString"] }]);
     expect(seen[0]).toEqual(["title", "views"]); // views: absent, so its default was filled in
+  });
+
+  it("hands on a removal by its uuid alone, whatever else the client says of the record", async () => {
+    const { store, orm } = server();
+    const heard: JsonObject[] = [];
+    const beforeRemove = (_model: string, record: JsonObject) => void heard.push(record);
+    const adapter = new BackendAdapter({ backend: new HooksBackend(store, { beforeRemove, afterRemove: beforeRemove }), models: orm });
+    await persist(adapter, [{ model: "Author", record: { uuid: "a", name: "ann" } }]);
+    await persist(adapter, [], [{ model: "Author", record: { uuid: "a", name: "somebody else", isLocked: false } }]);
+    expect([heard, await stored(store, "Author")]).toEqual([[{ uuid: "a" }, { uuid: "a" }], []]);
   });
 
   it("refuses an unknown insert mode and malformed paging", async () => {

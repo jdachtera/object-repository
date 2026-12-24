@@ -4,22 +4,27 @@ import type {
   Backend,
   ChangeEvent,
   ChangeListener,
+  CheckingBackend,
   CountingBackend,
   FieldSpec,
   IndexSpec,
   MultiPatchingBackend,
   RawQueryable,
+  RewritingBackend,
+  Rewritten,
   SchemaAwareBackend,
   PatchOp,
   PatchingBackend,
   PersistResult,
+  TextSearchOptions,
   PersistedChange,
   Unsubscribe,
   UpsertingBackend,
   PendingQueue,
-  InsertMode
+  InsertMode,
+  UnmetRemoval
 } from "../../core/Backend.ts";
-import { parseTextQuery } from "../../expressions/textSearch.ts";
+import { askedTerms, holdWords, scoreRecords, textWords, type AskedTerm, type TextQuery } from "../../expressions/textSearch.ts";
 import { ProvisionWarning, isReservedModel } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../core/types.ts";
 import type { QueryPlan, Comparator, AggregatePlan, AggregateResultRow, AggregateStage, ExpressionNode, DatePart, ValueNode, TextMode } from "../../core/QueryPlan.ts";
@@ -29,19 +34,31 @@ import type { ExpressionVisitor } from "../../expressions/visitor.ts";
 import type { ValueExpr, ValueVisitor } from "../../expressions/values.ts";
 import type { ArithOp } from "../../core/QueryPlan.ts";
 import { parse } from "../../expressions/parse.ts";
-import { NUMERIC_TEXT_SOURCE, parseValue } from "../../expressions/values.ts";
-import { asciiLower } from "../../expressions/nodes.ts";
+import { MAX_DATE, NUMERIC_TEXT_SOURCE, add, applyFn, concat, nodeOf, parseValue, timezoneName } from "../../expressions/values.ts";
+import { asciiLower, foldText } from "../../expressions/nodes.ts";
 import { nullsFirst } from "../../expressions/order.ts";
+import { LONGEST_FOUND_BY_STORE } from "../../expressions/findText.ts";
+import { swells } from "../../expressions/textGrowth.ts";
 import { bigintKeyOf, bigintOfKey, isBigintKey } from "../../core/bigint.ts";
-import { decimalKeyOf, decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts";
+import { decimalKeyOf, decimalKeyText, decimalSpec, isDecimalKey, ownDecimalKey } from "../../core/decimal.ts";
+import { vectorDimensions } from "../../core/vector.ts";
 import { collectValues, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
-import { scan } from "../util/scan.ts";
+import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
+import { PatchContentionError } from "../../repository/returning.ts";
+import { RemovalConditions, unmet } from "../util/removals.ts";
+import { DuplicateTries } from "../util/duplicateTries.ts";
+import { asStored } from "../util/ontoStored.ts";
+import {
+  queuedCheck, queuedRewrite, resolveRewrites, splitQueue, type QueuedCheck, type QueuedRewrite, type Resolved
+} from "../util/rewrites.ts";
+import { batches, bytesOf } from "../util/batches.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
-import { MigrationNotSupportedError } from "../../migrations/errors.ts";
+import { IndexConflictError, MigrationNotSupportedError } from "../../migrations/errors.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
-import { all, inList } from "../../expressions/builders.ts";
+import { all } from "../../expressions/builders.ts";
+import { hasNode } from "../../expressions/names.ts";
 import { getPath } from "../../expressions/path.ts";
-import { nullability } from "../sql/valueSql.ts";
+import { nullability, valueKind, type ValueKind } from "../sql/valueSql.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
 
 /** The unfiltered predicate, for a migration operation that touches every record. */
@@ -89,6 +106,7 @@ export interface MongoFindOptions {
   skip?: number;
   limit?: number;
   projection?: Record<string, 0 | 1>;
+  session?: MongoSession;
 }
 export interface MongoCursor {
   toArray(): Promise<Record<string, unknown>[]>;
@@ -106,8 +124,8 @@ export interface MongoCollection {
   find(filter: MongoFilter, options?: MongoFindOptions): MongoCursor;
   countDocuments(filter: MongoFilter): Promise<number>;
   aggregate(pipeline: object[]): MongoCursor;
-  createIndex(keys: Record<string, unknown>, options?: object): Promise<unknown>;
-  bulkWrite(operations: object[], options?: MongoWriteOptions): Promise<unknown>;
+  createIndex(keys: Record<string, any>, options?: object): Promise<unknown>;
+  bulkWrite(operations: readonly object[], options?: MongoWriteOptions): Promise<unknown>;
   updateOne(filter: MongoFilter, update: object, options?: { upsert?: boolean }): Promise<unknown>;
   updateMany(filter: MongoFilter, update: object): Promise<unknown>;
   /** Needed only by a migration's `dropIndex`; the real driver's `Collection` has it. */
@@ -178,18 +196,34 @@ export function objectIdIdentity(
     expressions: {
       read: (stored) => ({ $toString: stored }),
       // A computed id (a hex string) as the `ObjectId` a reference field holds; null stays null.
-      write: (id) => ({ $let: { vars: { v: id }, in: { $cond: [{ $eq: [{ $type: "$$v" }, "string"] }, { $toObjectId: "$$v" }, "$$v"] } } })
+      write: (id) => bound({ v: id }, { $cond: [{ $eq: [{ $type: "$$v" }, "string"] }, { $toObjectId: "$$v" }, "$$v"] })
     }
   };
+}
+
+/**
+ * The stored key `read` makes of what a document holds in a bigint() or decimal() field. A newer build may have
+ * written the type a migration has yet to give the field: an amount is the key it has at its own scale then, and
+ * anything else stays what it is, as in the in-memory store: a client may have stored it there before the field was
+ * declared (`decodeStored`). Refusing them would stop every query and every pass over the model's records.
+ */
+function heldKey(value: unknown, read: (value: unknown) => string | null): unknown {
+  try {
+    return read(value);
+  } catch {
+    return ((value as { _bsontype?: unknown })._bsontype === "Decimal128" ? ownDecimalKey(String(value)) : null) ?? value;
+  }
 }
 
 /** Map a stored document to an ORM record: extract `uuid` from the key, decode FK ids, drop `_id`. */
 function fromStored(doc: Record<string, unknown>, model: string, identity: MongoIdentity, natives: NativeFields = NO_NATIVES): JsonObject {
   const record: Record<string, unknown> = { ...doc, uuid: identity.decode(doc[identity.field]) };
   // A bigint() field holds a NumberLong (a number where the driver promotes a small one): its stored key.
-  for (const name of natives.bigints) if (record[name] !== undefined && record[name] !== null) record[name] = bigintKeyOf(record[name]);
+  for (const name of natives.bigints) if (record[name] !== undefined && record[name] !== null) record[name] = heldKey(record[name], bigintKeyOf);
   // A decimal() field holds a Decimal128: its stored key, from the amount it prints.
-  for (const [name, { precision, scale }] of natives.decimals) if (record[name] != null) record[name] = decimalKeyOf(record[name], precision, scale);
+  for (const [name, { precision, scale }] of natives.decimals) {
+    if (record[name] != null) record[name] = heldKey(record[name], (value) => decimalKeyOf(value, precision, scale));
+  }
   if (identity.field !== "uuid") delete record[identity.field];
   delete record._id; // BSON internal: the key for _id-identity (already extracted), or Mongo's auto id
   delete record[TTL_FIELD]; // the backend's own copy of the TTL fields' dates
@@ -235,8 +269,53 @@ class NativeFields {
   constructor(
     readonly bigints: ReadonlySet<string> = NO_FIELDS,
     readonly decimals: ReadonlyMap<string, { precision: number; scale: number }> = new Map(),
-    private readonly decimal128?: Decimal128Class
+    private readonly decimal128?: Decimal128Class,
+    /** The declared types; left out where the model isn't known (`compileMongoFilter` called alone). */
+    private readonly types?: ReadonlyMap<string, string>,
+    /** The paths the declared indexes name. */
+    private readonly indexed: ReadonlySet<string> = NO_FIELDS
   ) {}
+  /** Whether a stored value at `path` may be an array, or be inside one: unless its field is declared as a single value. */
+  maybeArray(path: string): boolean {
+    return this.types !== undefined && !isSingleValue(this.types.get(path.split(".")[0]!));
+  }
+  /** Whether the declared types are known. */
+  get declared(): boolean {
+    return this.types !== undefined;
+  }
+  type(path: string): string | undefined {
+    return this.types?.get(path);
+  }
+  /**
+   * The kind of value `node` has, as far as the declared types tell; `known` for all where they aren't given. A
+   * bigint() or a decimal() is read as its stored key, a text.
+   */
+  kind(node: ValueNode, known?: ValueKind): ValueKind | undefined {
+    if (!this.types) return known;
+    return valueKind(node, (path) => (this.bigints.has(path) || this.decimals.has(path) ? "text" : this.types!.get(path)));
+  }
+  /** Whether `path` is declared as a field of whole numbers. */
+  whole(path: string): boolean {
+    return ["integer", "date"].includes(this.types?.get(path) ?? "");
+  }
+  /**
+   * Whether a test for null at `path` can see to arrays: Mongo reads no index for one with `$type` beside it, so not
+   * where a declared index names the path, nor on an undeclared field, which may be a to-one relation.
+   */
+  nullsApartFromArrays(path: string): boolean {
+    return this.array(path) || (!this.indexed.has(path) && (path.includes(".") || this.types?.has(path) === true));
+  }
+  /**
+   * Whether a sort by `path` has to see to arrays itself: Mongo orders one by its least or greatest element, among the
+   * records that hold that alone. Not where a declared index names the path, which Mongo sorts by.
+   */
+  sortsApart(path: string): boolean {
+    return path !== "uuid" && this.maybeArray(path) && !this.indexed.has(path);
+  }
+  /** Whether `path` is an `array()` field. */
+  array(path: string): boolean {
+    return this.types?.get(path) === "array";
+  }
   bigint(name: string): boolean {
     return this.bigints.has(name);
   }
@@ -252,6 +331,8 @@ class NativeFields {
 }
 
 const NO_NATIVES = new NativeFields();
+/** The fields of a value whose own types nobody declared: an element of an array. */
+const UNDECLARED = new NativeFields(undefined, undefined, undefined, new Map());
 
 /**
  * A `bigint()` field's stored key (`core/bigint.ts`) computed from the NumberLong a document holds, inside
@@ -295,13 +376,32 @@ function decimalKeyExpr(stored: string, { precision, scale }: { precision: numbe
 
 function bigintKeyExpr(stored: string): MongoExpr {
   const digits = { $toString: { $add: [{ $toDecimal: stored }, { $toDecimal: "9223372036854775808" }] } };
+  const key = { $concat: ["\u0000", { $substrCP: ["00000000000000000000", 0, { $subtract: [20, { $strLenCP: "$$d" }] }] }, "$$d"] };
+  // A number that is none of the field's (`heldKey`): a fraction, or one out of the range.
+  const isWhole = { $and: [{ $gte: [stored, -(2 ** 63)] }, { $lt: [stored, 2 ** 63] }, { $eq: [{ $trunc: [stored, 0] }, stored] }] };
   return {
     $cond: [
       { $in: [{ $type: stored }, ["int", "long", "double", "decimal"]] },
-      { $let: { vars: { d: digits }, in: { $concat: ["\u0000", { $substrCP: ["00000000000000000000", 0, { $subtract: [20, { $strLenCP: "$$d" }] }] }, "$$d"] } } },
+      { $cond: [isWhole, bound({ d: digits }, key), null] },
       null
     ]
   };
+}
+
+/**
+ * `createIndex`, asked again where Mongo gave it up for the collection's sake: where two processes make a new one at once, by
+ * an index each, the second can find it gone (NamespaceNotFound). It may also answer that it has built the index and not
+ * have: see `MongoBackend.buildIndexes`.
+ */
+async function buildIndex(collection: MongoCollection, keys: Record<string, unknown>, options: object): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await collection.createIndex(keys, options);
+      return;
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code !== 26 || attempt === 5) throw error;
+    }
+  }
 }
 
 /** Every BSON type a stored value can have but `null`: what a unique index's key fields must hold. */
@@ -309,6 +409,19 @@ const NON_NULL_TYPES = ["double", "string", "object", "array", "binData", "objec
 
 /** How many keys one `$in` holds when `patchMany` updates and reads back the documents it matched. */
 const KEY_CHUNK = 10_000;
+
+/** The most terms a `$text` search is asked for, and the most of them searched for one by one (a pipeline has 1,000 stages). */
+const MAX_TEXT_TERMS = 5_000;
+const MAX_TEXT_SEARCHES = 500;
+/** How many documents a text search reads at a time to look for a phrase in. */
+const ROWS_CHUNK = 500;
+
+/**
+ * `items` in the runs whose keys one `$in` holds: `KEY_CHUNK` at most, and well inside the 16 MB of a Mongo
+ * command, two such lists too.
+ */
+const keyChunks = <T,>(items: readonly T[], keyOf: (item: T) => unknown = (item) => item): T[][] =>
+  batches(items, KEY_CHUNK, 6_000_000, (item) => bytesOf(keyOf(item)));
 
 /**
  * The top-level field where the backend keeps, for each field a TTL index is declared over, a BSON date
@@ -357,6 +470,15 @@ interface Copy {
 
 const copyShadow = (copy: Copy): string => (copy.kind === "ttl" ? ttlShadow(copy.path) : `${CI_FIELD}.${copy.path}`);
 
+/** Set the value at a dotted `path` of `doc`, as `$set` would: a replacement document takes no paths. */
+function setPath(doc: Record<string, unknown>, path: string, value: unknown): void {
+  const segments = path.split(".");
+  const last = segments.pop()!;
+  let at = doc;
+  for (const segment of segments) at = (at[segment] ??= {}) as Record<string, unknown>;
+  at[last] = value;
+}
+
 /** The copy of `value` a write stores, or `null` where the field holds nothing to copy (it is unset). */
 function copyValue(copy: Copy, value: unknown): unknown {
   if (copy.kind === "ttl") return ttlDate(value);
@@ -381,17 +503,31 @@ interface ListedIndex {
   name?: string;
   key?: Record<string, unknown>;
   unique?: boolean;
+  sparse?: boolean;
   expireAfterSeconds?: number;
   partialFilterExpression?: Record<string, unknown>;
+  /** A text index's: its fields, and the options that name a language. */
+  weights?: Record<string, unknown>;
+  default_language?: string;
+  language_override?: string;
 }
+
+/**
+ * The field a text index takes a document's own language from. Mongo's default is `language`, a name an
+ * application's model may well have: it refused a record with "de-DE" there, and stemmed one with "german" in
+ * German. No record has this one (a name that starts with `__` is the library's).
+ */
+const LANGUAGE_FIELD = "__language";
 
 /** The unique index on a key kept in `field`, as `createIndex` takes it. */
 const keyIndexOn = (field: string) => ({ keys: { [field]: 1 }, options: { unique: true, sparse: true } });
 
-/** One index to build: as `createIndex` takes it, and what to do with a refusal of it. */
+/** One index to build: as `createIndex` takes it, and what becomes of it. */
 interface IndexBuild {
   readonly keys: Record<string, unknown>;
   readonly options: Record<string, unknown>;
+  /** Mongo says that it is built. */
+  readonly built?: () => void;
   /** Resolves when the index is done without (reported, or another one serves); throws to fail the build. */
   readonly refused: (error: unknown) => Promise<void>;
 }
@@ -406,25 +542,49 @@ const errorCode = (error: unknown): unknown => (error as { code?: unknown } | nu
 const indexName = ({ keys, options }: IndexBuild): string =>
   typeof options.name === "string" ? options.name : Object.entries(keys).map(([path, direction]) => `${path}_${String(direction)}`).join("_");
 
-/**
- * Whether `listed` is the index `build` asked for: by name, or the same index under another name (Mongo
- * refuses to build that twice, but a compatible server may answer that it is there already).
- */
-function isBuilt(build: IndexBuild, listed: ListedIndex): boolean {
-  if (listed.name === indexName(build)) return true;
-  const { keys, options } = build;
-  return (
-    // As text: the order of the fields is part of the key.
-    JSON.stringify(listed.key) === JSON.stringify(keys) &&
-    Boolean(listed.unique) === Boolean(options.unique) &&
-    sameValue(listed.partialFilterExpression ?? null, options.partialFilterExpression ?? null)
-  );
-}
+/** The index a unique one is built as while a plain one holds its name (`MongoBackend.replaceIndex`). */
+const besideName = (name: string): string => `${name}__new`;
+
+/** What building or dropping an index fails with while another process does the same: gone, aborted, or there again otherwise. */
+const INDEX_RACES = new Set<unknown>([27, 85, 86, 276]);
 
 /** The field `path` whose TTL copy an index is keyed on, when it is keyed on one copy alone. */
 function ttlCopyPath(index: ListedIndex): string | undefined {
   const keys = Object.keys(index.key ?? {});
   return keys.length === 1 && keys[0]!.startsWith(`${TTL_FIELD}.`) ? keys[0]!.slice(TTL_FIELD.length + 1) : undefined;
+}
+
+/**
+ * The index among `listed` that is the one `keys` and `options` describe, whatever its name: Mongo builds no second one.
+ * (`sameValue` leaves out the order of an index's fields, which makes another index.)
+ */
+function sameIndex(listed: readonly ListedIndex[], keys: Record<string, unknown>, options: Record<string, unknown>): ListedIndex | undefined {
+  const order = Object.keys(keys).join("\0");
+  return listed.find(
+    (index) =>
+      sameValue(index.key, keys) &&
+      Object.keys(index.key ?? {}).join("\0") === order &&
+      Boolean(index.unique) === Boolean(options.unique) &&
+      Boolean(index.sparse) === Boolean(options.sparse) &&
+      index.expireAfterSeconds === options.expireAfterSeconds &&
+      sameValue(index.partialFilterExpression ?? null, options.partialFilterExpression ?? null)
+  );
+}
+
+/**
+ * Whether an index's partial filter matches no document of the model, so that a unique one guards nothing: a list of
+ * nothing, or an amount or a 64-bit integer compared with text, which is what a release before 3.0.0 made of
+ * `where: gte("price", "10")`.
+ */
+function matchesNothing(filter: unknown, natives: NativeFields): boolean {
+  const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
+  if (!isObject(filter)) return false;
+  return Object.entries(filter).some(([key, condition]) => {
+    if (key === "$and" || key === "$or") return Array.isArray(condition) && condition[key === "$and" ? "some" : "every"]((part) => matchesNothing(part, natives));
+    if (!isObject(condition)) return false;
+    if (Array.isArray(condition.$in) && condition.$in.length === 0) return true;
+    return (natives.bigint(key) || natives.decimal(key) !== undefined) && ["$eq", "$gt", "$gte", "$lt", "$lte"].some((operator) => typeof condition[operator] === "string");
+  });
 }
 
 /** Structural equality of two BSON values as the driver reads them back (key order aside). */
@@ -443,10 +603,34 @@ function sameValue(a: unknown, b: unknown): boolean {
 /** True when writing `field` writes `path` too, or the other way round (one is the other or holds it). */
 const overlaps = (field: string, path: string): boolean => field === path || path.startsWith(`${field}.`) || field.startsWith(`${path}.`);
 
+/** Whether a path overlaps one of `paths`, told without comparing it with each: a client may write thousands of fields at once. */
+function overlapping(paths: readonly string[]): (path: string) => boolean {
+  const headsOf = (path: string): string[] => path.split(".").flatMap((_, at, names) => (at ? [names.slice(0, at).join(".")] : []));
+  const [whole, within] = [new Set(paths), new Set(paths.flatMap(headsOf))];
+  return (path) => whole.has(path) || within.has(path) || headsOf(path).some((head) => whole.has(head));
+}
+
 /** The writes one persist sends to one collection, and the id of the record each touches. */
 interface CollectionWrites {
   ops: object[];
   ids: string[];
+  /** Set for removals the flush depends on (`Backend.remove`, `unmet: "fail"`): these, one per op. */
+  depended?: PersistedChange[];
+  /** The inserts that give way to a document of their key (`InsertMode`), by the place of their op. */
+  yielding?: Map<number, PersistedChange>;
+}
+
+/** The insert-only saves at these places of `collection`'s writes. */
+const insertsAt = ({ yielding }: CollectionWrites, places: readonly number[]): PersistedChange[] =>
+  places.map((place) => yielding!.get(place)!);
+
+/**
+ * The places of the inserts that gave way, by what the driver says of the bulk write (`answer`: its result, or the error it
+ * stopped with): those of which it names no document they made. None where it doesn't say.
+ */
+function gaveWay({ yielding }: CollectionWrites, answer: unknown): number[] {
+  const made = (answer as { upsertedIds?: Record<number, unknown> } | null | undefined)?.upsertedIds;
+  return yielding && made ? [...yielding.keys()].filter((place) => !(place in made)) : [];
 }
 
 /**
@@ -457,6 +641,72 @@ function appliedBefore(error: unknown): number | undefined {
   const writeErrors = (error as { writeErrors?: unknown } | null)?.writeErrors;
   const first = (Array.isArray(writeErrors) ? writeErrors[0] : writeErrors) as { index?: unknown } | undefined;
   return typeof first?.index === "number" ? first.index : undefined;
+}
+
+/**
+ * A filter for `doc` that fails its write, and with it the rest of an ordered `bulkWrite`, once the document isn't
+ * as it was read: a conversion that can't succeed is the one way a filter raises an error (`CONVERSION_FAILURE`).
+ * One that only didn't match would go unnoticed, since a bulk write tells how many documents matched, not which.
+ * A document removed meanwhile matches nothing, and there is nothing to write to.
+ */
+function unlessChanged(doc: Record<string, unknown>): MongoFilter {
+  return { _id: doc._id, $expr: { $cond: [{ $eq: ["$$ROOT", { $literal: doc }] }, true, CHANGED] } };
+}
+const CHANGED = { $toInt: { $concat: ["changed since it was read: ", { $toString: "$_id" }] } };
+const CONVERSION_FAILURE = 241;
+
+/**
+ * `unlessChanged` for a document that isn't equal to itself as it was read: its fields come from the driver in another
+ * order than they are stored in (numeric names), or an integer past 2^53 rounded. It is told by the names of its fields,
+ * and by those that hold a text, a boolean, a safe integer or null.
+ */
+function unlessPlainlyChanged(doc: Record<string, unknown>): MongoFilter {
+  const plain = ([name, value]: [string, unknown]) =>
+    !/[.$]/.test(name) && (value === null || typeof value === "string" || typeof value === "boolean" || Number.isSafeInteger(value));
+  const names = { $map: { input: { $objectToArray: "$$ROOT" }, in: "$$this.k" } };
+  const same = Object.entries(doc).filter(plain).map(([name, value]) => ({ $eq: [`$${name}`, { $literal: value }] }));
+  return { _id: doc._id, $expr: { $cond: [{ $and: [{ $setEquals: [names, { $literal: Object.keys(doc) }] }, ...same] }, true, CHANGED] } };
+}
+
+/** A write held to a document as it was read (`heldAsRead`) found it changed. */
+class DocumentChanged extends Error {
+  constructor(readonly model: string, readonly id: string, readonly doc: Record<string, unknown>) {
+    super(`A document of "${model}" changed since it was read.`);
+  }
+}
+
+/**
+ * `batches`, the first write of each document in `found` (by `model\0id`) held to it as it was read. None of them creates
+ * it again: one that has been removed by then stays removed.
+ */
+function heldAsRead(
+  batches: ReadonlyArray<[model: string, writes: CollectionWrites]>,
+  found: ReadonlyMap<string, Record<string, unknown>>,
+  untold: ReadonlySet<string>
+): Array<[model: string, writes: CollectionWrites]> {
+  const left = new Map(found);
+  return batches.map(([model, writes]) => {
+    const ops = writes.ops.map((op, i) => {
+      const key = `${model}\0${writes.ids[i]}`;
+      const [[kind, write]] = Object.entries(op) as [[string, { filter?: MongoFilter; upsert?: boolean }]];
+      if (!found.has(key) || !write.filter) return op;
+      const doc = left.get(key);
+      left.delete(key);
+      const held = doc && (untold.has(key) ? unlessPlainlyChanged(doc) : unlessChanged(doc));
+      const filter = held ? { $and: [held, write.filter] } : write.filter;
+      return { [kind]: { ...write, ...(write.upsert ? { upsert: false } : {}), filter } };
+    });
+    return [model, { ...writes, ops }];
+  });
+}
+
+/** How many times in a row the write of one document may find it changed since it was read (`rewriteInPlace`, `flush`). */
+const REWRITE_ATTEMPTS = 64;
+
+/** Two documents as the driver returns them, the same. */
+function sameDocument(a: unknown, b: unknown): boolean {
+  const text = (doc: unknown) => JSON.stringify(doc, (_key, value: unknown) => (typeof value === "bigint" ? `${value}n` : value));
+  return text(a) === text(b);
 }
 
 /**
@@ -502,8 +752,12 @@ function arrayKeyError(model: string, index: string, path: string): Error {
   );
 }
 
-/** The stored-type tags whose values are never an array (and `array`, which `planIndex` refuses outright). */
-const NEVER_HOLDS_ARRAYS = new Set(["text", "integer", "float", "boolean", "date", "json", "array"]);
+const SINGLE_VALUES = new Set(["text", "integer", "float", "boolean", "date", "json", "bigint"]);
+
+/** Whether a field of the stored-type tag `type` holds one value, never an array (a `json()` is stored as its text). */
+function isSingleValue(type: string | undefined): boolean {
+  return type !== undefined && (SINGLE_VALUES.has(type) || decimalSpec(type) !== null || vectorDimensions(type) !== null);
+}
 
 /**
  * The refusal of a unique index over an `array()` field. Mongo indexes an array element by element
@@ -532,7 +786,25 @@ function matchedCount(result: unknown): number {
 
 /** The `{ key: encodedId }` filter selecting one record by its model id. */
 function keyFilter(id: string, identity: MongoIdentity): MongoFilter {
-  return { [identity.field]: identity.encode(id) };
+  // (An object would be a condition: `{ $ne: "" }` finds any record.)
+  return { [identity.field]: identity.encode(String(id)) };
+}
+
+/** A `$text` query as the server reads it: the `parsedTextQuery` of its `explain`. */
+type SearchedTerms = Record<"terms" | "negatedTerms", string[]>;
+
+/** The `parsedTextQuery` in an `explain`, wherever this version and kind of deployment puts it. */
+function parsedTextQuery(explained: unknown): SearchedTerms | null {
+  if (typeof explained !== "object" || explained === null) return null;
+  const parsed = (explained as { parsedTextQuery?: Partial<SearchedTerms> }).parsedTextQuery;
+  if (Array.isArray(parsed?.terms)) {
+    return { terms: [...new Set(parsed.terms)], negatedTerms: parsed.negatedTerms ?? [] };
+  }
+  for (const value of Object.values(explained)) {
+    const found = parsedTextQuery(value);
+    if (found) return found;
+  }
+  return null;
 }
 
 const CAPABILITIES: Capabilities = {
@@ -575,6 +847,8 @@ export class MongoBackend
     UpsertingBackend,
     AggregatingBackend,
     RawQueryable<MongoRawQuery>,
+    RewritingBackend,
+    CheckingBackend,
     LeasingBackend
 {
   readonly capabilities = CAPABILITIES;
@@ -593,6 +867,13 @@ export class MongoBackend
   private readonly ciFields = new Map<string, readonly string[]>();
   /** Each model's index build, which every write to it waits for (`ensure`). */
   private readonly provisioned = new Map<string, Promise<void>>();
+  /** Where a unique index found duplicates: what it failed with, and when it is tried for again. */
+  private readonly duplicates = new DuplicateTries();
+  private readonly duplicateErrors = new Map<string, unknown>();
+  /** Each model's declared text index that is the collection's: `$text` searches that one, whichever is meant. */
+  private readonly textIndexes = new Map<string, string>();
+  /** The declared indexes that are in the database under another name, by model and that name (`provisionIndexes`). */
+  private readonly renamedIndexes = new Map<string, IndexSpec>();
   /** What each model's last index build found for the operator (`ProvisionWarning`), by model. */
   private readonly provisionNotices = new Map<string, string[]>();
   /** Models `registerModel` is registering: it reports their notices itself, as a `ProvisionWarning`. */
@@ -613,6 +894,9 @@ export class MongoBackend
   }
 
   private readonly decimal128?: Decimal128Class;
+  /** `$text` scores a document by itself. */
+  readonly textScoresSpanTable = false;
+  readonly textMatchesAny = true;
 
   constructor(database: MongoDatabase, identity: MongoIdentity = UUID_IDENTITY, options: MongoBackendOptions = {}) {
     this.db = database;
@@ -623,32 +907,35 @@ export class MongoBackend
   }
 
   private filter(model: string, where: ExpressionNode): MongoFilter {
-    return compileMongoFilter(where, this.identityFor(model), model, this.natives(model));
+    return compileFilter(where, this.identityFor(model), model, this.natives(model), LONGEST_FOUND_BY_STORE);
   }
 
   /**
-   * `where` as the filter Mongo runs and what it leaves to memory: the conditions of a top-level `and`
-   * Mongo can't compute (`NotPushable`) become the `residual`, and the rest still narrows the read.
+   * `where` as the filter Mongo runs (from `pushed`, the part of it Mongo can compute) and what it leaves to
+   * memory: the conditions of an `and` Mongo can't compute (`NotPushable`) become the `residual`, with the computed
+   * ones, and the rest still narrows the read.
    */
-  private split(model: string, where: ExpressionNode): { filter: MongoFilter; residual: ExpressionNode | null } {
+  private split(model: string, where: ExpressionNode): { filter: MongoFilter; pushed: ExpressionNode; residual: ExpressionNode | null } {
     try {
-      return { filter: this.filter(model, where), residual: null };
+      return { filter: this.filter(model, where), pushed: where, residual: null };
     } catch (error) {
       if (!(error instanceof NotPushable)) throw error;
     }
-    const parts = where.type === "and" ? where.expressions : [where];
     const pushed: ExpressionNode[] = [];
     const rest: ExpressionNode[] = [];
-    for (const part of parts) {
+    for (const part of conjuncts(where)) {
       try {
         this.filter(model, part);
-        pushed.push(part);
+        // A computation fails the whole query over a value it can't take. Mongo would come to it on the documents that
+        // what is left to memory leaves out, an access policy's rule say, and the failure tell of them.
+        (hasNode(part, "expr") ? rest : pushed).push(part);
       } catch (error) {
         if (!(error instanceof NotPushable)) throw error;
         rest.push(part);
       }
     }
-    return { filter: this.filter(model, pushed.length ? { type: "and", expressions: pushed } : ALL_RECORDS), residual: rest.length === 1 ? rest[0]! : { type: "and", expressions: rest } };
+    const run: ExpressionNode = pushed.length ? { type: "and", expressions: pushed } : ALL_RECORDS;
+    return { filter: this.filter(model, run), pushed: run, residual: rest.length === 1 ? rest[0]! : { type: "and", expressions: rest } };
   }
 
   /** The records a plan matches, filtered, sorted and paged in memory over what Mongo can narrow them to. */
@@ -661,14 +948,21 @@ export class MongoBackend
 
   /** The model's fields stored as native numbers: `bigint()` as NumberLong, `decimal(p,s)` as Decimal128. */
   private natives(model: string): NativeFields {
-    const types = this.fieldTypes.get(model);
-    if (!types) return NO_NATIVES;
+    const types = this.fieldTypes.get(model) ?? new Map<string, string>();
     const decimals = new Map([...types].flatMap(([name, type]) => (decimalSpec(type) ? [[name, decimalSpec(type)!] as const] : [])));
-    return new NativeFields(new Set([...types].filter(([, type]) => type === "bigint").map(([name]) => name)), decimals, this.decimal128);
+    return new NativeFields(new Set([...types].filter(([, type]) => type === "bigint").map(([name]) => name)), decimals, this.decimal128, types, new Set(this.indexSpecs.get(model)?.flatMap((index) => index.fields.map((field) => field.path))));
   }
 
   registeredIndexes(model: string): IndexSpec[] | undefined {
     return this.indexSpecs.get(model);
+  }
+
+  /**
+   * The field types the model is registered with. A migration adds those its step names to them, for a model or a
+   * field this process doesn't declare: a bigint() or decimal() is read and written in the driver's own types.
+   */
+  registeredFields(model: string): FieldSpec[] {
+    return [...(this.fieldTypes.get(model) ?? [])].map(([name, type]) => ({ name, type }));
   }
 
   /**
@@ -685,6 +979,7 @@ export class MongoBackend
           `with Decimal128 imported from "mongodb".`
       );
     }
+    if (JSON.stringify(this.indexSpecs.get(model)) !== JSON.stringify(indexes)) this.duplicates.forget(model); // others may be built
     this.indexSpecs.set(model, indexes);
     // A registration without a layout (a migration changing one index of a model this process doesn't
     // define) keeps the field types already known.
@@ -715,19 +1010,28 @@ export class MongoBackend
    * to refuse already stored would fail to build, for good. A build that fails is not kept: the model's next
    * write builds it again, so a passing failure heals on its own and a lasting one (duplicates already
    * stored, an index refused as declared) fails every write with its cause, rather than letting one land
-   * in a collection without a declared unique index. One attempt runs at a time; writes meanwhile share it.
+   * in a collection without a declared unique index. One attempt runs at a time; writes meanwhile share it, and for
+   * duplicates, which take a read of the whole collection to find, they are spaced (`DuplicateTries`).
    */
   private ensure(model: string): Promise<void> {
     const indexes = this.indexSpecs.get(model);
     if (!indexes) return Promise.resolve();
     let pending = this.provisioned.get(model);
     if (!pending) {
+      if (this.duplicates.areKnown(model)) return Promise.reject(this.duplicateErrors.get(model));
+      const began = Date.now();
       const attempt = this.provisionModel(model, indexes);
       pending = attempt;
       this.provisioned.set(model, attempt);
-      attempt.catch(() => {
-        if (this.provisioned.get(model) === attempt) this.provisioned.delete(model);
-      });
+      attempt.then(
+        () => this.duplicates.forget(model),
+        (error: unknown) => {
+          if (this.provisioned.get(model) !== attempt) return;
+          this.provisioned.delete(model);
+          this.duplicateErrors.set(model, error);
+          this.duplicates.settle(model, began, (error as { code?: unknown } | null)?.code === 11000);
+        }
+      );
     }
     return pending;
   }
@@ -737,7 +1041,7 @@ export class MongoBackend
   }
 
   /**
-   * A model's whole index build (`ensure`): the key's index and the declared ones (`buildIndexes`), then
+   * A model's whole index build (`ensure`): the key's index and the declared ones (`provisionIndexes`), then
    * what the collection has besides them.
    *
    * A TTL index over `__ttl.<path>` that the model no longer declares — taken out of define(), or left by
@@ -754,11 +1058,16 @@ export class MongoBackend
     const types = this.fieldTypes.get(model) ?? new Map<string, string>();
     for (const index of indexes) {
       if (!index.unique || index.text) continue;
-      const canHoldArray = (path: string) => !NEVER_HOLDS_ARRAYS.has(types.get(path.split(".")[0]!) ?? "");
+      const canHoldArray = (path: string) => {
+        const type = types.get(path.split(".")[0]!);
+        return type !== "array" && !isSingleValue(type); // an `array()` is refused outright (`planIndex`)
+      };
       const fields = index.fields.filter((field) => field.path !== "uuid" && canHoldArray(field.path));
       if (fields.length) await this.refuseStoredArrays(model, { ...index, fields }, new Map());
     }
-    const existing = await this.buildIndexes(model, [...this.keyIndexBuild(model, notices), ...this.declaredBuilds(model, indexes, types, notices)]);
+    const folding = indexes.filter((index) => index.unique && !index.text && index.fields.some((field) => field.caseInsensitive));
+    if (folding.length) await this.foldForNew(model, folding, this.listIndexes(model));
+    const existing = await this.provisionIndexes(model, indexes, types, notices, { first: this.keyIndexBuild(model, notices) });
     const declared = new Set(this.declaredTtlPaths(indexes));
     const stale = existing.flatMap((index) => {
       const path = ttlCopyPath(index);
@@ -791,20 +1100,16 @@ export class MongoBackend
   private keyIndexBuild(model: string, notices: string[]): IndexBuild[] {
     const { field } = this.identityFor(model);
     if (field === "_id") return [];
-    return [
-      {
-        ...keyIndexOn(field),
-        refused: async (error) => {
-          const code = errorCode(error);
-          if (code === 85 || code === 86) return; // one on the key under other options serves
-          if (code !== 11000) throw error;
-          notices.push(
-            `"${model}" holds documents with the same ${field}, so the unique index on it can't be built, and every lookup by key reads the ` +
-              `whole collection. Remove the duplicates, then register the model again.`
-          );
-        }
-      }
-    ];
+    const refused = async (error: unknown): Promise<void> => {
+      const code = errorCode(error);
+      if (code === 85 || code === 86) return; // one on the key under other options serves
+      if (code !== 11000) throw error;
+      notices.push(
+        `"${model}" holds documents with the same ${field}, so the unique index on it can't be built, and every lookup by key reads the ` +
+          `whole collection. Remove the duplicates, then register the model again.`
+      );
+    };
+    return [{ ...keyIndexOn(field), refused }];
   }
 
   /** Build the key's unique index; one on the key that is already there under other options serves. */
@@ -812,13 +1117,33 @@ export class MongoBackend
     const { field } = this.identityFor(model);
     if (field === "_id") return;
     const { keys, options } = keyIndexOn(field);
-    await this.db
-      .collection(model)
-      .createIndex(keys, options)
-      .catch((error: unknown) => {
-        const code = errorCode(error);
-        if (code !== 85 && code !== 86) throw error;
-      });
+    await buildIndex(this.db.collection(model), keys, options).catch((error: unknown) => {
+      const code = errorCode(error);
+      if (code !== 85 && code !== 86) throw error;
+    });
+  }
+
+  /**
+   * Before these unique indexes over case-insensitive fields are built: the records that are there get their folded copies,
+   * which is all it covers. Without them it would take a second "ann@x" beside the "Ann@x" stored before it was
+   * declared. That reads the whole collection, so only while the database has no such index yet: from then on
+   * every write keeps the copy. Processes that start together may each do it, and write what the other wrote.
+   */
+  private async foldForNew(model: string, indexes: readonly IndexSpec[], listing: Promise<ListedIndex[]>): Promise<void> {
+    const existing = (await listing).filter((index) => index.unique);
+    const shadows = (index: IndexSpec) => index.fields.filter((field) => field.caseInsensitive).map(({ path }) => copyShadow({ path, kind: "ci" }));
+    const fresh = indexes.filter((index) => !existing.some(({ name, key = {} }) => name === index.name || shadows(index).every((shadow) => shadow in key)));
+    if (fresh.length) await this.fold(model, fresh.flatMap((index) => index.fields.filter((field) => field.caseInsensitive).map((field) => field.path)));
+  }
+
+  /** Bring the folded copies of `paths` in the documents of `model` to what the fields hold: one may lack its copy, or have been changed by a build that knows nothing of it. */
+  private async fold(model: string, paths: readonly string[]): Promise<void> {
+    const copies = [...new Set(paths)].map((path): Copy => ({ path, kind: "ci" }));
+    const stale = copies.map((copy) => {
+      const folded = { $cond: [{ $eq: [{ $type: `$${copy.path}` }, "string"] }, { $toLower: `$${copy.path}` }, null] };
+      return { $expr: { $ne: [{ $ifNull: [`$${copyShadow(copy)}`, null] }, folded] } };
+    });
+    await this.db.collection(model).updateMany(stale.length === 1 ? stale[0]! : { $or: stale }, [copyStage(copies)]);
   }
 
   /** The fields of `model` the backend keeps a copy of on every write: TTL dates, case-insensitive keys. */
@@ -842,7 +1167,7 @@ export class MongoBackend
       // From the primary, whatever the client reads from: a secondary may not have an index just built.
       return (await collection.listIndexes({ readPreference: "primary" }).toArray()) as ListedIndex[];
     } catch (error) {
-      if ((error as { code?: unknown } | null)?.code === 26) return []; // NamespaceNotFound
+      if (errorCode(error) === 26) return []; // NamespaceNotFound
       throw error;
     }
   }
@@ -867,13 +1192,16 @@ export class MongoBackend
     for (let attempt = 1; ; attempt++) {
       await this.issue(model, missing, built);
       const listed = await this.listIndexes(model);
-      missing = canList ? [...built].filter((build) => !listed.some((index) => isBuilt(build, index))) : [];
+      // (Under another name, the same index counts: a server that is no Mongo may answer that it is there already.)
+      const isThere = (build: IndexBuild) => listed.some(({ name }) => name === indexName(build)) || sameIndex(listed, build.keys, build.options) !== undefined;
+      missing = canList ? [...built].filter((build) => !isThere(build)) : [];
       if (!missing.length) return listed;
       if (attempt === INDEX_ATTEMPTS) {
         const names = missing.map((build) => `"${indexName(build)}"`).join(", ");
+        const them = missing.length === 1 ? "it" : "them";
         throw new Error(
-          `MongoBackend can't provision "${model}": Mongo reported ${names} as built ${INDEX_ATTEMPTS} times, but the collection doesn't list ` +
-            `${missing.length === 1 ? "it" : "them"}. The model's next write builds ${missing.length === 1 ? "it" : "them"} again.`
+          `MongoBackend can't provision "${model}": Mongo reported ${names} as built ${INDEX_ATTEMPTS} times, but the collection doesn't list ${them}. ` +
+            `The model's next write builds ${them} again.`
         );
       }
       await new Promise((resolve) => setTimeout(resolve, INDEX_RETRY_MS * attempt));
@@ -890,11 +1218,12 @@ export class MongoBackend
     const send = async (build: IndexBuild): Promise<void> => {
       built.delete(build);
       try {
-        await collection.createIndex(build.keys, build.options);
+        await buildIndex(collection, build.keys, build.options);
       } catch (error) {
         return build.refused(error);
       }
       built.add(build);
+      build.built?.();
     };
     const first = await Promise.allSettled(builds.slice(0, 1).map(send));
     const rest = await Promise.allSettled(builds.slice(1).map(send));
@@ -903,59 +1232,241 @@ export class MongoBackend
   }
 
   /**
-   * The builds of a model's declared indexes. Every index is checked before any is built, so one this
-   * backend refuses fails the model's registration whole.
+   * Build the indexes for a model (`buildIndexes`), `first` before them: resolves with the collection's indexes. Every index
+   * is checked before any is built, so one this backend refuses fails the model's registration whole.
+   *
+   * Mongo builds no index under a name that another has. A plain one gives way to a declared unique one
+   * (`replaceIndex`): until then a constraint is missing, and none is lost. Otherwise a declared unique index
+   * fails the model, and any other is reported (`notices`, `ProvisionWarning`). A unique one is never dropped for
+   * another: a build of the application that runs beside this one may rely on it, and would build it again at its
+   * next start. A migration's `addIndex` (`migrating`) fails in every case (`IndexConflictError`), rather than count
+   * as applied.
    */
-  private declaredBuilds(model: string, indexes: readonly IndexSpec[], types: ReadonlyMap<string, string>, notices: string[]): IndexBuild[] {
-    return indexes
-      .filter((index) => !index.vector)
-      .map((index) => {
-        const { keys, options } = this.planIndex(model, index, types);
-        return { keys, options, refused: (error) => this.indexRefused(model, index, keys, options, notices, error) };
-      });
+  private async provisionIndexes(
+    model: string,
+    indexes: IndexSpec[],
+    types: ReadonlyMap<string, string>,
+    notices: string[],
+    { first = [], migrating = false }: { first?: readonly IndexBuild[]; migrating?: boolean }
+  ): Promise<ListedIndex[]> {
+    const planned = indexes.filter((index) => !index.vector).map((index) => ({ index, ...this.planIndex(model, index, types) }));
+    // A collection takes one text index: the first declared. Asked for all at once, it would be whichever came first.
+    const [, ...unbuilt] = planned.filter(({ index }) => index.text).map(({ index }) => index);
+    const collection = this.db.collection(model);
+    if (!migrating) this.textIndexes.delete(model);
+    const serves = (index: IndexSpec) => void (index.text && this.textIndexes.set(model, index.name));
+    const covers = (index: IndexSpec, { weights }: ListedIndex) =>
+      weights !== undefined && sameValue(Object.keys(weights).sort(), index.fields.map((field) => field.path).sort());
+    const portable = (index: IndexSpec, why: string) =>
+      `The text index "${index.name}" on "${model}" isn't built: Mongo keeps one text index to a collection, and ${why}. ` +
+      `Writes go on, and a search through "${index.name}" reads the records.`;
+    const builds = planned
+      .filter(({ index }) => !unbuilt.includes(index))
+      .map(({ index, keys, options }): IndexBuild => ({
+        keys,
+        options,
+        built: () => serves(index),
+        refused: async (error) => {
+          const code = errorCode(error);
+          if (code !== 85 && code !== 86) throw error;
+          const existing = await this.listIndexes(model);
+          const found = existing.find((candidate) => candidate.name === index.name);
+          // Whatever else is said of it below, the text index that is there answers where it covers the same fields.
+          if (index.text && (migrating ? found && covers(index, found) : existing.some((there) => covers(index, there)))) serves(index);
+          const sameKey = sameValue(found?.key, keys);
+          const filter = options.partialFilterExpression as Record<string, unknown> | undefined;
+          const sameFilter = sameValue(found?.partialFilterExpression ?? null, filter ?? null);
+          const sameUnique = Boolean(found?.unique) === Boolean(options.unique);
+          // Only the TTL changed (same key, same uniqueness and filter): Mongo applies a new
+          // expireAfterSeconds in place, for a unique index as for a plain one.
+          const otherTtl = index.ttlSeconds !== undefined && found?.expireAfterSeconds !== undefined && sameKey && sameUnique && sameFilter;
+          if (code === 85 && otherTtl && typeof this.db.command === "function") {
+            try {
+              await this.db.command({ collMod: model, index: { name: index.name, expireAfterSeconds: index.ttlSeconds } });
+              return;
+            } catch {
+              // fall through: reported or rethrown below
+            }
+          }
+          // Renamed in the declaration: the one that is there holds what is declared, and can't be built twice. It
+          // keeps its name, by which the build of the application before this one knows it, until a migration drops it.
+          // (Listed again, for one of the model's own that has been built since.)
+          const twin = found || index.text ? undefined : (sameIndex(existing, keys, options) ?? sameIndex(await this.listIndexes(model), keys, options));
+          if (twin) {
+            const [asked, there] = [JSON.stringify(index.name), JSON.stringify(twin.name)];
+            if (migrating) throw new IndexConflictError(model, String(twin.name), `is the one asked for as ${asked}, which Mongo doesn't build twice`);
+            this.renamedIndexes.set(`${model}\0${twin.name}`, index);
+            if (indexes.some(({ name }) => name === twin.name)) return;
+            notices.push(
+              `The index ${asked} on "${model}" is in the database as ${there}, and serves as declared under that name. ` +
+                `To rename it, drop that one in a migration: m.dropIndex(${JSON.stringify(model)}, ${there}).`
+            );
+            return;
+          }
+          if (!found) {
+            // A driver view that lists none, or a text index beside another: Mongo says which.
+            if (index.unique || migrating) throw error;
+            const other = index.text && existing.find(({ weights }) => weights);
+            if (other && !covers(index, other)) {
+              const instead = `m.dropIndex(${JSON.stringify(model)}, ${JSON.stringify(other.name)}); m.addIndex(${JSON.stringify(model)}, ${JSON.stringify(index)});`;
+              notices.push(`${portable(index, `"${other.name}" is there already`)} The migration to write to have it instead: ${instead}`);
+              return;
+            }
+            notices.push(`The index "${index.name}" on "${model}" can't be built as declared: ${errorMessage(error)}. Writes go on.`);
+            return;
+          }
+          // (Not a TTL index, by which documents are deleted, nor a text one, without which `$text` fails.)
+          const plain = !found.unique && found.expireAfterSeconds === undefined && !("_fts" in (found.key ?? {}));
+          const replaceable = index.unique && plain && !options.sparse && typeof collection.dropIndex === "function";
+          if (replaceable) return this.replaceIndex(model, keys, options, ({ name, unique }) => name === index.name && !unique);
+          const migration =
+            `m.dropIndex(${JSON.stringify(model)}, ${JSON.stringify(index.name)}); ` +
+            `m.addIndex(${JSON.stringify(model)}, ${JSON.stringify(index)});`;
+          const sameText =
+            index.text &&
+            covers(index, found) &&
+            (found.default_language ?? "english") === (index.language ?? "english");
+          if (sameText) {
+            // As 3.0.0-rc.9 and earlier built it, which is as good unless the records have the field it reads.
+            if (!types.has("language")) return;
+            const reads =
+              `takes a record's "language" for the language to index it in: ` +
+              `Mongo refuses one it doesn't know ("de-DE"), and reads the text by one it does`;
+            if (migrating) throw new IndexConflictError(model, index.name, `was built by an earlier release and ${reads}`);
+            notices.push(
+              `The text index "${index.name}" on "${model}" was built by an earlier release and ${reads}. ` +
+                `Writes go on. The migration to write: ${migration}`
+            );
+            return;
+          }
+          const definition =
+            JSON.stringify(index.text ? (found.weights ?? found.key ?? {}) : (found.key ?? {})) +
+            (found.expireAfterSeconds !== undefined ? `, expireAfterSeconds ${found.expireAfterSeconds}` : "") +
+            (found.unique ? ", unique" : "") +
+            (found.partialFilterExpression ? `, partialFilterExpression ${JSON.stringify(found.partialFilterExpression)}` : "");
+          if (migrating) {
+            // A unique index that is otherwise the plain one asked for serves as that.
+            if (!index.unique && found.unique && sameKey) {
+              const asUnique = this.planIndex(model, { ...index, unique: true }, types).options.partialFilterExpression ?? null;
+              if (sameValue(found.partialFilterExpression ?? null, asUnique)) return;
+            }
+            const differences = [
+              ...(sameUnique ? [] : [found.unique ? "is unique" : "isn't unique"]),
+              ...(sameKey ? [] : ["has another key"]),
+              ...(sameFilter ? [] : ["has another filter"])
+            ];
+            throw new IndexConflictError(model, index.name, `${differences.join(" and ") || "has other options"} (${definition})`);
+          }
+          // An index without a constraint (a plain or TTL index) whose definition changed under the same
+          // name: nothing it holds back is a write's correctness, so writes go on, and the operator is told
+          // how to rebuild it (`ProvisionWarning`). Failing closed here would stop every write to the model
+          // after an ordinary edit, a new `ttlSeconds` say.
+          const message = `can't be built as declared: an index of that name is already there with another definition (${definition}).`;
+          if (index.unique && matchesNothing(found.partialFilterExpression, this.natives(model))) {
+            // The application has run without the constraint until now, and an older build beside this one, whose writes
+            // would fail without the index it knows, goes on doing so.
+            notices.push(`The unique index "${index.name}" on "${model}" ${message} That one matches no record, and refuses none. The migration to write: ${migration}`);
+            return;
+          }
+          if (index.unique) {
+            const refused = new Error(
+              `The unique index "${index.name}" on "${model}" ${message} The model's writes fail until that one is dropped. ` +
+                `The migration to write: ${migration}`
+            );
+            throw Object.assign(refused, { cause: error, code });
+          }
+          notices.push(
+            `The index "${index.name}" on "${model}" ${message} Writes go on; the old index stays until it is dropped: ` +
+              `db.${model}.dropIndex("${index.name}"), then register the model again. Or in a migration: ${migration}`
+          );
+        }
+      }));
+    const listed = await this.buildIndexes(model, [...first, ...builds]);
+    for (const { index } of planned) {
+      // One that a process left which died while it replaced the plain index: this one is there now.
+      const isThere = !migrating && index.unique && listed.some(({ name, unique }) => name === index.name && unique);
+      if (isThere && listed.some(({ name }) => name === besideName(index.name))) await this.dropIndexNamed(model, besideName(index.name));
+    }
+    for (const index of unbuilt) {
+      // One that is there, for an earlier release or deploy built it, keeps the first from being built, and serves.
+      if (!this.textIndexes.has(model) && listed.some((there) => covers(index, there))) serves(index);
+      else if (this.textIndexes.get(model) !== index.name) notices.push(portable(index, "another is declared before it"));
+    }
+    return listed;
   }
 
-  /** What becomes of a declared index Mongo refused to build: settled in place, reported, or thrown. */
-  private async indexRefused(
+  /**
+   * Put the unique index `options` names in the place of the plain one that has its name. Mongo renames no index, so
+   * the unique one is built under another name first: where documents share a value that fails, and the plain one is
+   * still there. Then that is dropped, the unique one built again in its place, and the first one dropped. A
+   * process that dies on the way leaves the constraint in force, and the next start goes on from there. So does
+   * one that meets another doing the same: it looks again at what is there. (`isOld` tells the one to replace, which may
+   * also be the same index under the name it had.)
+   */
+  private async replaceIndex(
     model: string,
-    index: IndexSpec,
     keys: Record<string, unknown>,
     options: Record<string, unknown>,
-    notices: string[],
-    error: unknown
+    isOld: (index: ListedIndex) => boolean
   ): Promise<void> {
-    const code = errorCode(error);
-    const retimed = code === 85 && index.ttlSeconds !== undefined && typeof this.db.command === "function";
-    const unconstrained = (code === 85 || code === 86) && !index.unique;
-    if (!retimed && !unconstrained) throw error;
-    const found = (await this.listIndexes(model)).find((candidate) => candidate.name === index.name);
-    // Only the TTL changed (same key, same uniqueness and filter): Mongo applies a new
-    // expireAfterSeconds in place, for a unique index as for a plain one.
-    if (retimed) {
-      const same =
-        found?.expireAfterSeconds !== undefined &&
-        sameValue(found.key, keys) &&
-        Boolean(found.unique) === Boolean(options.unique) &&
-        sameValue(found.partialFilterExpression ?? null, options.partialFilterExpression ?? null);
-      if (same) {
-        try {
-          await this.db.command!({ collMod: model, index: { name: index.name, expireAfterSeconds: index.ttlSeconds } });
-          return;
-        } catch {
-          // fall through: reported or rethrown below
+    const collection = this.db.collection(model);
+    const name = String(options.name);
+    const old = async () => (await this.listIndexes(model)).find(isOld)?.name;
+    // Two unique indexes on one key have to differ in their filter; this one matches the same documents.
+    const beside = {
+      ...options,
+      name: besideName(name),
+      partialFilterExpression: {
+        $and: [...(options.partialFilterExpression ? [options.partialFilterExpression] : []), { _id: { $exists: true } }]
+      }
+    };
+    for (let attempt = 1; ; attempt++) {
+      try {
+        if (await old()) {
+          await collection.createIndex(keys, beside);
+          const replaced = await old();
+          if (replaced) await this.dropIndexNamed(model, replaced);
         }
+        await collection.createIndex(keys, options);
+        await this.dropIndexNamed(model, besideName(name));
+        return;
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code;
+        if (code === 11000) {
+          const refused = new Error(
+            `The unique index "${name}" on "${model}" can't take the place of the plain one there: ` +
+              `documents share a value of it (${errorMessage(error)}). Remove the duplicates.`
+          );
+          throw Object.assign(refused, { cause: error, code });
+        }
+        if (attempt === 10 || !INDEX_RACES.has(code)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 20 * attempt));
       }
     }
-    // An index without a constraint (a plain or TTL index) whose definition changed under the same
-    // name: Mongo won't build it again. Nothing it holds back is a write's correctness, so writes go
-    // on, and the operator is told how to rebuild it (`ProvisionWarning`). Failing closed here
-    // would stop every write to the model after an ordinary edit, a new `ttlSeconds` say.
-    if (!unconstrained) throw error;
-    notices.push(
-      `The index "${index.name}" on "${model}" can't be built as declared: an index of that name is already there with another definition` +
-        ` (${JSON.stringify(found?.key ?? {})}${found?.expireAfterSeconds !== undefined ? `, expireAfterSeconds ${found.expireAfterSeconds}` : ""})` +
-        `. Writes go on; the old index stays until it is dropped: db.${model}.dropIndex("${index.name}"), then register the model again.`
-    );
+  }
+
+  /** The declared index that `found` serves as under a name of its own (`provisionIndexes`), as `createIndex` takes it. */
+  private servedBy(model: string, found: ListedIndex, listed: readonly ListedIndex[]): ReturnType<MongoBackend["planIndex"]> | undefined {
+    for (const index of this.indexSpecs.get(model) ?? []) {
+      if (index.text || index.vector || listed.some(({ name }) => name === index.name)) continue;
+      try {
+        const planned = this.planIndex(model, index, this.fieldTypes.get(model) ?? new Map());
+        if (sameIndex([found], planned.keys, planned.options)) return planned;
+      } catch {
+        // one this backend refuses, as the model's registration has said
+      }
+    }
+    return undefined;
+  }
+
+  /** Drop an index, unless it has gone already, or there is no collection yet. */
+  private async dropIndexNamed(model: string, name: string): Promise<void> {
+    try {
+      await this.db.collection(model).dropIndex!(name);
+    } catch (error) {
+      const { code, codeName } = (error ?? {}) as { code?: unknown; codeName?: unknown };
+      if (codeName !== "IndexNotFound" && code !== 26) throw error;
+    }
   }
 
   /** One index as `createIndex` takes it, or the reason this backend refuses it. */
@@ -998,6 +1509,7 @@ export class MongoBackend
     // Only when asked: a text index built before kept Mongo's default (english), and another option would
     // be another index under the same name.
     if (index.text && index.language !== undefined) options.default_language = index.language;
+    if (index.text) options.language_override = LANGUAGE_FIELD;
     const where = index.where ? compilePartialFilter(index.where, identity, model, index.name, this.natives(model)) : undefined;
     // Mongo indexes a missing or null field as `null`, and two nulls collide: a second record leaving an
     // optional unique field out would be refused. Every other store (and the migration runner's check)
@@ -1020,11 +1532,15 @@ export class MongoBackend
     if (plan.paging.end !== undefined && plan.paging.end <= plan.paging.start) return [];
     const identity = this.identityFor(plan.model);
     const options = findOptions(plan, identity);
-    const { filter, residual } = this.split(plan.model, plan.where);
-    if (residual) return this.inMemory(plan, filter, residual);
+    const { filter, residual, pushed } = this.split(plan.model, plan.where);
+    if (residual) return (await scanPage(plan, pushed, residual, (part) => this.query(part, _ctx))) ?? this.inMemory(plan, filter, residual);
     let pipeline: unknown[] | undefined;
     try {
-      pipeline = plan.order.some((key) => key.expr || key.nulls !== undefined) ? computedSortPipeline(plan, filter, options, this.valuesFor(plan.model), identity) : undefined;
+      const natives = this.natives(plan.model);
+      // (Of a model nobody has registered, no index is known, and none given up for it.)
+      const isRegistered = this.fieldTypes.has(plan.model);
+      const isComputed = plan.order.some((key) => key.expr || key.nulls !== undefined || (isRegistered && natives.sortsApart(key.property)));
+      pipeline = isComputed ? computedSortPipeline(plan, filter, options, this.valuesFor(plan.model), identity, natives) : undefined;
     } catch (error) {
       if (!(error instanceof NotPushable)) throw error;
       return this.inMemory(plan, filter, null); // a sort key Mongo can't compute
@@ -1038,33 +1554,142 @@ export class MongoBackend
 
   /**
    * Search a declared `text` index with `$text` (`TextSearchingBackend`), under the plan's filter, best
-   * `textScore` first, cut to the plan's page. Every word and phrase of the query is required: a query of
-   * one word sends it as a word (stemmed by the index's language); several go as phrases, since `$text`
-   * would match any of several words, and a phrase isn't stemmed. A `-` one excludes. `null` where it can't:
-   * no such index, a query with nothing to look for, a filter with a condition Mongo can't compute.
+   * `textScore` first, ties by uuid, cut to the plan's page. Every word and phrase of the query is required, a
+   * word in any form the index's language gives it; with `match: "any"` one of the words is enough. A `-` one
+   * excludes. `$text` compares a phrase with the text letter by letter ("cream soup" isn't in "cream, soup"), so
+   * it is asked for the words of one, and what it finds is looked through here. `null` where it can't: no such
+   * index, a query with nothing to look for or of too many words, a phrase among several terms any of which may
+   * match (the words of one, found apart, would be hits too), a filter with a condition Mongo can't compute.
    */
-  async textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null> {
+  async textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context, asked: TextSearchOptions = {}): Promise<Array<{ row: JsonObject; score: number }> | null> {
+    const any = asked.match === "any";
+    if (!any && (asked.match ?? "all") !== "all") return null;
     const index = this.indexSpecs.get(plan.model)?.find((candidate) => candidate.name === indexName && candidate.text);
     if (!index) return null;
-    const parsed = parseTextQuery(query);
-    if (parsed.include.length === 0) return null;
+    const { include, exclude, matchesNone } = askedTerms(query);
+    if ((include.length === 0 && !matchesNone) || include.length + exclude.length > MAX_TEXT_TERMS) return null;
     const { filter, residual } = this.split(plan.model, plan.where);
     if (residual) return null;
+    const oneWord = ({ words }: AskedTerm) => words.length === 1;
+    if (any && include.length > 1 && !include.every(oneWord)) return null;
+    const { start, end } = plan.paging;
+    if (matchesNone || (end !== undefined && end <= start)) return []; // Mongo reads a limit of 0 as none
     await this.ensureAll([plan.model]);
-    const phrase = (term: string) => `"${term.replace(/"/g, " ")}"`;
-    // `$text` matches any of several words; as phrases each is required, but a phrase matches as written
-    // (no stemming). So one word goes as a word, stemmed, and several as phrases.
-    const single = parsed.include.length === 1 && !/\s/.test(parsed.include[0]!);
-    const required = single ? [parsed.include[0]!.replace(/"/g, " ")] : parsed.include.map(phrase);
-    const search = [...required, ...parsed.exclude.map((term) => `-${phrase(term)}`)].join(" ");
-    const score = { $meta: "textScore" };
-    const options: Record<string, unknown> = { projection: { __score: score }, sort: { __score: score } };
-    if (plan.paging.start) options.skip = plan.paging.start;
-    if (plan.paging.end !== undefined) options.limit = plan.paging.end - plan.paging.start;
-    const docs = await this.db.collection(plan.model).find({ $and: [filter, { $text: { $search: search } }] }, options as never).toArray();
-    const identity = this.identityFor(plan.model);
-    const natives = this.natives(plan.model);
-    return docs.map(({ __score, ...doc }) => ({ row: fromStored(doc, plan.model, identity, natives), score: Number(__score) }));
+    // A collection has one text index. Another one than was asked for (a second one declared, or the fields an
+    // earlier deploy declared) would find words in fields this one doesn't cover.
+    if (this.textIndexes.get(plan.model) !== indexName) return null;
+
+    // Without the two characters that are operators to `$text`. A sign beside a word can be part of it in the index
+    // ("5€"): the word is looked for with it as well.
+    const typed = ({ text }: AskedTerm) => text.replace(/["-]/g, " ").split(/\s+/).filter((word) => holdWords([word]));
+    const forms = (term: AskedTerm) => [...new Set([...term.words, ...typed(term)])];
+    const excluded = exclude.filter(oneWord).flatMap(forms).map((word) => `-${word}`);
+    const inRow = (terms: readonly AskedTerm[]) => terms.filter((term) => !oneWord(term)).map(({ text }) => text);
+    // "chef's" is one word to the English stemmer, and no phrase.
+    const rows = { include: inRow(include).filter((text) => textWords(text.replace(/['’]/g, "")).length > 1), exclude: inRow(exclude) };
+
+    if (include.every(oneWord) && (any || include.length === 1)) {
+      const search = [...include.flatMap(forms), ...excluded].join(" ");
+      if (rows.exclude.length) return this.searchAll(plan, filter, index, [{ $search: search }], rows);
+      const score = { $meta: "textScore" };
+      const options: Record<string, unknown> = { projection: { __score: score }, sort: { __score: score, [this.identityFor(plan.model).field]: 1 } };
+      if (start) options.skip = start;
+      if (end !== undefined) options.limit = end - start;
+      const docs = await this.db.collection(plan.model).find({ $and: [filter, { $text: { $search: search } }] }, options as never).toArray();
+      return docs.map(({ __score, ...doc }) => this.hit(plan.model, doc, __score));
+    }
+    const wanted = include.flatMap((term) => (oneWord(term) ? term.words : typed(term)));
+    const stems = await this.searchedTerms(plan.model, [...wanted, ...excluded].join(" "));
+    if (!stems) {
+      // Left to `$text` alone, which matches any of several words but requires each phrase, a required word goes
+      // as a phrase: unstemmed, and found inside another word too.
+      const required = include.flatMap(({ words }) => words.map((word) => `"${word}"`));
+      return this.searchAll(plan, filter, index, [{ $search: [...required, ...excluded].join(" ") }], rows);
+    }
+    if (stems.terms.length === 0) return []; // stop words alone
+    if (stems.terms.length > MAX_TEXT_SEARCHES) return null;
+    const searches = new Map(stems.terms.map((stem) => [stem, [stem]]));
+    for (const term of include.filter(oneWord)) {
+      const word = foldText(term.words[0]!);
+      const stem = stems.terms.filter((candidate) => word.startsWith(candidate)).sort((a, b) => b.length - a.length)[0];
+      if (stem !== undefined) searches.get(stem)!.push(...typed(term));
+    }
+    searches.get(stems.terms[0]!)!.push(...stems.negatedTerms.map((stem) => `-${stem}`));
+    // In no language, for the terms are stemmed already, but for "o'clock": one word in English alone.
+    const inNone = (search: string) => ({ $search: search, ...(search.includes("'") ? {} : { $language: "none" }) });
+    return this.searchAll(plan, filter, index, [...searches.values()].map((words) => inNone(words.join(" "))), rows);
+  }
+
+  private hit(model: string, doc: Record<string, unknown>, score: unknown): { row: JsonObject; score: number } {
+    return { row: fromStored(doc, model, this.identityFor(model), this.natives(model)), score: Number(score) };
+  }
+
+  /**
+   * What the server looks for with the `$text` query `search`: its words as the index of `model` has them, stemmed
+   * and without the language's stop words. `null` where it doesn't say (a service compatible with Mongo only in
+   * part).
+   */
+  private async searchedTerms(model: string, search: string): Promise<SearchedTerms | null> {
+    const explain = { find: model, filter: { $text: { $search: search } } };
+    const answer = await this.db.command?.({ explain, verbosity: "queryPlanner" }).catch(() => null);
+    return parsedTextQuery(answer);
+  }
+
+  /**
+   * The documents that each of `searches` finds, best first by the sum of their scores. `$text` requires no more
+   * than one word, and a query takes one `$text`: so each term is searched for by itself. `rows` are the terms of
+   * several words in a row, required and excluded: the documents found are read in turn and compared with those
+   * here, until the page is full.
+   */
+  private async searchAll(
+    plan: QueryPlan,
+    filter: MongoFilter,
+    index: IndexSpec,
+    searches: ReadonlyArray<{ $search: string }>,
+    rows: TextQuery
+  ): Promise<Array<{ row: JsonObject; score: number }>> {
+    const [first, ...others] = searches.map((search) => [
+      { $match: { $and: [filter, { $text: search }] } },
+      { $project: { key: `$${this.identityFor(plan.model).field}`, score: { $meta: "textScore" } } }
+    ]);
+    const { start, end } = plan.paging;
+    const inRow = rows.include.length + rows.exclude.length > 0;
+    const collection = this.db.collection(plan.model);
+    let hits = await collection
+      .aggregate([
+        ...first!,
+        ...others.map((pipeline) => ({ $unionWith: { coll: plan.model, pipeline } })),
+        { $group: { _id: "$_id", key: { $first: "$key" }, score: { $sum: "$score" }, searches: { $sum: 1 } } },
+        { $match: { searches: searches.length } },
+        { $sort: { score: -1, key: 1 } },
+        ...(start && !inRow ? [{ $skip: start }] : []),
+        ...(end === undefined || inRow ? [] : [{ $limit: end - start }]),
+        { $project: { score: 1 } }
+      ])
+      .toArray();
+    if (inRow) {
+      const fields = index.fields.map(({ path }) => path);
+      const projection = Object.fromEntries(fields.map((path) => [path, 1 as const]));
+      const found = hits;
+      hits = [];
+      for (let i = 0; i < found.length && hits.length < (end ?? Infinity); i += ROWS_CHUNK) {
+        const chunk = found.slice(i, i + ROWS_CHUNK);
+        const docs = await collection.find({ _id: { $in: chunk.map((hit) => hit._id) } }, { projection }).toArray();
+        const scores = scoreRecords(docs, fields, rows, { matching: "words" });
+        const holding = new Set(docs.filter((_, at) => scores[at] !== null).map((doc) => String(doc._id)));
+        hits.push(...chunk.filter((hit) => holding.has(String(hit._id))));
+      }
+      hits = hits.slice(start, end);
+    }
+    // Read under the filter again: a document may have been changed out of it since.
+    const docs = new Map<string, Record<string, unknown>>();
+    for (const ids of keyChunks(hits.map((hit) => hit._id))) {
+      for (const doc of await collection.find({ $and: [filter, { _id: { $in: ids } }] }).toArray()) docs.set(String(doc._id), doc);
+    }
+    return hits.flatMap(({ _id, score }) => {
+      const doc = docs.get(String(_id));
+      return doc ? [this.hit(plan.model, doc, score)] : [];
+    });
   }
 
   /**
@@ -1140,11 +1765,14 @@ export class MongoBackend
     }
     // Each accumulator gets a positional name (`a0`, `a1`, …): the caller's names never become keys of
     // the stage, so one named `_id` (the group key) or `$x` means what it does on every other engine.
+    const held = plan.aggregates.flatMap(({ op, value }) => (value && TEXT_REDUCTIONS.has(op) ? [value] : []));
+    refuseSwelling([...plan.groupBy, ...held], natives);
     const group = Object.fromEntries([
       ["_id", groupId(plan.groupBy, values)],
       ...plan.aggregates.map((agg, i) => [`a${i}`, aggregateAccumulator(agg, values, natives)] as const)
     ]);
-    const pipeline = [{ $match: this.filter(plan.model, plan.where) }, { $group: group }];
+    const pipeline: object[] = [{ $match: this.filter(plan.model, plan.where) }, { $group: group }];
+    if (plan.limit !== undefined) pipeline.push({ $limit: plan.limit });
     const docs = await this.db.collection(plan.model).aggregate(pipeline).toArray();
     return docs.map((doc) => ({
       key: keyOf(doc._id, plan.groupBy),
@@ -1159,7 +1787,7 @@ export class MongoBackend
           if (agg.op === "collect") return [agg.name, collectValues(((result as unknown[] | undefined) ?? []).map((v) => (typeof v === "object" && v !== null && typeof (v as { toNumber?: unknown }).toNumber === "function" ? (v as { toNumber(): number }).toNumber() : v)))];
           if (agg.op === "minText" || agg.op === "maxText") return [agg.name, typeof result === "string" ? result : null];
           // A sum/min/max over a bigint() field is the exact integer, as decimal digits (`AggregateResultRow`).
-          if (bigintReduction(agg, natives)) return [agg.name, result === null || result === undefined ? "0" : bigintOfKey(bigintKeyOf(result)!).toString()];
+          if (bigintReduction(agg, natives)) return [agg.name, reducedBigint(result)];
           // A null/absent accumulator (empty group via $min/$max/$avg) coalesces to 0, matching the reference.
           return [agg.name, Number(result ?? 0)];
         })
@@ -1179,12 +1807,26 @@ export class MongoBackend
     this.refuseArrayOps(model, ops);
     const collection = this.db.collection(model);
     const key = keyFilter(uuid, this.identityFor(model));
-    const { update, after } = compileMongoUpdate(ops, this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
+    const { update, after } = compileMongoUpdate(this.storedOps(model, ops), this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
     await collection.updateOne(key, update).catch((error: unknown) => {
       throw this.uniqueViolation(error) ?? error;
     });
     if (after) await collection.updateOne(key, after);
     await this.emitWritten(model, key);
+  }
+
+  /**
+   * `ops` with each `set` value in the form a save stores it in (`toStoredFields`): a bigint() or decimal()
+   * key as the native number, a reference as the identity's id.
+   */
+  private storedOps(model: string, ops: Record<string, PatchOp>): Record<string, PatchOp> {
+    const [identity, natives] = [this.identityFor(model), this.natives(model)];
+    return Object.fromEntries(
+      Object.entries(ops).map(([name, op]): [string, PatchOp] => {
+        if (op.kind !== "set" || name === "uuid") return [name, op];
+        return [name, { kind: "set", value: toStoredFields({ [name]: op.value }, model, identity, natives)[name] as JsonValue }];
+      })
+    );
   }
 
   /**
@@ -1219,12 +1861,9 @@ export class MongoBackend
       const folded = op.index.text ? [] : op.index.fields.filter((field) => field.caseInsensitive).map((field) => field.path);
       if (folded.length) {
         this.ciFields.set(op.model, [...new Set([...(this.ciFields.get(op.model) ?? []), ...folded])]);
-        const copies = folded.map((path): Copy => ({ path, kind: "ci" }));
-        await this.db.collection(op.model).updateMany({ $or: folded.map((path) => ({ [path]: { $type: "string" } })) }, [copyStage(copies)]);
+        await this.fold(op.model, folded);
       }
-      const conflicts: string[] = [];
-      await this.buildIndexes(op.model, this.declaredBuilds(op.model, [op.index], types, conflicts));
-      if (conflicts.length) throw new Error(conflicts.join("\n"));
+      await this.provisionIndexes(op.model, [op.index], types, [], { migrating: true });
       if (op.index.ttlSeconds === undefined) return { rows: 0 };
       const path = op.index.fields[0]!.path;
       this.ttlFields.set(op.model, [...new Set([...(this.ttlFields.get(op.model) ?? []), path])]);
@@ -1242,11 +1881,11 @@ export class MongoBackend
       const declared = (this.indexSpecs.get(op.model) ?? []).find((index) => index.name === op.index);
       const found = listed.find((index) => index.name === op.index);
       const path = found ? ttlCopyPath(found) : declared && this.declaredTtlPaths([declared])[0];
-      try {
-        await collection.dropIndex(op.index);
-      } catch (error) {
-        if ((error as { codeName?: unknown } | null)?.codeName !== "IndexNotFound") throw error; // already gone
-      }
+      const renamed = found && this.servedBy(op.model, found, listed);
+      if (renamed?.options.unique) await this.replaceIndex(op.model, renamed.keys, renamed.options, ({ name }) => name === op.index);
+      else await this.dropIndexNamed(op.model, op.index);
+      if (renamed && !renamed.options.unique) await this.db.collection(op.model).createIndex(renamed.keys, renamed.options);
+      if (this.textIndexes.get(op.model) === op.index) this.textIndexes.delete(op.model);
       if (path === undefined) return { rows: 0 };
       const stillRead =
         listed.some((index) => index.name !== op.index && ttlCopyPath(index) === path) ||
@@ -1281,24 +1920,22 @@ export class MongoBackend
    * a conditional patch is still checked by the update itself. The keys go `KEY_CHUNK` at a time, so a
    * command stays well inside Mongo's 16 MB.
    */
-  async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
+  async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, _ctx: Context): Promise<number> {
     await this.ensure(model);
     this.refuseArrayOps(model, ops);
     const collection = this.db.collection(model);
     const field = this.identityFor(model).field;
-    const split = this.split(model, where);
-    if (split.residual) {
-      // Matched in memory, then patched by uuid: the part of `where` Mongo can't compute isn't re-checked
-      // in the update, so a write in between can still move a record out of it.
-      const rows = await this.inMemory({ model, where, order: [], paging: { start: 0 } }, split.filter, split.residual);
-      return rows.length ? this.patchMany(model, inList("uuid", rows.map((row) => String(row.uuid))).serialize(), ops, ctx) : 0;
-    }
-    const filter = split.filter;
-    const { update, after } = compileMongoUpdate(ops, this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
-    const keys = (await collection.find(filter, { projection: { [field]: 1 } }).toArray()).map((doc) => doc[field]);
+    const { filter, residual } = this.split(model, where);
+    const matching: QueryPlan = { model, where, order: [], paging: { start: 0 } };
+    const { update, after } = compileMongoUpdate(this.storedOps(model, ops), this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
+    // What Mongo can't compute of `where` is matched in memory, and not checked again by the update: a write in
+    // between can still move a record out of that part. The rest still guards the write.
+    const keys = residual
+      ? (await this.inMemory(matching, filter, residual)).map((row) => this.identityFor(model).encode(String(row.uuid)))
+      : (await collection.find(filter, { projection: { [field]: 1 } }).toArray()).map((doc) => doc[field]);
     let matched = 0;
-    for (let i = 0; i < keys.length; i += KEY_CHUNK) {
-      const byKey = { [field]: { $in: keys.slice(i, i + KEY_CHUNK) } };
+    for (const chunk of keyChunks(keys)) {
+      const byKey = { [field]: { $in: chunk } };
       matched += matchedCount(
         await collection.updateMany({ $and: [filter, byKey] }, update).catch((error: unknown) => {
           throw this.uniqueViolation(error) ?? error;
@@ -1344,7 +1981,8 @@ export class MongoBackend
     if (Object.keys(mappedInsert).length) update.$setOnInsert = mappedInsert;
     if (Object.keys(unsetCopies).length) update.$unset = unsetCopies;
     const collection = this.db.collection(model);
-    const filter = this.filter(model, where);
+    // Whole, as one operation of the server's: a long text it has to look for, too.
+    const filter = compileFilter(where, this.identityFor(model), model, this.natives(model));
     // The key of the document an update would land on, read first: `set` may change the very fields
     // `where` matches, so the written document is read back by its key, not by `where`.
     const field = this.identityFor(model).field;
@@ -1355,9 +1993,9 @@ export class MongoBackend
     // path under a unique index could collide. Where the filter names a path the insert doesn't
     // write, it goes beside a clause that never matches (no stored `_id` is the BSON MinKey; one the
     // optimizer can't drop, as it drops `$in: []`): the server seeds from an `$or` only of one clause, so
-    // it means the same and seeds nothing. A filter of only written paths stays as it is — the server
-    // retries a duplicate key between two concurrent upserts only for a plain equality filter — and the
-    // wrapped one retries it here, once: the other upsert's insert is now there to update.
+    // it means the same and seeds nothing. The server retries a duplicate key between two concurrent upserts
+    // only for a filter of plain equalities, so any other is tried again here, once: the other upsert's insert
+    // is now there to update.
     const insertWrites = [...Object.keys(mappedSet), ...Object.keys(mappedInsert), field];
     const seeds = filterPaths(filter).some((path) => !insertWrites.some((key) => overlaps(key, path)));
     const sent = seeds ? { $or: [filter, { _id: { $type: "minKey" } }] } : filter;
@@ -1367,7 +2005,7 @@ export class MongoBackend
       try {
         result = await upsertOnce();
       } catch (error) {
-        if (!seeds || (error as { code?: unknown }).code !== 11000) throw error;
+        if ((error as { code?: unknown }).code !== 11000) throw error;
         result = await upsertOnce();
       }
     } catch (error) {
@@ -1383,7 +2021,7 @@ export class MongoBackend
     const docs = await this.db.collection(model).find(filter).toArray();
     for (const doc of docs) {
       const record = fromStored(doc, model, this.identityFor(model), this.natives(model));
-      this.emit({ model, uuid: String(record.uuid), kind: "saved", record });
+      this.emit({ model, uuid: String(record.uuid), kind: "saved", record: asStored(record) });
     }
   }
 
@@ -1391,8 +2029,19 @@ export class MongoBackend
     this.saveQueue.push({ model, record, dirty, insert });
   }
 
-  remove(model: string, record: JsonObject, _ctx: Context): void {
-    this.removeQueue.push({ model, record });
+  remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode, unmet?: UnmetRemoval): void {
+    this.removeQueue.push(where ? { model, record, where, unmet } : { model, record });
+  }
+
+  readonly rewritesApart = true;
+
+  /** Flushed ahead of the persist's other writes and apart from them (`flushRewrites`): a persist of both is two steps. */
+  queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context): void {
+    this.saveQueue.push(queuedRewrite(model, uuid, change));
+  }
+
+  queueCheck(model: string, uuid: string, check: (stored: JsonObject | undefined) => void, _ctx: Context): void {
+    this.saveQueue.push(queuedCheck(model, uuid, check));
   }
 
   /**
@@ -1418,6 +2067,7 @@ export class MongoBackend
 
       const freed = new Set(changes.map((c) => String(c.record.uuid)));
       for (const change of removed) if (change.model === model) freed.add(String(change.record.uuid));
+      const whole = keyChunks([...freed]).length <= 1;
       const identity = this.identityFor(model);
       const idField = identity.field;
       const filterField = (f: string) => (f === "uuid" ? idField : f);
@@ -1433,14 +2083,23 @@ export class MongoBackend
           .map((c) => fields.map((f) => uniqueKeyValue(c.record, f)));
         if (tuples.length === 0) continue;
 
-        const keyPredicate: MongoFilter =
+        const keyPredicate = (tuples: readonly unknown[][]): MongoFilter =>
           fields.length === 1
             ? { [filterField(fields[0]!)]: { $in: tuples.map((t) => encodeVal(fields[0]!, t[0])) } }
             : { $or: tuples.map((t) => Object.fromEntries(fields.map((f, i) => [filterField(f), encodeVal(f, t[i])]))) };
         const notFreed: MongoFilter = { [idField]: { $nin: [...freed].map((u) => identity.encode(u)) } };
         const scope: MongoFilter[] = spec.where ? [this.filter(model, spec.where)] : [];
-        const found = await collection.find({ $and: [notFreed, keyPredicate, ...scope] }, { limit: 1 }).toArray();
-        if (found.length > 0) throw new UniqueConstraintError(model, fields);
+        for (const chunk of keyChunks(tuples)) {
+          // A batch whose own ids fill no more than one command leaves them to the server; of a larger one, what is
+          // found is sorted out here.
+          const found = await collection
+            .find(
+              { $and: [...(whole ? [notFreed] : []), keyPredicate(chunk), ...scope] },
+              whole ? { limit: 1 } : { projection: { [idField]: 1 } }
+            )
+            .toArray();
+          if (found.some((doc) => !freed.has(identity.decode(doc[idField])))) throw new UniqueConstraintError(model, fields);
+        }
       }
     }
   }
@@ -1492,11 +2151,13 @@ export class MongoBackend
    * Flush the queued writes: one ordered `bulkWrite` per collection, after the models' indexes are built
    * (`ensure`). A persist is all or nothing (README "atomic writes"), so `orm.transaction`'s write-batching
    * holds on Mongo too: when one write fails — a duplicate key, most often — none of the persist's writes
-   * stay, in every collection it touched. See `flush` for how, and what that does and doesn't promise.
+   * stay, in every collection it touched. See `flush` for how, and what that does and doesn't promise. (A queued
+   * rewrite is written first, in a flush of its own: `flushRewrites`.)
    */
   async persist(_ctx: Context): Promise<PersistResult> {
-    let saved = this.saveQueue;
-    const removed = this.removeQueue;
+    const { checks, rewrites, saves } = splitQueue(this.saveQueue);
+    let saved = saves;
+    let removed = this.removeQueue;
     this.saveQueue = [];
     this.removeQueue = [];
 
@@ -1506,67 +2167,260 @@ export class MongoBackend
       }
     }
 
-    await this.ensureAll([...saved, ...removed].map((change) => change.model));
+    await this.ensureAll([...checks, ...rewrites, ...saved, ...removed].map((change) => change.model));
+    const rewritten = await this.flushRewrites(rewrites);
     if (saved.some((change) => change.insert)) saved = await this.applyInsertModes(saved);
     for (const change of saved) this.refuseArrayKeys(change.model, change.record);
+    // A removal of what the persist saves itself is judged as it saves it, any other by the server.
+    const conditions = new RemovalConditions(saved);
+    const judgedThere = (change: PersistedChange) => change.where !== undefined && !conditions.savedAs(change);
+    const conditional = await this.conditionalDeletes(removed.filter(judgedThere));
+    removed = removed.filter((change) => (judgedThere(change) ? conditional.has(change) : conditions.isMet(change, undefined)));
     if (this.uniquePreCheck) await this.precheckUnique(saved, removed);
 
     const writes = new Map<string, CollectionWrites>();
-    const push = (model: string, id: string, op: object) => {
-      const collection = writes.get(model) ?? { ops: [], ids: [] };
+    const depended = new Map<string, CollectionWrites>();
+    const push = (model: string, id: string, op: object, onto = writes): CollectionWrites => {
+      const collection = onto.get(model) ?? { ops: [], ids: [] };
+      const identity = this.identityFor(model);
       collection.ops.push(op);
-      collection.ids.push(id);
-      writes.set(model, collection);
+      collection.ids.push(identity.decode(identity.encode(id))); // as documents are found by, however the caller spells it
+      onto.set(model, collection);
+      return collection;
     };
     for (const change of saved) {
       const id = String(change.record.uuid);
-      // With a `dirty` hint (§12), $set/$unset only the fields that actually changed instead of the
-      // whole document — `record` always carries the complete row regardless, so this is purely an
-      // optimization: a field absent from `dirty` keeps whatever value the document already has.
-      const fields = change.dirty
-        ? Object.fromEntries(change.dirty.filter((f) => f in change.record).map((f) => [f, change.record[f]]))
-        : change.record;
-      const removed = change.dirty?.filter((f) => change.record[f] === undefined) ?? [];
+      const filter = keyFilter(id, this.identityFor(change.model));
+      if (change.insert === "fail") {
+        // The key's unique index refuses it where another writer has inserted one since `applyInsertModes` looked.
+        push(change.model, id, { insertOne: { document: this.storedChange({ ...change, insert: undefined, dirty: undefined }).stored } });
+        continue;
+      }
+      const { stored, unset, whole } = this.storedChange(change);
+      if (whole) {
+        push(change.model, id, { replaceOne: { filter, replacement: stored, upsert: true } });
+        continue;
+      }
       // Mongo rejects an empty `$set` (`FailedToParse: '$set' is empty`) and that failure takes the
       // whole `bulkWrite` — every unrelated write batched with it — down. A dirty hint naming only
       // deleted fields produces exactly that shape, so include each operator only when it has work,
       // and skip the op entirely when neither does.
-      const stored = toStoredFields(fields, change.model, this.identityFor(change.model), this.natives(change.model));
-      const unset: Record<string, string> = Object.fromEntries(removed.map((f) => [f, ""]));
-      // The BSON date copy of each TTL field this write sets (or clears).
-      for (const copy of this.copies(change.model)) {
-        if (change.dirty && !change.dirty.some((f) => overlaps(f, copy.path))) continue;
-        const value = copyValue(copy, getPath(change.record, copy.path));
-        if (value !== null) stored[copyShadow(copy)] = value;
-        else unset[copyShadow(copy)] = "";
-      }
       const update: Record<string, object> = {};
-      // An insert-only write never overwrites: one a concurrent writer beat to the key leaves its document.
+      // An insert-only write never overwrites: one a concurrent writer beat to the key leaves its document (`gaveWay`).
       if (change.insert) update.$setOnInsert = stored;
       else if (Object.keys(stored).length) update.$set = stored;
       if (!change.insert && Object.keys(unset).length) update.$unset = unset;
       if (!Object.keys(update).length) continue;
-      push(change.model, id, {
-        updateOne: { filter: keyFilter(id, this.identityFor(change.model)), update, upsert: true }
-      });
+      if (!change.insert) {
+        // The document may have been removed meanwhile: then this inserts the record, whole, as on every engine.
+        const written = overlapping([...Object.keys(stored), ...Object.keys(unset)]);
+        const rest = this.storedChange({ ...change, dirty: Object.keys(change.record) }).stored;
+        update.$setOnInsert = Object.fromEntries(Object.entries(rest).filter(([path]) => !written(path)));
+      }
+      const collection = push(change.model, id, { updateOne: { filter, update, upsert: true } });
+      if (change.insert) (collection.yielding ??= new Map()).set(collection.ops.length - 1, change);
     }
     for (const change of removed) {
       const id = String(change.record.uuid);
-      push(change.model, id, { deleteOne: { filter: keyFilter(id, this.identityFor(change.model)) } });
+      const key = keyFilter(id, this.identityFor(change.model));
+      const condition = conditional.get(change);
+      const op = { deleteOne: { filter: condition ? { $and: [key, condition] } : key } };
+      if (condition && change.unmet === "fail") (push(change.model, id, op, depended).depended ??= []).push(change);
+      else push(change.model, id, op);
     }
     try {
-      await this.flush(writes);
+      const undone = await this.flush([...depended, ...writes], conditional, checks);
+      saved = saved.filter((change) => !undone.has(change));
+      removed = removed.filter((change) => !undone.has(change));
     } catch (error) {
       throw this.uniqueViolation(error, [...writes.keys()]) ?? error;
     }
 
+    this.announce({ saved, removed });
+    return { saved: [...rewritten.saved, ...saved], removed: [...rewritten.removed, ...removed] };
+  }
+
+  private announce({ saved, removed }: PersistResult): void {
     for (const change of saved) {
       this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
     }
     for (const change of removed) {
       this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
     }
-    return { saved, removed };
+  }
+
+  /**
+   * What a save sets and unsets in its document. Without a `dirty` hint the record replaces the document
+   * (`whole`), but for its `_id`: a field it doesn't hold is gone. With one (§12), only the fields that actually
+   * changed are written: `record` always carries the complete row regardless, but a field absent from `dirty`
+   * keeps the value the document has by now. An insert has none: there is no document that it changes.
+   */
+  private storedChange(change: PersistedChange): { stored: Record<string, unknown>; unset: Record<string, string>; whole: boolean } {
+    const dirty = change.insert ? undefined : change.dirty;
+    const given = new Map(Object.entries(change.record)); // (a field may be called what every object has, `constructor`)
+    const fields = dirty ? Object.fromEntries(dirty.filter((f) => given.has(f)).map((f) => [f, given.get(f)!])) : change.record;
+    const removed = dirty?.filter((f) => given.get(f) === undefined) ?? [];
+    const stored = toStoredFields(fields, change.model, this.identityFor(change.model), this.natives(change.model));
+    const unset: Record<string, string> = Object.fromEntries(removed.map((f) => [f, ""]));
+    // The BSON date copy of each TTL field this write sets (or clears).
+    const whole = !dirty && !change.insert;
+    for (const copy of this.copies(change.model)) {
+      if (dirty && !dirty.some((f) => overlaps(f, copy.path))) continue;
+      const value = copyValue(copy, getPath(change.record, copy.path));
+      if (value === null) unset[copyShadow(copy)] = "";
+      else if (whole) setPath(stored, copyShadow(copy), value);
+      else stored[copyShadow(copy)] = value;
+    }
+    return { stored, unset, whole };
+  }
+
+  /**
+   * Write a persist's rewrites (`RewritingBackend`), all or nothing for each model. Where the deployment runs
+   * transactions, one reads the documents and writes them: another client's write in between is a write conflict,
+   * on which the driver runs it again. Elsewhere each write is held to the document as it was read
+   * (`rewriteInPlace`).
+   */
+  private async flushRewrites(rewrites: readonly QueuedRewrite[]): Promise<Resolved> {
+    const done: Resolved = { saved: [], removed: [] };
+    for (const model of new Set(rewrites.map((queued) => queued.model))) {
+      const queued = rewrites.filter((one) => one.model === model);
+      let result: Resolved = { saved: [], removed: [] };
+      const session = await this.transactionSession();
+      try {
+        if (!session) result = await this.rewriteInPlace(model, queued);
+        else {
+          await session.withTransaction(async () => {
+            const { changes, ops } = await this.readRewrites(model, queued, (doc) => ({ _id: doc._id }), session);
+            result = changes;
+            if (ops.length) await this.db.collection(model).bulkWrite(ops, { session });
+          });
+        }
+      } catch (error) {
+        throw this.uniqueViolation(error, [model]) ?? error;
+      } finally {
+        await session?.endSession().catch(() => {});
+      }
+      for (const change of result.saved) asStored(change.record);
+      this.announce(result);
+      done.saved.push(...result.saved);
+      done.removed.push(...result.removed);
+    }
+    return done;
+  }
+
+  /** The documents `rewrites` name, what the rewrites make of them, and the writes for that, each under `filter`. */
+  private async readRewrites(
+    model: string,
+    rewrites: readonly QueuedRewrite[],
+    filter: (doc: Record<string, unknown>, id: string) => MongoFilter,
+    session?: MongoSession
+  ): Promise<{ docs: Map<string, Record<string, unknown>>; changes: Resolved; ops: object[]; ids: string[] }> {
+    const [identity, natives] = [this.identityFor(model), this.natives(model)];
+    const docs = await this.readByKey(model, rewrites.map(({ record }) => String(record.uuid)), session);
+    const changes = resolveRewrites(rewrites, rewrites.map(({ record }) => {
+      const doc = docs.get(String(record.uuid));
+      return doc && fromStored(doc, model, identity, natives);
+    }));
+    for (const { record } of changes.saved) this.refuseArrayKeys(model, record);
+    const ops = changes.saved.map((change): object => {
+      const id = String(change.record.uuid);
+      const doc = docs.get(id)!;
+      const { stored, unset, whole } = this.storedChange(change);
+      if (whole) return { replaceOne: { filter: filter(doc, id), replacement: stored } };
+      // (`_id` as it is: Mongo refuses an empty `$set`.)
+      return { updateOne: { filter: filter(doc, id), update: { $set: { ...stored, _id: doc._id }, ...(Object.keys(unset).length ? { $unset: unset } : {}) } } };
+    });
+    const ids = [...changes.saved, ...changes.removed].map((change) => String(change.record.uuid));
+    for (const id of ids.slice(ops.length)) ops.push({ deleteOne: { filter: filter(docs.get(id)!, id) } });
+    return { docs, changes, ops, ids };
+  }
+
+  /**
+   * Rewrite documents without a transaction: a bulk write in which each write fails once its document isn't as it
+   * was read (`unlessChanged`), and which stops there. What came before it has landed; that document and the ones
+   * after it are read again and written with what their rewrites make of them now. When a write fails for a reason
+   * of its own, what had landed is put back, as in `flush` and with the same limits.
+   */
+  private async rewriteInPlace(model: string, rewrites: readonly QueuedRewrite[]): Promise<Resolved> {
+    const landed: Resolved = { saved: [], removed: [] };
+    const before = new Map<string, Record<string, unknown>>();
+    // A document read back exactly as its write had it isn't equal to itself: its fields come from the driver in
+    // another order than they are stored in (numeric names, set one by one). It is written by its key alone.
+    const untold = new Set<string>();
+    let missed: { id: string; doc: unknown } | undefined;
+    let gone = false;
+    for (let left = rewrites, attempt = 1; ; attempt++) {
+      const { docs, changes, ops, ids } = await this.readRewrites(model, left, (doc, id) => {
+        if (missed?.id === id && sameDocument(missed.doc, doc)) untold.add(id);
+        return untold.has(id) ? { _id: doc._id } : unlessChanged(doc);
+      });
+      let failure: unknown;
+      try {
+        const result = ops.length ? ((await this.db.collection(model).bulkWrite(ops)) as { matchedCount?: number } | null | undefined) : null;
+        gone ||= Number(result?.matchedCount ?? changes.saved.length) < changes.saved.length;
+      } catch (error) {
+        failure = error ?? new Error("bulkWrite failed");
+        gone = true; // or may be: a failed bulk write tells no count to go by
+      }
+      const applied = failure === undefined ? ids.length : (appliedBefore(failure) ?? ids.length);
+      for (const id of ids.slice(0, applied)) before.set(id, docs.get(id)!);
+      landed.saved.push(...changes.saved.slice(0, applied));
+      landed.removed.push(...changes.removed.slice(0, Math.max(0, applied - changes.saved.length)));
+      if (failure === undefined) {
+        // A document removed between its read and its write matched nothing, and wasn't saved.
+        const there = gone ? await this.readByKey(model, landed.saved.map((change) => String(change.record.uuid))) : null;
+        return there ? { ...landed, saved: landed.saved.filter((change) => there.has(String(change.record.uuid))) } : landed;
+      }
+      if (applied > 0) attempt = 0;
+      const id = ids[applied];
+      const changed = (failure as { code?: unknown }).code === CONVERSION_FAILURE && id !== undefined;
+      if (!changed || attempt === REWRITE_ATTEMPTS) {
+        try {
+          await this.restore([[model, [...before.keys()]]], new Map([[model, before]]));
+        } catch (restoreError) {
+          throw new MongoRestoreError(failure, restoreError);
+        }
+        if (changed) throw new PatchContentionError(model, REWRITE_ATTEMPTS, "rewrite");
+        throw failure;
+      }
+      missed = { id, doc: docs.get(id) };
+      const open = new Set(ids.slice(applied));
+      left = left.filter(({ record }) => open.has(String(record.uuid)));
+    }
+  }
+
+  /**
+   * What each of these removals (`Backend.remove`, with a condition) adds to its delete's filter: the condition,
+   * as far as Mongo can compute it, and for the rest, which is judged here, that the fields it names are as they
+   * were for that. Those not met as it is are left out.
+   */
+  private async conditionalDeletes(removed: readonly PersistedChange[]): Promise<Map<PersistedChange, MongoFilter>> {
+    const deletes = new Map<PersistedChange, MongoFilter>();
+    const parts = new Map<string, Map<ExpressionNode, ReturnType<MongoBackend["split"]>>>();
+    const partsOf = ({ model, where }: PersistedChange) => {
+      const ofModel = parts.get(model) ?? new Map<ExpressionNode, ReturnType<MongoBackend["split"]>>();
+      parts.set(model, ofModel);
+      if (!ofModel.has(where!)) ofModel.set(where!, this.split(model, where!));
+      return ofModel.get(where!)!;
+    };
+    const uuidOf = (change: PersistedChange) => String(change.record.uuid);
+    for (const change of removed) if (!partsOf(change).residual) deletes.set(change, partsOf(change).filter);
+    for (const model of parts.keys()) {
+      const judged = removed.filter((change) => change.model === model && !deletes.has(change));
+      const docs = judged.length ? await this.readByKey(model, judged.map(uuidOf)) : new Map<string, Record<string, unknown>>();
+      for (const change of judged) {
+        const doc = docs.get(uuidOf(change));
+        const { filter, residual } = partsOf(change);
+        if (!doc || !parse(residual!).match(fromStored(doc, model, this.identityFor(model), this.natives(model)))) {
+          unmet(change);
+          continue;
+        }
+        const named = [...fieldsNamed(residual)].filter((field) => field !== "uuid");
+        const asRead = named.map((field) => (field in doc ? { $expr: { $eq: [`$${field}`, { $literal: doc[field] }] } } : { [field]: { $exists: false } }));
+        deletes.set(change, { $and: [filter, ...asRead] });
+      }
+    }
+    return deletes;
   }
 
   /**
@@ -1581,7 +2435,7 @@ export class MongoBackend
     const text = String(failed?.message ?? first?.errmsg ?? "");
     const model = /collection: [^.\s]+\.(\S+)/.exec(text)?.[1] ?? (models.length === 1 ? models[0]! : "unknown");
     const indexName = /index: (\S+)/.exec(text)?.[1];
-    const spec = this.indexSpecs.get(model)?.find((index) => index.name === indexName);
+    const spec = this.indexSpecs.get(model)?.find((index) => index.name === indexName) ?? this.renamedIndexes.get(`${model}\0${indexName}`);
     const keys = failed?.keyPattern && typeof failed.keyPattern === "object" ? Object.keys(failed.keyPattern) : [];
     const identity = this.identityFor(model).field;
     const fields = spec
@@ -1595,10 +2449,10 @@ export class MongoBackend
   }
 
   /**
-   * The batch's saves without the insert-only ones (`InsertMode`) whose key the store, or an earlier insert
+   * The batch's saves without the insert-only ones (`InsertMode`) whose key the store, or an earlier write
    * in the batch, already holds: "ignore" drops such a write, "fail" refuses the whole persist before
    * anything is written. Read before the write, so a concurrent insert of the same key in between is not
-   * seen here; the write itself (`$setOnInsert`) still never overwrites it.
+   * seen here: the write tells of it, a plain insert for "fail", a `$setOnInsert` for "ignore" (`gaveWay`).
    */
   private async applyInsertModes(queued: PersistedChange[]): Promise<PersistedChange[]> {
     const existing = new Map<string, Set<string>>();
@@ -1609,15 +2463,15 @@ export class MongoBackend
     const claimed = new Set<string>();
     const kept: PersistedChange[] = [];
     for (const change of queued) {
+      const uuid = String(change.record.uuid);
+      const key = `${change.model}\u0000${uuid}`;
       if (change.insert) {
-        const uuid = String(change.record.uuid);
-        const key = `${change.model}\u0000${uuid}`;
         if (claimed.has(key) || existing.get(change.model)!.has(uuid)) {
           if (change.insert === "fail") throw new UniqueConstraintError(change.model, ["uuid"]);
           continue;
         }
-        claimed.add(key);
       }
+      claimed.add(key);
       kept.push(change);
     }
     return kept;
@@ -1642,49 +2496,159 @@ export class MongoBackend
    * - when the undo itself fails (the connection lost, say), `MongoRestoreError` carries both errors, and
    *   the store may hold part of the persist.
    * The documents are read and the undo sent only for a persist of more than one write.
+   *
+   * Resolves which of the writes weren't made: the inserts that gave way to another client's (`gaveWay`), and the
+   * `conditional` deletes that found nothing to delete. Of those a bulk write tells only how many did:
+   * inside a transaction those that match are read first, which holds until it commits; elsewhere they are what
+   * was there before and is gone after (of a record two clients remove at the same moment, both may say they did).
+   * Removals the flush depends on come first in `batches`: if one's record has changed, nothing else is written.
+   *
+   * `checks` (`queueCheck`) are made on the documents the transaction reads, which another client's write is a conflict
+   * with; elsewhere the first write of each is held to the document its check was made on (`heldAsRead`).
    */
-  private async flush(writes: Map<string, CollectionWrites>): Promise<void> {
-    const batches = [...writes].filter(([, collection]) => collection.ops.length > 0);
+  private async flush(
+    batches: ReadonlyArray<[model: string, writes: CollectionWrites]>,
+    conditional: ReadonlyMap<PersistedChange, MongoFilter>,
+    checks: readonly QueuedCheck[]
+  ): Promise<Set<PersistedChange>> {
+    const kept = new Set<PersistedChange>();
+    const settle = (change: PersistedChange, met: boolean | undefined) => void (met || unmet(change) || kept.add(change));
     const count = batches.reduce((total, [, collection]) => total + collection.ops.length, 0);
-    if (count === 0) return;
-    if (count === 1) {
-      await this.db.collection(batches[0]![0]).bulkWrite(batches[0]![1].ops);
-      return;
+    if (count === 0 && !checks.length) return kept;
+    if (count === 1 && !checks.length) {
+      const [[model, collection]] = batches as [[string, CollectionWrites]];
+      const result = (await this.db.collection(model).bulkWrite(collection.ops)) as { deletedCount?: number } | undefined;
+      for (const change of insertsAt(collection, gaveWay(collection, result))) kept.add(change);
+      for (const change of conditional.keys()) settle(change, result?.deletedCount !== 0);
+      return kept;
     }
     const session = await this.transactionSession();
     if (session) {
       try {
         await session.withTransaction(async () => {
-          for (const [model, collection] of batches) await this.db.collection(model).bulkWrite(collection.ops, { session });
+          kept.clear(); // (tried again)
+          await this.runChecks(checks, session);
+          for (const [change, met] of await this.matching(conditional, session)) settle(change, met);
+          for (const [model, collection] of batches) {
+            const result = await this.db.collection(model).bulkWrite(collection.ops, { session });
+            for (const change of insertsAt(collection, gaveWay(collection, result))) kept.add(change);
+          }
         });
       } finally {
         await session.endSession().catch(() => {});
       }
-      return;
+      return kept;
     }
+    const untold = new Set<string>();
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.flushInPlace(batches, conditional, checks, untold);
+      } catch (error) {
+        if (!(error instanceof DocumentChanged)) throw error;
+        const { model, id } = error;
+        if (attempt === REWRITE_ATTEMPTS) throw new PatchContentionError(model, REWRITE_ATTEMPTS, "rewrite");
+        // Its check says what it makes of the document as it is now; one that reads as it did isn't equal to itself.
+        if (sameDocument((await this.readByKey(model, [id])).get(id), error.doc)) untold.add(`${model}\0${id}`);
+      }
+    }
+  }
+
+  /** Make `checks` on the documents as they are now, read in `session`'s transaction where there is one; resolves these, by `model\0id`. */
+  private async runChecks(checks: readonly QueuedCheck[], session?: MongoSession): Promise<Map<string, Record<string, unknown>>> {
+    const found = new Map<string, Record<string, unknown>>();
+    for (const model of new Set(checks.map((queued) => queued.model))) {
+      const queued = checks.filter((one) => one.model === model);
+      const docs = await this.readByKey(model, queued.map(({ record }) => String(record.uuid)), session);
+      for (const { record, check } of queued) {
+        const doc = docs.get(String(record.uuid));
+        check(doc && fromStored(doc, model, this.identityFor(model), this.natives(model)));
+        if (doc) found.set(`${model}\0${String(record.uuid)}`, doc);
+      }
+    }
+    return found;
+  }
+
+  /** `flush` without a transaction. `untold`: the documents checked that aren't equal to themselves (`unlessPlainlyChanged`). */
+  private async flushInPlace(
+    given: ReadonlyArray<[model: string, writes: CollectionWrites]>,
+    conditional: ReadonlyMap<PersistedChange, MongoFilter>,
+    checks: readonly QueuedCheck[],
+    untold: ReadonlySet<string>
+  ): Promise<Set<PersistedChange>> {
+    const kept = new Set<PersistedChange>();
+    const settle = (change: PersistedChange, met: boolean | undefined) => void (met || unmet(change) || kept.add(change));
+    const found = await this.runChecks(checks);
+    const batches = found.size ? heldAsRead(given, found, untold) : given;
     const before = new Map<string, Map<string, Record<string, unknown>>>();
-    for (const [model, collection] of batches) before.set(model, await this.readByKey(model, collection.ids));
+    for (const [model, { ids }] of batches) before.set(model, new Map([...(before.get(model) ?? []), ...(await this.readByKey(model, ids))]));
     const written: Array<[string, string[]]> = [];
+    const uuidOf = (change: PersistedChange) => String(change.record.uuid);
+    /** Judge conditional deletes of `model` by what they have left. */
+    const judge = async (model: string, changes: readonly PersistedChange[]) => {
+      const left = await this.readByKey(model, changes.map(uuidOf));
+      for (const change of changes) settle(change, before.get(model)!.has(uuidOf(change)) && !left.has(uuidOf(change)));
+    };
+    // Mostly this tells already, before anything is written and has to be put back.
+    for (const [change, met] of await this.matching(new Map([...conditional].filter(([change]) => change.unmet === "fail")))) settle(change, met);
     try {
       for (const [model, collection] of batches) {
         written.push([model, collection.ids]);
+        /** Of these writes, `applied` were made but for the inserts that gave way: their records are another client's. */
+        const made = (applied: number, answer: unknown): number[] => {
+          const places = gaveWay(collection, answer).filter((place) => place < applied);
+          written[written.length - 1] = [model, collection.ids.slice(0, applied).filter((_id, place) => !places.includes(place))];
+          return places;
+        };
+        let result: unknown;
         try {
-          await this.db.collection(model).bulkWrite(collection.ops);
+          result = await this.db.collection(model).bulkWrite(collection.ops);
         } catch (error) {
           // Ordered: the writes before the failed one were applied, the rest weren't.
           const applied = appliedBefore(error);
-          if (applied !== undefined) written[written.length - 1] = [model, collection.ids.slice(0, applied)];
-          throw error;
+          made(applied ?? collection.ops.length, error);
+          const id = applied === undefined ? "" : collection.ids[applied]!;
+          const doc = (error as { code?: unknown } | null)?.code === CONVERSION_FAILURE && found.get(`${model}\0${id}`);
+          throw doc ? new DocumentChanged(model, id, doc) : error;
         }
+        for (const change of insertsAt(collection, made(collection.ops.length, result))) kept.add(change);
+        if (collection.depended) await judge(model, collection.depended);
       }
+      for (const model of before.keys()) {
+        const others = [...conditional.keys()].filter((change) => change.model === model && change.unmet !== "fail");
+        if (others.length) await judge(model, others);
+      }
+      return kept;
     } catch (error) {
+      if (batches.length === 1 && batches[0]![1].ops.length === 1) throw error; // atomic by itself
       try {
-        await this.restore(written, before);
+        await this.restore(written, before, new Set([...conditional.keys()].map((change) => `${change.model}\0${uuidOf(change)}`)));
       } catch (restoreError) {
         throw new MongoRestoreError(error, restoreError);
       }
       throw error;
     }
+  }
+
+  /** Whether the record of each of these conditional deletes matches, as `session`'s transaction sees it, if there is one. */
+  private async matching(conditional: ReadonlyMap<PersistedChange, MongoFilter>, session?: MongoSession): Promise<Map<PersistedChange, boolean>> {
+    const groups = new Map<MongoFilter, PersistedChange[]>();
+    for (const [change, filter] of conditional) {
+      const group = groups.get(filter);
+      if (group) group.push(change);
+      else groups.set(filter, [change]);
+    }
+    const found = new Map<PersistedChange, boolean>();
+    for (const [filter, changes] of groups) {
+      const { model } = changes[0]!;
+      const identity = this.identityFor(model);
+      for (const chunk of keyChunks(changes, (change) => change.record.uuid)) {
+        const keys = { [identity.field]: { $in: chunk.map((change) => identity.encode(String(change.record.uuid))) } };
+        const docs = await this.db.collection(model).find({ $and: [keys, filter] }, { projection: { [identity.field]: 1 }, ...(session ? { session } : {}) }).toArray();
+        const ids = new Set(docs.map((doc) => identity.decode(doc[identity.field])));
+        for (const change of chunk) found.set(change, ids.has(String(change.record.uuid)));
+      }
+    }
+    return found;
   }
 
   /** A session to flush in, when this deployment runs multi-document transactions; otherwise `null`. */
@@ -1708,12 +2672,12 @@ export class MongoBackend
   }
 
   /** The stored documents of `ids` in `model`, by id. */
-  private async readByKey(model: string, ids: Iterable<string>): Promise<Map<string, Record<string, unknown>>> {
+  private async readByKey(model: string, ids: Iterable<string>, session?: MongoSession): Promise<Map<string, Record<string, unknown>>> {
     const identity = this.identityFor(model);
     const keys = [...ids].map((id) => identity.encode(id));
     const found = new Map<string, Record<string, unknown>>();
-    for (let i = 0; i < keys.length; i += KEY_CHUNK) {
-      const docs = await this.db.collection(model).find({ [identity.field]: { $in: keys.slice(i, i + KEY_CHUNK) } }).toArray();
+    for (const chunk of keyChunks(keys)) {
+      const docs = await this.db.collection(model).find({ [identity.field]: { $in: chunk } }, session && { session }).toArray();
       for (const doc of docs) found.set(identity.decode(doc[identity.field]), doc);
     }
     return found;
@@ -1721,27 +2685,66 @@ export class MongoBackend
 
   /**
    * Put back the documents of the records a failed flush wrote (`written`, by collection): each as it was
-   * read before the flush, and a record that didn't exist then deleted. Every collection is tried; the
-   * first failure is thrown.
+   * read before the flush, and a record that didn't exist then deleted. One whose delete was conditional
+   * (`conditional`: `model\0id`) may not have been deleted, and is as another client left it: only what is gone
+   * comes back. Every collection is tried; the first failure is thrown.
+   *
+   * A record's old value under a unique index may be held by one written after it, or created. So the last written
+   * goes back first, and one that is refused is tried again once the others are back. Where they hold each
+   * other's values (a swap through a third one) none can be the first: their unique fields are taken off, and all
+   * of them put back then.
    */
-  private async restore(written: ReadonlyArray<[string, readonly string[]]>, before: Map<string, Map<string, Record<string, unknown>>>): Promise<void> {
+  private async restore(
+    written: ReadonlyArray<[string, readonly string[]]>,
+    before: Map<string, Map<string, Record<string, unknown>>>,
+    conditional: ReadonlySet<string> = new Set()
+  ): Promise<void> {
     let failure: { error: unknown } | null = null;
     for (const [model, ids] of written) {
       if (!ids.length) continue;
       const identity = this.identityFor(model);
       const documents = before.get(model)!;
-      const ops = [...new Set(ids)].map((id) => {
+      const collection = this.db.collection(model);
+      let left = [...new Set([...ids].reverse())].flatMap((id): object[] => {
         const filter = keyFilter(id, identity);
         const document = documents.get(id);
-        return document ? { replaceOne: { filter, replacement: document, upsert: true } } : { deleteOne: { filter } };
+        if (conditional.has(`${model}\0${id}`)) return document ? [{ updateOne: { filter, update: { $setOnInsert: document }, upsert: true } }] : [];
+        return document ? [{ replaceOne: { filter, replacement: document, upsert: true } }] : [{ deleteOne: { filter } }];
       });
+      const unique = Object.fromEntries(this.uniqueFields(model).map(({ path }) => [path, ""]));
       try {
-        await this.db.collection(model).bulkWrite(ops, { ordered: false });
+        for (let parted = false; left.length; ) {
+          const refused = await this.refusedWrites(collection, left);
+          if (refused.length === left.length) {
+            const holding = refused.flatMap(({ op }) =>
+              "replaceOne" in op
+                ? [{ updateOne: { filter: (op.replaceOne as { filter: MongoFilter }).filter, update: { $unset: unique } } }]
+                : []
+            );
+            if (parted || !holding.length || !Object.keys(unique).length) throw refused[0]!.error;
+            parted = true;
+            await collection.bulkWrite(holding, { ordered: false });
+          }
+          left = refused.map(({ op }) => op);
+        }
       } catch (error) {
         failure ??= { error };
       }
     }
     if (failure) throw failure.error;
+  }
+
+  /** Send `ops`, each by itself, and resolve those a unique index refused, with its error. Any other error is thrown. */
+  private async refusedWrites(collection: MongoCollection, ops: readonly object[]): Promise<Array<{ op: object; error: unknown }>> {
+    try {
+      await collection.bulkWrite([...ops], { ordered: false });
+      return [];
+    } catch (error) {
+      const { writeErrors, code: first } = (error ?? {}) as { writeErrors?: unknown; code?: unknown };
+      const refused = (writeErrors ? [writeErrors].flat() : []) as Array<{ index?: unknown; code?: unknown }>;
+      if (!refused.length || refused.some(({ code = first, index }) => code !== 11000 || typeof index !== "number")) throw error;
+      return refused.map(({ index }) => ({ op: ops[index as number]!, error }));
+    }
   }
 
   /** Each field a unique index of `model` covers, with that index's name (the uuid aside). */
@@ -1811,8 +2814,23 @@ const sortField = (i: number): string => `__sort${i}`;
 const nullField = (i: number): string => `__sortNull${i}`;
 
 /**
- * A query whose order Mongo's `find` can't express — a computed key (`SortKey.expr`), or nulls placed
- * explicitly (`SortKey.nulls`) — as an aggregation: the keys' values computed beside each document,
+ * What a record is sorted by at `path`, which may hold an array or go through one: arrays and objects have no order and are
+ * all alike (`compareForOrder`), and a path through an array leads nowhere (`getPath`).
+ */
+function sortedValue(path: string): MongoExpr {
+  const value = `$${fieldPath(path)}`;
+  const segments = path.split(".");
+  const above = segments.slice(1).map((_, i) => ({ $isArray: `$${segments.slice(0, i + 1).join(".")}` }));
+  return above.length ? { $cond: [{ $or: above }, null, alikeIfComposite(value)] } : alikeIfComposite(value);
+}
+
+const alikeIfComposite = (value: MongoExpr): MongoExpr => ({
+  $let: { vars: { v: value }, in: { $cond: [{ $or: [{ $isArray: "$$v" }, { $eq: [{ $type: "$$v" }, "object"] }] }, { $literal: {} }, "$$v"] } }
+});
+
+/**
+ * A query whose order Mongo's `find` can't express — a computed key (`SortKey.expr`), nulls placed
+ * explicitly (`SortKey.nulls`), or a field that may hold arrays — as an aggregation: the keys' values computed beside each document,
  * sorted by, and dropped again. Mongo sorts a missing or null value lowest; a key wanting its nulls
  * elsewhere sorts by a 0/1 "has no value" flag first.
  */
@@ -1821,12 +2839,20 @@ function computedSortPipeline(
   filter: MongoFilter,
   options: MongoFindOptions,
   values: ValueVisitor<MongoExpr>,
-  identity: MongoIdentity
+  identity: MongoIdentity,
+  natives: NativeFields
 ): object[] {
+  refuseSwelling(plan.order.flatMap(({ expr }) => (expr ? [expr] : [])), natives);
   const computed: Record<string, unknown> = {};
   const sort: Record<string, 1 | -1> = {};
   plan.order.forEach((key, i) => {
-    const value = key.expr ? parseValue(key.expr).compile(values) : `$${key.property === "uuid" ? identity.field : key.property}`;
+    const path = key.expr?.type === "field" ? key.expr.path : key.expr ? undefined : key.property;
+    const computedValue = () => {
+      const value = parseValue(key.expr!).compile(values);
+      return ["number", "text", "boolean"].includes(natives.kind(key.expr!) ?? "") ? value : alikeIfComposite(value);
+    };
+    const plain = (path: string) => (natives.sortsApart(path) ? sortedValue(path) : `$${path === "uuid" ? identity.field : fieldPath(path)}`);
+    const value = path === undefined || (key.expr && !natives.sortsApart(path)) ? computedValue() : plain(path);
     const name = sortField(i);
     computed[name] = value;
     if (nullsFirst(key) !== !key.descending) {
@@ -1885,6 +2911,18 @@ function isOperatorObject(value: unknown): value is Record<string, unknown> {
   return keys.length > 0 && keys.every((key) => key.startsWith("$"));
 }
 
+/**
+ * `path` as a field of the stored document. It is data from a query plan: over a transport, from the client. A
+ * `$`-prefixed segment would be read as an operator (`$where` runs server-side JavaScript) or, in an aggregation
+ * expression, as a variable (`$$ROOT`, `$$CURRENT`, …), so it is refused.
+ */
+function fieldPath(path: string): string {
+  if (path.split(".").some((segment) => segment.startsWith("$")) || path.includes("\0")) {
+    throw new Error(`Invalid field name ${JSON.stringify(path)}: a field name may not start with "$".`);
+  }
+  return path;
+}
+
 class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   constructor(
     private readonly identity: MongoIdentity = UUID_IDENTITY,
@@ -1895,17 +2933,44 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
      */
     private readonly topLevel: boolean = true,
     /** The model's `bigint()` fields: a comparand there is a stored key, compared as the NumberLong it names. */
-    private readonly natives: NativeFields = NO_NATIVES
+    private readonly natives: NativeFields = NO_NATIVES,
+    /** The longest text looked for in others, or at their end, by a regular expression: tried anew at every place of each. */
+    private readonly longest: number = Infinity
   ) {}
+
+  /** Whether an array may be stored at `property` or on the way to it: not in the key, nor in an id-typed reference. */
+  protected maybeArray(property: string): boolean {
+    return property !== "uuid" && !this.refs.has(property) && this.natives.maybeArray(property);
+  }
+  /**
+   * A comparison with the value at `property`. Mongo makes it with each element of an array too, there or on the
+   * way there (`a.b` in each of `a`). Everywhere else an array is one value, which no scalar equals and none is
+   * less than, and a path doesn't lead through it: where there may be one, only a value that isn't is compared.
+   */
+  private value(property: string, condition: MongoFilter, maybeArray = this.maybeArray(property)): MongoFilter {
+    const prop = this.prop(property);
+    return maybeArray ? this.outsideArrays(property, { [prop]: { ...condition, $not: { $type: "array" } } }) : { [prop]: condition };
+  }
+  /** `filter` on the value at `property`, unless the path to it leads through an array. */
+  private outsideArrays(property: string, filter: MongoFilter): MongoFilter {
+    const above = this.above(property);
+    return above.length ? { $and: [filter, ...above.map((path) => ({ [path]: { $not: { $type: "array" } } }))] } : filter;
+  }
+  /** The paths on the way to `property` that may hold an array: a path doesn't lead through one. */
+  private above(property: string): string[] {
+    if (!this.maybeArray(property)) return [];
+    const names = this.prop(property).split(".");
+    return names.slice(1).map((_, i) => names.slice(0, i + 1).join("."));
+  }
+  /** `filter`, which holds where there is no value at `property`: so does one whose path leads through an array. */
+  private orBelowArrays(property: string, filter: MongoFilter): MongoFilter {
+    const above = this.natives.nullsApartFromArrays(property) ? this.above(property) : [];
+    return above.length ? { $or: [filter, ...above.map((path) => ({ [path]: { $type: "array" } }))] } : filter;
+  }
 
   // Map the model's `uuid` to the stored key field, and encode id-typed values (uuid + FK refs).
   protected prop(property: string): string {
-    // A field name is data from a query plan — over a transport, from the client. A `$`-prefixed
-    // segment would be read as an operator (`$where` runs server-side JavaScript), so refuse it.
-    if (property.split(".").some((segment) => segment.startsWith("$")) || property.includes("\0")) {
-      throw new Error(`Invalid field name ${JSON.stringify(property)}: a field name may not start with "$".`);
-    }
-    return property === "uuid" ? this.identity.field : property;
+    return property === "uuid" ? this.identity.field : fieldPath(property);
   }
   private val(property: string, value: JsonValue): unknown {
     if (this.natives.bigint(property) || this.natives.decimal(property)) return this.natives.native(property, value);
@@ -1921,9 +2986,8 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     // not `null`). Plain `{x: null}` in Mongo also matches missing, and `{x: {$ne: null}}` fails to
     // match a missing field — both inverted from the reference. `$type: "null"` matches the BSON null
     // type only (never missing), so it (and its negation) restores exact parity.
-    // An array holding a null element would match `$type: "null"` too (Mongo looks inside arrays), where
-    // the reference compares the whole array, which is not null.
-    const storedNull = { [prop]: { $type: "null", $not: { $type: "array" } } };
+    // (`true`: an array holding a null element would match it as well.)
+    const storedNull = this.value(property, { $type: "null" }, true);
     if (value === null && comparator === "=") return storedNull;
     if (value === null && comparator === "!=") return { $nor: [storedNull] };
     // Ordered against null, as the reference has it: `<=`/`>=` hold only where `=` does, and `<`/`>`
@@ -1931,48 +2995,62 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     if (value === null) return comparator === "<=" || comparator === ">=" ? storedNull : { [prop]: { $in: [] } };
     const v = this.val(property, value);
     // An array: whole-value equality, which `$eq` alone isn't.
-    if (Array.isArray(v) && this.topLevel && comparator === "=") return wholeEq(prop, v);
-    if (Array.isArray(v) && this.topLevel && comparator === "!=") return { $nor: [wholeEq(prop, v)] };
+    if (Array.isArray(v) && this.topLevel && comparator === "=") return this.outsideArrays(property, wholeEq(prop, v));
+    if (Array.isArray(v) && this.topLevel && comparator === "!=") return { $nor: [this.compare(property, "=", value)] };
+    // Within an element, where `$expr` may not appear, `$eq` alone: it takes a stored array that holds this one, too.
+    if (Array.isArray(v) && this.maybeArray(property) && (comparator === "=" || comparator === "!=")) {
+      const equal = this.outsideArrays(property, { [prop]: { $eq: v } });
+      return comparator === "=" ? equal : { $nor: [equal] };
+    }
     // `$eq`, never a bare value: a bare object value like `{ $ne: null }` would be *executed* as an
     // operator — `password: { $ne: null }` matching every row — where the reference compares it.
-    if (comparator === "=") return { [prop]: { $eq: v } };
-    return { [prop]: { [MONGO_OP[comparator]]: v } };
+    if (comparator === "=") return this.value(property, { $eq: v });
+    if (comparator === "!=" && this.maybeArray(property)) return { $nor: [this.value(property, { $eq: v })] };
+    return this.value(property, { [MONGO_OP[comparator]]: v });
   }
   expr(left: ValueExpr, comparator: Comparator, right: ValueExpr): MongoFilter {
+    if (!this.topLevel) throw new NotPushable("Mongo computes nothing for each element of an array.");
     // Computed comparisons use the aggregation-expression form via $expr, with the reference's null rule.
-    return { $expr: compareValues(comparator, left, right, mongoValues(this.identity, this.refs, this.natives)) };
+    return { $expr: compareValues(comparator, left, right, mongoValues(this.identity, this.refs, this.natives), this.natives) };
   }
   any(property: string, predicate: Expression): MongoFilter {
     // The predicate's field conditions are matched against each array element via $elemMatch. The
     // sub-predicate is element-scoped, so it compiles with a plain visitor (no key/FK remapping).
-    const compiled = predicate.compile(new MongoVisitor(UUID_IDENTITY, new Set(), false));
+    const prop = this.prop(property);
+    const natives = this.natives.declared ? UNDECLARED : NO_NATIVES;
+    const compiled = predicate.compile(new MongoVisitor(UUID_IDENTITY, new Set(), false, natives, this.longest));
     // A predicate every element meets (`all()`, an empty `and()`) compiles to `{}`, and `$elemMatch: {}`
     // matches only an element that is itself a document. Any element will do, so: a non-empty array.
-    if (Object.keys(compiled).length === 0) return { [this.prop(property)]: { $type: "array", $not: { $size: 0 } } };
-    // A predicate on the `value` sentinel targets the *scalar element itself*. `$elemMatch` requires an
-    // object, so a bare value (`{value: "de"}` → `"de"`) must be wrapped as `{$eq: "de"}` — a raw
-    // `{$elemMatch: "de"}` is rejected by Mongo. An operator body (`{$gt: 5}`) is already valid.
-    const elementMatch =
-      "value" in compiled ? (isOperatorObject(compiled.value) ? compiled.value : { $eq: compiled.value }) : compiled;
-    return { [this.prop(property)]: { $elemMatch: elementMatch } };
+    if (Object.keys(compiled).length === 0) return this.outsideArrays(property, { [prop]: { $type: "array", $not: { $size: 0 } } });
+    // `value` is the element itself where that is a bare value, and its own field of that name where it is a document.
+    const bare = bareElement(predicate.serialize());
+    const elements = (conditions: MongoFilter[]): MongoFilter => {
+      const met = conditions.map((element) => ({ [prop]: { $elemMatch: element } }));
+      return this.outsideArrays(property, met.length === 1 ? met[0]! : { $or: met });
+    };
+    if (!this.natives.declared && bare.length === 1 && "value" in compiled) return elements(bare);
+    if (!this.natives.declared || bare.length === 0) return elements([compiled]);
+    return elements([compiled, ...bare.map((condition) => ({ $type: BARE_TYPES, ...condition }))]);
   }
   // Mongo's `$in: [null]` also matches a missing field, which the reference's null does not: a null
   // member is matched by `$type: "null"` (an explicit null only), as in `compare`.
   in(property: string, values: JsonValue[]): MongoFilter {
     const prop = this.prop(property);
-    if (this.topLevel && values.some((value) => Array.isArray(value))) {
+    if ((this.topLevel || this.maybeArray(property)) && values.some((value) => Array.isArray(value))) {
       // An array member is matched whole (`wholeEq`): `$in` would also take a stored array holding it.
       const scalars = values.filter((value) => !Array.isArray(value));
-      const arrays = values.filter((value) => Array.isArray(value)).map((value) => wholeEq(prop, this.val(property, value) as unknown[]));
+      const arrays = values.filter((value) => Array.isArray(value)).map((value) => this.compare(property, "=", value));
       return { $or: [...(scalars.length ? [this.in(property, scalars)] : []), ...arrays] };
     }
     const rest = values.filter((value) => value !== null).map((value) => this.val(property, value));
-    if (rest.length === values.length) return { [prop]: { $in: rest } };
-    return rest.length ? { $or: [{ [prop]: { $in: rest } }, { [prop]: { $type: "null" } }] } : { [prop]: { $type: "null" } };
+    const listed = this.value(property, { $in: rest });
+    if (rest.length === values.length) return listed;
+    const storedNull = this.value(property, { $type: "null" });
+    return rest.length ? { $or: [listed, storedNull] } : storedNull;
   }
   nin(property: string, values: JsonValue[]): MongoFilter {
     const prop = this.prop(property);
-    if (this.topLevel && values.some((value) => Array.isArray(value))) return { $nor: [this.in(property, values)] };
+    if (this.maybeArray(property) || (this.topLevel && values.some((value) => Array.isArray(value)))) return { $nor: [this.in(property, values)] };
     const rest = values.filter((value) => value !== null).map((value) => this.val(property, value));
     if (rest.length === values.length) return { [prop]: { $nin: rest } };
     return rest.length ? { $and: [{ [prop]: { $nin: rest } }, { [prop]: { $not: { $type: "null" } } }] } : { [prop]: { $not: { $type: "null" } } };
@@ -1984,33 +3062,44 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     const v = this.val(property, value);
     // A null is an element too: `{f: null}` also takes a document without the field. `$elemMatch` takes
     // only an array with an element equal to it.
-    if (v === null && this.topLevel) return { [prop]: { $elemMatch: { $eq: null } } };
-    if (!Array.isArray(v) || !this.topLevel) return { [prop]: { $eq: v } };
+    if (v === null && this.topLevel) return this.outsideArrays(property, { [prop]: { $elemMatch: { $eq: null } } });
+    // `$eq` also takes a field that is the value: not where it is known to hold an array.
+    if (!Array.isArray(v) || !this.topLevel) {
+      return this.maybeArray(property) && !this.natives.array(property) ? this.outsideArrays(property, { [prop]: { $eq: v, $type: "array" } }) : { [prop]: { $eq: v } };
+    }
     // An array value is an element, never the whole field (`$eq` takes `xs` equal to it too): `$eq`
     // narrows (and can use an index), `$in` over the array keeps an element equal to it whole.
     const field = "$" + prop;
-    return { $and: [{ [prop]: { $eq: v } }, { $expr: { $and: [{ $isArray: field }, { $in: [{ $literal: v }, field] }] } }] };
+    return this.outsideArrays(property, { $and: [{ [prop]: { $eq: v } }, { $expr: { $and: [{ $isArray: field }, { $in: [{ $literal: v }, field] }] } }] });
   }
   between(property: string, lowerEnd: JsonValue, upperEnd: JsonValue): MongoFilter {
-    return { [this.prop(property)]: { $gte: this.val(property, lowerEnd), $lte: this.val(property, upperEnd) } };
+    return this.value(property, { $gte: this.val(property, lowerEnd), $lte: this.val(property, upperEnd) });
   }
   exists(property: string, shouldExist: boolean): MongoFilter {
-    return { [this.prop(property)]: { $exists: shouldExist } };
+    const filter = { [this.prop(property)]: { $exists: shouldExist } };
+    return shouldExist ? this.outsideArrays(property, filter) : this.orBelowArrays(property, filter);
   }
   isNull(property: string, negated: boolean): MongoFilter {
     // Mongo `{field: null}` matches a null value OR a missing field (exactly null-or-absent); `$ne: null`
-    // matches present-and-not-null (it excludes both null and missing), mirroring the reference.
+    // matches present-and-not-null (it excludes both null and missing), mirroring the reference. Both take an
+    // array holding a null for one, and look for one in each element of an array on the way: kept from it where
+    // that costs no index (`nullsApartFromArrays`), and elsewhere left the form that reads one.
+    if (this.maybeArray(property) && this.natives.nullsApartFromArrays(property)) {
+      const absent = this.orBelowArrays(property, { [this.prop(property)]: { $eq: null, $not: { $type: "array" } } });
+      return negated ? { $nor: [absent] } : absent;
+    }
     return { [this.prop(property)]: negated ? { $ne: null } : null };
   }
   size(property: string, length: number): MongoFilter {
-    return { [this.prop(property)]: { $size: length } };
+    return this.outsideArrays(property, { [this.prop(property)]: { $size: length } });
   }
   textmatch(property: string, value: string, mode: TextMode, caseInsensitive: boolean, fold?: boolean): MongoFilter {
     if (fold) throw new NotPushable(`A folded text match on "${property}" has no Mongo operator.`);
-    if (value === "") return { [this.prop(property)]: { $type: "string" } }; // empty matches any string
+    if (value === "") return this.value(property, { $type: "string" }); // empty matches any string
+    if (mode !== "prefix" && value.length > this.longest) throw new NotPushable("A long text is looked for in memory.");
     // Case folding is baked into the pattern (ASCII char classes), not `$options: "i"` (Unicode) —
     // so it matches the in-memory / SQL ASCII-only semantics exactly.
-    return { [this.prop(property)]: { $regex: textRegexSource(value, mode, caseInsensitive) } };
+    return this.value(property, { $regex: textRegexSource(value, mode, caseInsensitive) });
   }
   // Mongo refuses an empty `$and` or `$or` ("argument must be a non-empty array"), and the library builds
   // an empty `or()` itself (a `relationToMany` filter whose target matches nothing). An empty `and()`
@@ -2029,6 +3118,49 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   }
 }
 
+/** Every BSON type of an array's element that isn't a document. */
+const BARE_TYPES = [...NON_NULL_TYPES.filter((type) => type !== "object"), "null"];
+
+/** The most of them an `any()` is spelled out in. */
+const MAX_ALTERNATIVES = 100;
+
+/**
+ * The conditions of an `any()` on an element that is a bare value, of which one is to hold, each as the operators of an
+ * `$elemMatch`: that takes no `$and`, `$or` or `$nor` for a bare value. `NotPushable` for a predicate that can't be
+ * spelled so.
+ */
+function bareElement(node: ExpressionNode, negated = false): MongoFilter[] {
+  if (node.type === "not") return bareElement(node.expression, !negated);
+  if (node.type === "and" || node.type === "or") {
+    const children = node.expressions.map((child) => bareElement(child, negated));
+    if ((node.type === "or") !== negated) return children.flat();
+    return children.reduce((met, child) => {
+      if (met.length * child.length > MAX_ALTERNATIVES) throw new NotPushable("Too many conditions on an element.");
+      return met.flatMap((left) => child.map((right) => bothOf(left, right)));
+    }, [{}]);
+  }
+  // A bare value has no other field: a condition on one holds, or doesn't, as for a record without it.
+  if (!("property" in node) || node.property !== "value") return parse(node).match({}) !== negated ? [{}] : [];
+  if (node.type === "in" || node.type === "nin") return [{ [(node.type === "in") !== negated ? "$in" : "$nin"]: node.values }];
+  if (node.type === "compare") {
+    const { comparator, value } = node;
+    if (value === null && (comparator === "<" || comparator === ">")) return negated ? [{}] : [];
+    if (value === null || comparator === "=" || comparator === "!=") return [{ [(comparator === "!=") !== negated ? "$ne" : "$eq"]: value }];
+  }
+  const { value, ...others } = parse(node).compile(new MongoVisitor(UUID_IDENTITY, NO_FIELDS, false));
+  if (node.type === "contains" || node.type === "any" || value === undefined || Object.keys(others).length) {
+    throw new NotPushable("A condition Mongo can't put on a bare element.");
+  }
+  const condition = isOperatorObject(value) ? value : { $eq: value };
+  return [negated ? { $not: condition } : condition];
+}
+
+/** Two sets of operators that are both to hold. */
+function bothOf(a: MongoFilter, b: MongoFilter): MongoFilter {
+  if (Object.keys(a).some((operator) => operator in b)) throw new NotPushable("Mongo takes an operator once for an element.");
+  return { ...a, ...b };
+}
+
 /** Compile a serialized expression AST to a MongoDB query filter (identity-aware for `uuid`/FK fields). */
 export function compileMongoFilter(
   where: QueryPlan["where"],
@@ -2036,8 +3168,18 @@ export function compileMongoFilter(
   model?: string,
   natives: NativeFields = NO_NATIVES
 ): MongoFilter {
+  return compileFilter(where, identity, model, natives);
+}
+
+function compileFilter(
+  where: QueryPlan["where"],
+  identity: MongoIdentity,
+  model: string | undefined,
+  natives: NativeFields,
+  longest?: number
+): MongoFilter {
   const refs = new Set(model ? (identity.references?.[model] ?? []) : []);
-  return parse(where).compile(new MongoVisitor(identity, refs, true, natives));
+  return parse(where).compile(new MongoVisitor(identity, refs, true, natives, longest));
 }
 
 /**
@@ -2057,10 +3199,13 @@ class PartialFilterVisitor extends MongoVisitor {
   ) {
     super(identity, refs, false, natives);
   }
+  /** A partialFilterExpression takes no `$not`: an array with an element a condition matches is in the index's scope too. */
+  protected override maybeArray(): boolean {
+    return false;
+  }
   override compare(property: string, comparator: Comparator, value: JsonValue): MongoFilter {
     if (comparator === "!=") return this.refuse(`neq("${property}", …)`);
-    // A partialFilterExpression takes no `$not`, so a stored null is `$type: "null"` alone here: an array
-    // holding a null element is inside the index's scope too.
+    // For the same reason a stored null is `$type: "null"` alone here.
     if (value === null) return comparator === "<" || comparator === ">" ? { [this.prop(property)]: { $in: [] } } : { [this.prop(property)]: { $type: "null" } };
     return super.compare(property, comparator, value);
   }
@@ -2301,11 +3446,22 @@ const AGG_ACCUMULATOR: Record<Exclude<AggregateStage["op"], "count" | "countDist
   max: "$max"
 };
 
+/** The reductions whose answer holds values of the records. */
+const TEXT_REDUCTIONS: ReadonlySet<AggregateStage["op"]> = new Set(["minText", "maxText", "collect", "countDistinct"] as const);
+
+/** Leaves to memory what makes far more text for each document than there is of it (`swells`). */
+function refuseSwelling(nodes: readonly ValueNode[], natives: NativeFields): void {
+  if (swells(nodes.filter((node) => !["number", "boolean", "null"].includes(natives.kind(node) ?? "")))) {
+    throw new NotPushable("Texts that grow far beyond the documents they are made of are computed in memory, where they are counted.");
+  }
+}
+
 /** The `_id` of a `$group`: `null` for a global aggregate, the key expr for one key, else a sub-doc. */
 function groupId(groupBy: ValueNode[], values: ValueVisitor<MongoExpr>): unknown {
   if (groupBy.length === 0) return null;
   if (groupBy.length === 1) return parseValue(groupBy[0]!).compile(values);
-  return Object.fromEntries(groupBy.map((node, i) => [`g${i}`, parseValue(node).compile(values)]));
+  // Without `$ifNull` a missing value and a null one would be two keys: a sub-document has the field or hasn't.
+  return Object.fromEntries(groupBy.map((node, i) => [`g${i}`, { $ifNull: [parseValue(node).compile(values), null] }]));
 }
 
 /** Recover the group-key values (parallel to `groupBy`) from a `$group` document's `_id`. */
@@ -2346,11 +3502,27 @@ function bigintReduction(agg: AggregateStage, natives: NativeFields): boolean {
   return (agg.op === "sum" || agg.op === "min" || agg.op === "max") && agg.value?.type === "field" && natives.bigint(agg.value.path);
 }
 
+/**
+ * The digits of what such a reduction came to. Mongo goes on in doubles where a sum is past 64 bits, and takes any value for
+ * the least or greatest, one that is none of the field's (`heldKey`) as well: then it is worked out in memory, exactly.
+ */
+function reducedBigint(result: unknown): string {
+  if (result === null || result === undefined) return "0";
+  const isDouble = typeof result === "number" && !Number.isSafeInteger(result);
+  const key = isDouble ? null : heldKey(result, bigintKeyOf);
+  if (!isBigintKey(key)) throw new NotPushable("A reduction of bigint() values that Mongo gives no exact answer for.");
+  return bigintOfKey(key).toString();
+}
+
 function aggregateAccumulator(agg: AggregateStage, values: ValueVisitor<MongoExpr>, natives: NativeFields = NO_NATIVES): Record<string, unknown> {
   if (agg.op === "count") return { $sum: 1 };
   // Over a bigint() field the NumberLong itself (`$avg` of longs is a double, as the reference's mean is).
   if (bigintReduction(agg, natives) || (agg.op === "avg" && agg.value?.type === "field" && natives.bigint(agg.value.path))) {
     return { [AGG_ACCUMULATOR[agg.op as "sum" | "avg" | "min" | "max"]]: `$${(agg.value as { path: string }).path}` };
+  }
+  // The key of a bigint() field, as one of several values: `$sum` leaves it out, for no number.
+  if (agg.op !== "countDistinct" && agg.op !== "minText" && agg.op !== "maxText" && agg.op !== "collect" && givesKey(agg.value!, natives)) {
+    throw new NotPushable("A reduction of bigint() fields among other values is computed in memory.");
   }
   const value = parseValue(agg.value!).compile(values);
   // countDistinct pushes down as `$addToSet` (server-side dedup); the client sizes the returned set.
@@ -2384,6 +3556,49 @@ const ARITH_MONGO: Record<ArithOp, string> = {
 
 type MongoExpr = unknown;
 
+/** Whether an expression is a path, a constant, or a path with a constant in the place of null. */
+function isShort(value: MongoExpr): boolean {
+  if (typeof value !== "object" || value === null || "$literal" in value) return true;
+  const parts = (value as { $ifNull?: unknown }).$ifNull;
+  return Array.isArray(parts) && parts.every((part) => typeof part !== "object" || part === null);
+}
+
+/**
+ * `make`'s expression over `values`, a computed one that it names more than once bound to a variable. Written out at each
+ * place it would double, or worse, with every level it is nested in, and a few hundred bytes fill the command.
+ */
+function named(values: readonly MongoExpr[], make: (...names: MongoExpr[]) => MongoExpr): MongoExpr {
+  const made = JSON.stringify(make(...values.map((value, i) => (isShort(value) ? value : `$$n${i}`))));
+  const again = values.flatMap((_, i) => (made.split(`"$$n${i}"`).length > 2 ? [i] : []));
+  const result = make(...values.map((value, i) => (again.includes(i) ? `$$n${i}` : value)));
+  return again.length ? bound(Object.fromEntries(again.map((i) => [`n${i}`, values[i]])), result) : result;
+}
+
+/**
+ * `body` with `vars`, none of which names another, bound in it. In a pipeline Mongo's optimizer goes twice through what a
+ * `$let` binds, so that it takes twice as long for each `$let` in what the next one binds, and neither a time limit nor
+ * `killOp` ends it: forty `lower()` in one another, 1.7 KB, held a server for good. A value with a `$let` in it is bound
+ * by a `$map` over it alone, through which it goes once.
+ */
+function bound(vars: Record<string, MongoExpr>, body: MongoExpr): MongoExpr {
+  const [plain, nested]: [string, MongoExpr][][] = [[], []];
+  for (const entry of Object.entries(vars)) (holdsLet(entry[1]) ? nested : plain)!.push(entry);
+  return nested!.reduceRight<MongoExpr>(
+    (inner, [as, value]) => ({ $arrayElemAt: [{ $map: { input: [value], as, in: inner } }, 0] }),
+    plain!.length ? { $let: { vars: Object.fromEntries(plain!), in: body } } : body
+  );
+}
+
+/** By expression, whether there is a `$let` in it: asked of an operand again at each level it is nested in. */
+const lets = new WeakMap<object, boolean>();
+
+function holdsLet(expr: MongoExpr): boolean {
+  if (typeof expr !== "object" || expr === null) return false;
+  let known = lets.get(expr);
+  if (known === undefined) lets.set(expr, (known = "$let" in expr || Object.values(expr).some(holdsLet)));
+  return known;
+}
+
 /**
  * Compare two value expressions as the reference does (`compareJson`): two-valued, with a missing field
  * read as null. Bare aggregation comparisons don't: they order by BSON type, missing and null below
@@ -2393,19 +3608,119 @@ type MongoExpr = unknown;
  * present values (`$gt: [v, null]` is false for null and for missing); and `<=`/`>=` also hold when both
  * sides are null. A side that can't be null (`nullability`, shared with the SQL compilers) is left bare.
  */
-function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr, values: ValueVisitor<MongoExpr> = MONGO_VALUES): MongoExpr {
-  const leftCan = nullability(left.serialize());
-  const rightCan = nullability(right.serialize());
-  const l = left.compile(values);
-  const r = right.compile(values);
+function compareValues(
+  op: Comparator,
+  left: ValueExpr,
+  right: ValueExpr,
+  values: ValueVisitor<MongoExpr> = MONGO_VALUES,
+  natives: NativeFields = NO_NATIVES
+): MongoExpr {
+  const leftCan = nullability(nodeOf(left));
+  const rightCan = nullability(nodeOf(right));
   const orNull = (value: MongoExpr) => ({ $ifNull: [value, null] });
   const bothNullable = leftCan !== "never" && rightCan !== "never";
-  if (op === "=" || op === "!=") return { [MONGO_CMP[op]]: bothNullable ? [orNull(l), orNull(r)] : [l, r] };
-  const present = [...(leftCan === "never" ? [] : [l]), ...(rightCan === "never" ? [] : [r])].map((value) => ({ $gt: [value, null] }));
-  const compared = { [MONGO_CMP[op]]: [l, r] };
-  const ordered = present.length ? { $and: [...present, compared] } : compared;
-  if (op === "<" || op === ">" || !bothNullable) return ordered;
-  return { $or: [{ $eq: [orNull(l), orNull(r)] }, ordered] };
+  const sides = [left.compile(values), right.compile(values)];
+  if (op === "=" || op === "!=") return { [MONGO_CMP[op]]: bothNullable ? sides.map(orNull) : sides };
+  return named(sides, (l, r) => {
+    const nullable = [...(leftCan === "never" ? [] : [l]), ...(rightCan === "never" ? [] : [r])];
+    const present: MongoExpr[] = nullable.map((value) => ({ $gt: [value, null] }));
+    present.push(...sameKind(natives, [left, l], [right, r]));
+    const compared = { [MONGO_CMP[op]]: [l, r] };
+    const ordered = present.length ? { $and: [...present, compared] } : compared;
+    if (op === "<" || op === ">" || !bothNullable) return ordered;
+    // Two arrays or objects have no order, equal ones included: where both may be one, only null is as good as itself.
+    const composite = [left, right].every((side) => [undefined, "mixed"].includes(natives.kind(nodeOf(side), "null")));
+    const none = composite ? { $and: [l, r].map((value) => ({ $eq: [orNull(value), null] })) } : { $eq: [orNull(l), orNull(r)] };
+    return { $or: [none, ordered] };
+  });
+}
+
+/** Whether `value` is of a kind that has an order: an array or an object has none. */
+const isKind = (value: MongoExpr, kind: ValueKind): MongoExpr =>
+  kind === "number" ? { $in: [{ $type: value }, BSON_NUMBERS] } : { $eq: [{ $type: value }, kind === "text" ? "string" : "bool"] };
+
+/**
+ * What an ordering of two values has to be sure of besides: that they are of one kind. Mongo orders any value
+ * against any other by its BSON type, each text above every number, where the reference orders neither. Nothing
+ * where the declared types say so already, or aren't given.
+ */
+function sameKind(natives: NativeFields, ...sides: ReadonlyArray<[ValueExpr, MongoExpr]>): MongoExpr[] {
+  const kinds = new Set<ValueKind>();
+  const unknown: MongoExpr[] = [];
+  for (const [expr, value] of sides) {
+    const kind = natives.kind(nodeOf(expr), "null");
+    if (kind === "null") return []; // no order either way, which the test for a value says
+    if (kind === undefined || kind === "mixed") unknown.push(value);
+    else kinds.add(kind);
+  }
+  if (kinds.size > 1) return [{ $literal: false }];
+  if (kinds.size) return unknown.map((value) => isKind(value, [...kinds][0]!));
+  return [{ $or: (["number", "text", "boolean"] as const).map((kind) => ({ $and: unknown.map((value) => isKind(value, kind)) })) }];
+}
+
+/**
+ * Whether a value expression reads no field: such a one is worked out here. Mongo works out what it finds to be
+ * constant while it plans the query, down to branches that would never be taken, and fails the command over `$trim`
+ * of a number there. It finds more than these (`$or` of true and a field), so what is tested for its type is also
+ * converted to it (`asText`, `asNumber`).
+ */
+const isConstant = (expr: ValueExpr): boolean => valueFields(nodeOf(expr)).length === 0;
+const workedOut = (node: ValueNode): MongoExpr => ({ $literal: parseValue(node).evaluate({}) });
+
+const asText = (value: MongoExpr): MongoExpr => ({ $convert: { input: value, to: "string", onError: "", onNull: "" } });
+const asNumber = (value: MongoExpr): MongoExpr => ({ $convert: { input: value, to: "double", onError: 0, onNull: 0 } });
+
+/** The white space `Number()` takes off a text. `$trim` alone takes U+0000 too, by which a stored key begins (`core/bigint.ts`). */
+const BLANKS = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+
+/**
+ * `value`, of any type, as the reference reads an operand of arithmetic: a text is the number it spells, true is 1,
+ * and what is no number is 0, where Mongo's operators fail the command over one document that holds it. (Only a text
+ * in hexadecimal, octal or binary, and an array of one number, are 0 here and that number there.)
+ */
+function numberFrom(value: MongoExpr): MongoExpr {
+  const trimmed = { $trim: { input: asText("$$v"), chars: BLANKS } };
+  const spelled = { $and: [isKind("$$v", "text"), { $regexMatch: { input: trimmed, regex: NUMERIC_TEXT_SOURCE } }] };
+  return bound({ v: value }, {
+    $switch: {
+      branches: [
+        { case: isKind("$$v", "number"), then: "$$v" },
+        { case: { $eq: ["$$v", true] }, then: 1 },
+        { case: spelled, then: { $convert: { input: trimmed, to: "double", onError: 0 } } }
+      ],
+      default: 0
+    }
+  });
+}
+
+/**
+ * `value`, of any type, as the reference joins it to a text (`String()`, and "" for null), where `$concat` takes
+ * nothing but text. A whole number is converted as one: a double prints as `1e+16`. An array is its elements with
+ * commas between them (`nested`: not of one inside it).
+ */
+function textFrom(value: MongoExpr, nested = false): MongoExpr {
+  const whole = { $and: [{ $eq: ["$$v", { $trunc: asNumber("$$v") }] }, { $lte: [{ $abs: asNumber("$$v") }, Number.MAX_SAFE_INTEGER] }] };
+  const fraction = { $cond: [{ $eq: [{ $type: "$$v" }, "double"] }, doubleText(asNumber("$$v")), { $toString: "$$v" }] };
+  const join = () => {
+    const element = { $concat: [{ $cond: [{ $eq: ["$$this", 0] }, "", ","] }, textFrom({ $arrayElemAt: ["$$v", "$$this"] }, true)] };
+    const size = { $size: { $cond: [{ $isArray: "$$v" }, "$$v", []] } };
+    return { $reduce: { input: { $range: [0, size] }, initialValue: "", in: { $concat: ["$$value", element] } } };
+  };
+  return bound({ v: value }, {
+    $switch: {
+      branches: [
+        { case: isKind("$$v", "text"), then: "$$v" },
+        {
+          case: isKind("$$v", "number"),
+          then: { $cond: [whole, { $toString: { $convert: { input: "$$v", to: "long", onError: 0 } } }, fraction] }
+        },
+        { case: isKind("$$v", "boolean"), then: { $toString: "$$v" } },
+        { case: { $eq: [{ $type: "$$v" }, "object"] }, then: "[object Object]" },
+        ...(nested ? [] : [{ case: { $isArray: "$$v" }, then: join() }])
+      ],
+      default: asText("$$v")
+    }
+  });
 }
 
 /**
@@ -2419,14 +3734,122 @@ function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr, values
  * convert (text, say, or a double past the long range): the reference reads such a value as no date,
  * and gives null.
  */
-function toMongoDate(operand: ValueExpr, values: ValueVisitor<MongoExpr>): MongoExpr {
-  const value = operand.compile(values);
+function toMongoDate(value: MongoExpr, kind: ValueKind | undefined): MongoExpr {
   // `Number()` trims whitespace and reads empty text as 0; `$convert` refuses both.
-  const trimmed = { $trim: { input: value } };
-  const read = { $cond: [{ $eq: [{ $type: value }, "string"] }, { $cond: [{ $eq: [trimmed, ""] }, 0, trimmed] }, value] };
-  const double = { $convert: { input: read, to: "double", onError: null, onNull: null } };
+  const read = named([value], (v) => {
+    const trimmed = { $trim: { input: kind === "text" ? v : asText(v) } };
+    return { $cond: [{ $eq: [{ $type: v }, "string"] }, { $cond: [{ $eq: [trimmed, ""] }, 0, trimmed] }, v] };
+  });
+  const spelled = kind === undefined || kind === "text" || kind === "mixed";
+  const double = { $convert: { input: spelled ? read : value, to: "double", onError: null, onNull: null } };
   return { $toDate: { $convert: { input: double, to: "long", onError: null, onNull: null } } };
 }
+
+/**
+ * A number as a signed 64-bit integer, truncated toward zero, for Mongo's bitwise operators: one past the range wraps
+ * around, as the reference's does. `$toLong` would fail the command there, and Mongo comes to an `$or` before the other
+ * conditions of an `$and`: the failure would tell of a record an access policy hides.
+ */
+function toLong(computed: MongoExpr): MongoExpr {
+  return named([computed], wrappedLong);
+}
+
+function wrappedLong(value: MongoExpr): MongoExpr {
+  const turn = 2 ** 64;
+  const rest = { $mod: [{ $trunc: value }, turn] };
+  const wrapped = {
+    $switch: {
+      branches: [
+        { case: { $gte: [rest, turn / 2] }, then: { $subtract: [rest, turn] } },
+        { case: { $lt: [rest, -turn / 2] }, then: { $add: [rest, turn] } }
+      ],
+      default: rest
+    }
+  };
+  return { $convert: { input: { $trunc: value }, to: "long", onError: { $convert: { input: wrapped, to: "long", onError: 0 } } } };
+}
+
+/**
+ * A number held as a double, as JavaScript writes it. Mongo writes the same digits, but turns to an exponent from 1e16
+ * and below 1e-4, where JavaScript does from 1e21 and below 1e-6, and writes that with two digits.
+ */
+function doubleText(value: MongoExpr): MongoExpr {
+  const size = { $abs: value };
+  const part = (i: number): MongoExpr => ({ $arrayElemAt: [{ $split: ["$$written", "e"] }, i] });
+  const digits = { $replaceAll: { input: part(0), find: ".", replacement: "" } };
+  const exponent = { $abs: { $toInt: part(1) } };
+  const zeros = (count: MongoExpr): MongoExpr => ({ $substrCP: ["0".repeat(21), 0, count] });
+  const from = (low: number, high: number): MongoExpr => ({ $and: [{ $gte: [size, low] }, { $lt: [size, high] }] });
+  const text = {
+    $switch: {
+      branches: [
+        { case: { $eq: [size, 0] }, then: "0" },
+        { case: from(1e16, 1e21), then: { $concat: [digits, zeros({ $subtract: [{ $add: [exponent, 1] }, { $strLenCP: digits }] })] } },
+        { case: from(1e-6, 1e-4), then: { $concat: ["0.", zeros({ $subtract: [exponent, 1] }), digits] } }
+      ],
+      default: { $replaceAll: { input: "$$written", find: "e-0", replacement: "e-" } }
+    }
+  };
+  return bound({ written: { $toString: size } }, { $concat: [{ $cond: [{ $lt: [value, 0] }, "-", ""] }, text] });
+}
+
+/** The tokens `dateToString` writes (`formatDate`), as what a date operator gives and the digits it is written with. */
+const DATE_TOKENS: Record<string, [operator: string, width: number]> = {
+  "%Y": ["$year", 4],
+  "%m": ["$month", 2],
+  "%d": ["$dayOfMonth", 2],
+  "%H": ["$hour", 2],
+  "%M": ["$minute", 2],
+  "%S": ["$second", 2]
+};
+
+/** From the first day of the year 1 to the last but one of 9999: `$dateToString` writes these dates, in every timezone. */
+const WRITABLE_DATES = [new Date(-62_135_596_800_000), new Date(253_402_214_400_000)] as const;
+
+/**
+ * A date in a format. `$dateToString` fails the command over a year past 9999 or before 0: there each part is written by
+ * itself, as the reference does.
+ */
+function dateText(format: string, date: MongoExpr, timezone: string | undefined): MongoExpr {
+  const at = { date: "$$date", ...(timezone ? { timezone: mongoTimezone(timezone) } : {}) };
+  const [first, last] = WRITABLE_DATES;
+  const writable = { $or: [{ $eq: ["$$date", null] }, { $and: [{ $gte: ["$$date", first] }, { $lt: ["$$date", last] }] }] };
+  const pieces = format.split(/(%[%YmdHMS])/).filter(Boolean);
+  const parts = pieces.map((piece): MongoExpr => {
+    const token = DATE_TOKENS[piece];
+    if (!token) return { $literal: piece === "%%" ? "%" : piece };
+    const [operator, width] = token;
+    const digits = { $ifNull: [{ $toString: { [operator]: at } }, ""] }; // no date is none of these: see `isConstant`
+    return { $concat: [{ $substrCP: ["0".repeat(width), 0, { $max: [0, { $subtract: [width, { $strLenCP: digits }] }] }] }, digits] };
+  });
+  // A letter the reference doesn't know stays as it is; Mongo refuses some, and has a meaning for others.
+  const known = pieces.map((piece) => (DATE_TOKENS[piece] || piece === "%%" ? piece : piece.replaceAll("%", "%%"))).join("");
+  const native = { $dateToString: { format: textArgument(known), ...at } };
+  return bound({ date }, { $cond: [writable, native, { $concat: parts }] });
+}
+
+/** Whether `node` may give the stored key of a bigint() or decimal() field, itself or as one of several values. */
+function givesKey(node: ValueNode, natives: NativeFields): boolean {
+  const gives = (value: ValueNode): boolean => givesKey(value, natives);
+  switch (node.type) {
+    case "field":
+      return natives.bigint(node.path) || natives.decimal(node.path) !== undefined;
+    case "coalesce":
+      return node.operands.some(gives);
+    case "cond":
+      return gives(node.then) || gives(node.otherwise);
+    case "switch":
+      return gives(node.otherwise) || node.branches.some((branch) => gives(branch.then));
+    default:
+      return false;
+  }
+}
+
+/** A timezone by the name Mongo knows it by: it tells `europe/berlin` from `Europe/Berlin`, the reference doesn't. */
+const mongoTimezone = (timezone: string): MongoExpr => textArgument(timezoneName(timezone) ?? timezone);
+
+/** The format or timezone of a date operator. Mongo takes an expression there: a text starting with `$` would read the field it names. */
+const textArgument = (text: string): MongoExpr => (text.startsWith("$") ? { $literal: text } : text);
 
 /**
  * Whole-value equality with an array: `$eq` matches a stored array equal to it and also one holding it as
@@ -2455,12 +3878,63 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
     }
     return identity.expressions.read(stored);
   };
+  /** An operand that is computed with. A bigint() or decimal() field compiles to its stored key, for a comparison. */
+  const computed = (operand: ValueExpr): MongoExpr => {
+    if (givesKey(nodeOf(operand), natives)) {
+      throw new NotPushable("Text computed from a bigint() or decimal() field is computed in memory.");
+    }
+    return operand.compile(values);
+  };
+  const keyed = (node: ValueNode): node is Extract<ValueNode, { type: "field" }> => node.type === "field" && givesKey(node, natives);
+  /** An operand with the number a bigint() or decimal() field holds in the place of its key. */
+  const unkeyed = (operand: ValueExpr): MongoExpr => {
+    const node = nodeOf(operand);
+    return keyed(node) ? { $convert: { input: "$" + node.path, to: "double", onError: null, onNull: null } } : computed(operand);
+  };
+  /** The kind of value `unkeyed` gives; `known` where no types are declared. */
+  const kindOf = (operand: ValueExpr, known: ValueKind): ValueKind | undefined => {
+    const node = nodeOf(operand);
+    return keyed(node) ? "number" : natives.kind(node, known);
+  };
+  /** An operand of arithmetic, a number: null and a missing field are 0, as the reference coerces them (`num()`). */
+  const numberOf = (operand: ValueExpr): MongoExpr => {
+    if (isConstant(operand)) return { $literal: add(operand).evaluate({}) };
+    const node = nodeOf(operand);
+    const kind = kindOf(operand, "number");
+    if (kind === "number" || kind === "null") return { $ifNull: [unkeyed(operand), 0] };
+    // What is known to be none isn't read here at all: `Number()` finds one in more texts than Mongo does.
+    if (kind === "text" || kind === "mixed" || (node.type === "field" && natives.array(node.path))) throw new NotPushable("Mongo computes with numbers alone.");
+    return numberFrom(computed(operand));
+  };
+  /** An operand of a bitwise operator, which takes 64-bit integers alone. */
+  const integerOf = (operand: ValueExpr): MongoExpr => {
+    const node = nodeOf(operand);
+    return node.type === "field" && natives.bigint(node.path) ? { $toLong: { $ifNull: [`$${node.path}`, 0] } } : toLong(numberOf(operand));
+  };
+  /** An operand of a concatenation, a text: null and a missing field are "". */
+  const textOf = (operand: ValueExpr): MongoExpr => {
+    if (isConstant(operand)) return { $literal: concat(operand).evaluate({}) };
+    const node = nodeOf(operand);
+    const kind = natives.kind(node, "text");
+    if (kind === "text" || kind === "null") return { $ifNull: [computed(operand), ""] };
+    // Servers print a fraction each in their own way, and `textFrom` joins no array inside another.
+    const whole = node.type === "field" ? natives.whole(node.path) : node.type === "datepart" || (node.type === "fn" && node.fn === "length");
+    if ((kind === "number" && !whole) || (node.type === "field" && natives.array(node.path))) {
+      throw new NotPushable("Mongo writes a fraction, and an array, in another way than the reference.");
+    }
+    return textFrom(computed(operand));
+  };
+  /** An operand as a date: none, for a number no JavaScript Date reaches. */
+  const dateOf = (operand: ValueExpr): MongoExpr => {
+    const node = nodeOf(operand);
+    const date = toMongoDate(unkeyed(operand), kindOf(operand, "text"));
+    if (!natives.declared || (node.type === "field" && natives.type(node.path) === "date")) return date;
+    const reached = { $and: [{ $gte: ["$$date", new Date(-MAX_DATE)] }, { $lte: ["$$date", new Date(MAX_DATE)] }] };
+    return bound({ date }, { $cond: [reached, "$$date", null] });
+  };
   const values: ValueVisitor<MongoExpr> = {
     field: (path) => {
-      // A path is data from a query plan. `$$ROOT`, `$$CURRENT`, … are aggregation variables, not fields.
-      if (path.split(".").some((segment) => segment.startsWith("$")) || path.includes("\0")) {
-        throw new Error(`Invalid field name ${JSON.stringify(path)}: a field name may not start with "$".`);
-      }
+      fieldPath(path);
       if (path === "uuid") return read(path, `$${identity.field}`);
       if (natives.bigint(path)) return bigintKeyExpr(`$${path}`);
       if (natives.decimal(path)) return decimalKeyExpr(`$${path}`, natives.decimal(path)!);
@@ -2468,22 +3942,23 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
     },
     lit: (value) => ({ $literal: value }),
     arith: (op, operands) => {
-      // The reference coerces a null/missing operand to 0 (`num()`), so `$ifNull` each — a bare `$add`
-      // returns null if any operand is null, diverging from in-memory.
-      const parts = operands.map((operand) => ({ $ifNull: [operand.compile(values), 0] }));
+      if (operands.every(isConstant)) return workedOut({ type: "arith", op, operands: operands.map((operand) => nodeOf(operand)) });
+      if (op === "&" || op === "|" || op === "^") return { [ARITH_MONGO[op]]: operands.map(integerOf) };
+      // Each coerced to a number: a bare `$add` is null if any operand is, and fails over a text.
+      const parts = operands.map(numberOf);
       if ((op === "/" || op === "%") && parts.length === 2) {
         // Reference returns 0 for a zero divisor; a bare `$divide`/`$mod` *aborts the whole aggregation*
-        // on a 0 divisor. Guard with `$cond` for exact parity and no crash.
-        return { $cond: [{ $eq: [parts[1], 0] }, 0, { [ARITH_MONGO[op]]: parts }] };
-      }
-      if (op === "&" || op === "|" || op === "^") {
-        // Over the operands as 64-bit integers, truncated toward zero (`$bitAnd` takes only int/long).
-        return { [ARITH_MONGO[op]]: parts.map((part) => ({ $toLong: { $trunc: part } })) };
+        // on a 0 divisor. Guard with `$cond` for exact parity and no crash. (The divisor is guarded once more by
+        // itself: one that Mongo finds to be constant is divided by while it plans, see `isConstant`.)
+        return named(parts, (a, b) => {
+          const isZero = { $eq: [b, 0] };
+          return { $cond: [isZero, 0, { [ARITH_MONGO[op]]: [a, { $cond: [isZero, 1, b] }] }] };
+        });
       }
       return { [ARITH_MONGO[op]]: parts };
     },
-    neg: (operand) => ({ $multiply: [{ $ifNull: [operand.compile(values), 0] }, -1] }),
-    concat: (operands) => ({ $concat: operands.map((operand) => ({ $ifNull: [operand.compile(values), ""] })) }),
+    neg: (operand) => ({ $multiply: [numberOf(operand), -1] }),
+    concat: (operands) => ({ $concat: operands.map(textOf) }),
     coalesce: (operands) => {
       // $ifNull is binary; fold right so coalesce(a, b, c) -> $ifNull[a, $ifNull[b, c]].
       const compiled = operands.map((operand) => operand.compile(values));
@@ -2493,46 +3968,61 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
       // Stored as epoch ms → a Date (`toMongoDate`); the date operators default to UTC, and Mongo's
       // 1-based $month and 1–7 $dayOfWeek already match the in-memory reference. A timezone is passed
       // through to the operator's `{ date, timezone }` form (Mongo evaluates the offset, DST-aware).
-      const date = toMongoDate(operand, values);
-      return { [MONGO_DATE_OP[part]]: timezone ? { date, timezone } : date };
+      if (isConstant(operand)) return workedOut({ type: "datepart", part, operand: nodeOf(operand), timezone });
+      const date = dateOf(operand);
+      return { [MONGO_DATE_OP[part]]: timezone ? { date, timezone: mongoTimezone(timezone) } : date };
     },
-    datestring: (format, operand, timezone) => ({
-      $dateToString: { format, date: toMongoDate(operand, values), ...(timezone ? { timezone } : {}) }
-    }),
+    datestring: (format, operand, timezone) => {
+      if (isConstant(operand)) return workedOut({ type: "datestring", format, operand: nodeOf(operand), timezone });
+      const date = dateOf(operand);
+      if (natives.declared) return dateText(format, date, timezone);
+      return { $dateToString: { format: textArgument(format), date, ...(timezone ? { timezone: mongoTimezone(timezone) } : {}) } };
+    },
     fn: (name, operand, args) => {
+      if (isConstant(operand)) return { $literal: applyFn(name, operand.evaluate({}), args) };
       if (name === "fold" || name === "md5") throw new NotPushable(`${name}() has no Mongo operator.`);
-      const value = operand.compile(values);
-      const isString = { $eq: [{ $type: value }, "string"] };
-      // Code points, as the reference counts them (`$strLenCP`, `$substrCP`); `$replaceAll` is exact.
-      if (name === "length") return { $cond: [isString, { $strLenCP: value }, null] };
-      if (name === "substr") {
-        const start = Number(args[0]);
-        const count = args[1] === undefined ? { $max: [{ $subtract: [{ $strLenCP: value }, start] }, 0] } : Number(args[1]);
-        return { $cond: [isString, { $substrCP: [value, start, count] }, null] };
-      }
-      if (name === "replaceAll") return { $cond: [isString, { $replaceAll: { input: value, find: { $literal: args[0] }, replacement: { $literal: args[1] } } }, null] };
-      if (name === "lower" || name === "upper") {
-        // `$toLower`/`$toUpper` fold ASCII letters only, as the reference does; anything but text is null.
-        return { $cond: [isString, { [name === "lower" ? "$toLower" : "$toUpper"]: value }, null] };
-      }
-      // Numbers as they are; text only where it reads strictly as a number (`NUMERIC_TEXT`), so `$toDouble`
-      // never sees what it would read differently from the reference (" 12", "0x1f", "Infinity").
-      const number = {
-        $switch: {
-          branches: [
-            { case: { $in: [{ $type: value }, ["double", "int", "long", "decimal"]] }, then: { $toDouble: value } },
-            // `onError`: text out of double range ("1e400") would otherwise fail the whole query.
-            {
-              case: { $and: [isString, { $regexMatch: { input: value, regex: NUMERIC_TEXT_SOURCE } }] },
-              then: { $convert: { input: value, to: "double", onError: null } }
-            }
-          ],
-          default: null
+      const reads = name === "toNumber" || name === "toInt";
+      const isText = (reads ? kindOf(operand, "text") : natives.kind(nodeOf(operand), "text")) === "text";
+      return named([reads ? unkeyed(operand) : computed(operand)], (value) => {
+        const text = isText ? value : asText(value);
+        const isString = { $eq: [{ $type: value }, "string"] };
+        // Code points, as the reference counts them (`$strLenCP`, `$substrCP`); `$replaceAll` is exact.
+        if (name === "length") return { $cond: [isString, { $strLenCP: text }, null] };
+        if (name === "substr") {
+          const start = Number(args[0]);
+          const count = args[1] === undefined ? { $max: [{ $subtract: [{ $strLenCP: text }, start] }, 0] } : Number(args[1]);
+          return { $cond: [isString, { $substrCP: [text, start, count] }, null] };
         }
-      };
-      return name === "toInt" ? { $add: [{ $trunc: number }, 0] } : number;
+        if (name === "replaceAll") {
+          const replaced = { $replaceAll: { input: text, find: { $literal: args[0] }, replacement: { $literal: args[1] } } };
+          return { $cond: [isString, replaced, null] };
+        }
+        if (name === "lower" || name === "upper") {
+          // `$toLower`/`$toUpper` fold ASCII letters only, as the reference does; anything but text is null.
+          return { $cond: [isString, { [name === "lower" ? "$toLower" : "$toUpper"]: text }, null] };
+        }
+        // Numbers as they are; text only where it reads strictly as a number (`NUMERIC_TEXT`), so `$convert`
+        // never sees what it would read differently from the reference (" 12", "0x1f", "Infinity").
+        const number = {
+          $switch: {
+            branches: [
+              {
+                case: { $in: [{ $type: value }, ["double", "int", "long", "decimal"]] },
+                then: { $convert: { input: value, to: "double", onError: null } }
+              },
+              // `onError`: text out of double range ("1e400") would otherwise fail the whole query.
+              {
+                case: { $and: [isString, { $regexMatch: { input: text, regex: NUMERIC_TEXT_SOURCE } }] },
+                then: { $convert: { input: value, to: "double", onError: null } }
+              }
+            ],
+            default: null
+          }
+        };
+        return name === "toInt" ? { $add: [{ $trunc: number }, 0] } : number;
+      });
     },
-    vcompare: (op, left, right) => compareValues(op, left, right, values),
+    vcompare: (op, left, right) => compareValues(op, left, right, values, natives),
     vand: (operands) => ({ $and: operands.map((operand) => operand.compile(values)) }),
     vor: (operands) => ({ $or: operands.map((operand) => operand.compile(values)) }),
     vnot: (operand) => ({ $not: [operand.compile(values)] }),

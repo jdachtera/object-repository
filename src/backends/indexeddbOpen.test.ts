@@ -11,7 +11,16 @@ import { describe, it, expect } from "vitest";
 import { IndexedDBBackend, SchemaUpgradeBlockedError } from "./indexeddb/IndexedDBBackend.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 import { all } from "../expressions/index.js";
-import type { IndexSpec } from "../core/Backend.js";
+import type { Backend, IndexSpec } from "../core/Backend.js";
+import { text } from "../properties/factories.js";
+import { RepositoryManager } from "../repository/RepositoryManager.js";
+import { withoutAsyncContext } from "../repository/txContext.js";
+import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
+import { SyncBackend } from "../sync/SyncBackend.js";
+import { InMemoryBackend } from "./memory/InMemoryBackend.js";
+import { forgetFlush } from "./util/keptFlush.js";
+import { multiWriteBackend } from "./decorators/MultiWriteBackend.js";
+import { PolicyBackend } from "./decorators/PolicyBackend.js";
 import "fake-indexeddb/auto";
 
 const ctx = SYSTEM_CONTEXT;
@@ -127,7 +136,12 @@ describe("IndexedDB connection lifecycle", () => {
     expect((await readAll(first, "User")).map((row) => row.uuid)).toEqual(["u1", "u2"]);
   });
 
-  it("writes a batch whose persist was blocked, once the retry succeeds", async () => {
+  const policed = (store: Backend) => new PolicyBackend(store, { write: () => true });
+  it.each<[string, (store: Backend) => Backend, boolean]>([
+    ["once the retry succeeds", (store) => store, false],
+    ["once the retry succeeds, through a policy", policed, false],
+    ["unless the failure was final, through a policy", policed, true]
+  ])("writes a batch whose persist was blocked, %s", async (_when, wrap, final) => {
     const name = dbName();
     const holder = await new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open(name, 1);
@@ -136,14 +150,18 @@ describe("IndexedDB connection lifecycle", () => {
       request.onerror = () => reject(request.error);
     });
 
-    const backend = new IndexedDBBackend({ name });
+    const store = new IndexedDBBackend({ name });
+    const backend = wrap(store);
     backend.save("User", { uuid: "u1", name: "Ann" }, ctx);
-    await expect(backend.persist(ctx)).rejects.toThrow(SchemaUpgradeBlockedError);
+    const blocked = await backend.persist(ctx).catch((error: unknown) => error);
+    expect(blocked).toBeInstanceOf(SchemaUpgradeBlockedError);
+    backend.save("User", { uuid: "u2", name: "Bob" }, ctx);
+    if (final) forgetFlush(blocked); // as a transaction does that has rolled back for it
 
     holder.close();
     await new Promise((resolve) => setTimeout(resolve, 10)); // the orphaned open request settles and closes
     await backend.persist(ctx); // the retry the error asks for
-    expect((await readAll(backend, "User")).map((row) => row.uuid)).toEqual(["u1"]);
+    expect((await readAll(store, "User")).map((row) => row.uuid)).toEqual(final ? ["u2"] : ["u1", "u2"]);
   });
 
   it("rebuilds an index redefined under the same name", async () => {
@@ -215,6 +233,128 @@ describe("a persist that fails only because the database couldn't open", () => {
     await later.persist(ctx); // the next attempt opens without the unbuildable index…
     const posts = await later.query({ model: "Post", where: all().serialize(), order: [], paging: { start: 0 } }, ctx);
     expect(posts.map((row) => row.uuid)).toEqual(["p1"]); // …and writes the batch that was waiting
+  });
+});
+
+describe("a transaction whose commit fails because the database couldn't open", () => {
+  const define = (backend: Backend) => new RepositoryManager({ backend }).define({ name: "User", properties: { name: text() } });
+  const names = async (backend: Backend) => (await define(backend).all().sort("name").list()).map((user) => user.name);
+  /** The database at a version that keeps a backend of another store from opening it, until it is let go. */
+  async function blocked() {
+    const name = dbName();
+    const holder = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(name, 1);
+      request.onupgradeneeded = () => request.result.createObjectStore("Held", { keyPath: "uuid" });
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const release = async () => {
+      holder.close();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    };
+    return { release, store: new IndexedDBBackend({ name }) };
+  }
+
+  for (const context of [true, false]) {
+    for (const [what, over] of [["", (store: Backend) => store], [" over a SyncBackend", (store: Backend) => new SyncBackend({ local: store, remote: new InMemorySyncTarget() })]] as const) {
+      it(`is rolled back for good${what}${context ? "" : ", where nothing tells a transaction's code from others'"}`, async () => {
+        const { store, release } = await blocked();
+        const backend = over(store);
+        const orm = new RepositoryManager({ backend });
+        const users = orm.define({ name: "User", properties: { name: text() } });
+        await (context ? (run: () => Promise<void>) => run() : withoutAsyncContext)(async () => {
+          const failed = await orm.transaction(async (tx) => {
+            const inside = tx.repository<typeof users>("User");
+            inside.save(inside.createInstance({ name: "from the transaction" }));
+          }).then(() => null, (error: unknown) => error);
+          expect(failed).toBeInstanceOf(SchemaUpgradeBlockedError);
+          await release();
+          users.save(users.createInstance({ name: "saved later" }));
+          await users.persist();
+          expect(await names(backend)).toEqual(["saved later"]);
+        });
+      });
+    }
+  }
+
+  it("a persist over a SyncBackend that fails so is written by the next one, and synced", async () => {
+    const { store, release } = await blocked();
+    const remote = new InMemorySyncTarget();
+    const backend = new SyncBackend({ local: store, remote });
+    const users = define(backend);
+    users.save(users.createInstance({ name: "Ann" }));
+    await expect(users.persist()).rejects.toThrow(SchemaUpgradeBlockedError);
+    await release();
+    await users.persist();
+    expect(await names(backend)).toEqual(["Ann"]);
+    await backend.reconcile(ctx);
+    expect((await remote.pull(null, ctx)).changes.map((change) => change.record?.name)).toEqual(["Ann"]);
+  });
+
+  describe("over a multi-write backend", () => {
+    /** Two stores, of which the first can't be opened until it is let go. */
+    async function both() {
+      const { store, release } = await blocked();
+      const second = new InMemoryBackend();
+      const orm = new RepositoryManager({ backend: multiWriteBackend({ primary: store, secondaries: [second] }) });
+      const users = orm.define({ name: "User", properties: { name: text() } });
+      const save = (name: string) => void users.save(users.createInstance({ uuid: name, name }));
+      return { orm, users, save, release, stored: async () => [await names(store), await names(second)] };
+    }
+
+    it("a persist that fails so is written by the next one, to every store", async () => {
+      const { orm, users, save, release, stored } = await both();
+      save("a");
+      await expect(users.persist()).rejects.toThrow(SchemaUpgradeBlockedError);
+      await release();
+      save("b");
+      await orm.transaction(async () => save("c")); // takes what others have queued aside, and puts it back
+      expect(await stored()).toEqual([["c"], ["c"]]);
+      await users.persist();
+      expect(await stored()).toEqual([["a", "b", "c"], ["a", "b", "c"]]);
+      save("d");
+      await users.persist();
+      expect(await stored()).toEqual([["a", "b", "c", "d"], ["a", "b", "c", "d"]]);
+    });
+
+    it("a transaction that fails so is rolled back in every store", async () => {
+      const { orm, users, save, release, stored } = await both();
+      await expect(orm.transaction(async () => save("a"))).rejects.toThrow(SchemaUpgradeBlockedError);
+      await release();
+      save("b");
+      await users.persist();
+      expect(await stored()).toEqual([["b"], ["b"]]);
+    });
+
+    it("what is dropped before the next persist is dropped for every store", async () => {
+      const { store, release } = await blocked();
+      const second = new InMemoryBackend();
+      const backend = multiWriteBackend({ primary: store, secondaries: [second] });
+      backend.save("User", { uuid: "a", name: "a" }, ctx);
+      await expect(backend.persist(ctx)).rejects.toThrow(SchemaUpgradeBlockedError);
+      await release();
+      backend.discardPending!();
+      backend.save("User", { uuid: "b", name: "b" }, ctx);
+      await backend.persist(ctx);
+      expect([await names(store), await names(second)]).toEqual([["b"], ["b"]]);
+    });
+  });
+
+  it("leaves the writes of a persist that waited for the same open", async () => {
+    const { store, release } = await blocked();
+    const orm = new RepositoryManager({ backend: store });
+    const users = orm.define({ name: "User", properties: { name: text() } });
+    store.save("User", { uuid: "u1", name: "persisted beside it" }, ctx);
+    const persisting = store.persist(ctx);
+    const transaction = orm.transaction(async (tx) => {
+      const inside = tx.repository<typeof users>("User");
+      inside.save(inside.createInstance({ name: "from the transaction" }));
+    });
+    await expect(transaction).rejects.toThrow(SchemaUpgradeBlockedError);
+    await expect(persisting).rejects.toThrow(SchemaUpgradeBlockedError);
+    await release();
+    await store.persist(ctx);
+    expect(await names(store)).toEqual(["persisted beside it"]);
   });
 });
 

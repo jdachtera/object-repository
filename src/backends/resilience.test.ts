@@ -45,6 +45,21 @@ describe("resilientExecutor", () => {
     expect(calls).toBe(1); // no retry
   });
 
+  it("retries a read under settings of its own, and offers one only where the driver does", async () => {
+    let calls = 0;
+    const inner: SqlExecutor = {
+      run: async () => [],
+      runWith: async (settings, sql, params) => {
+        if (++calls < 2) throw connErr();
+        return [{ settings, sql, params }];
+      }
+    };
+    const exec = resilientExecutor(inner, { sleep: noSleep });
+    expect(await exec.runWith!({ enable_seqscan: "off" }, "SELECT $1", [1])).toEqual([{ settings: { enable_seqscan: "off" }, sql: "SELECT $1", params: [1] }]);
+    expect(calls).toBe(2);
+    expect(resilientExecutor({ run: async () => [] }).runWith).toBeUndefined();
+  });
+
   it("retries the whole transaction as one atomic unit", async () => {
     let attempts = 0;
     const inner: SqlExecutor = {

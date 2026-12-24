@@ -7,6 +7,7 @@
  */
 export type {
   DeferredContract,
+  IndexInput,
   MigrateOptions,
   Migration,
   MigrationBlocker,
@@ -26,6 +27,7 @@ export type {
 } from "./types.ts";
 
 export {
+  IndexConflictError,
   MigrationBlockedError,
   MigrationInterruptedError,
   MigrationNotSupportedError,

@@ -1011,7 +1011,10 @@ describe("cross-cutting gaps", () => {
     expect(await run(getChildIds(nc, 1, "files/Documents"))).toEqual(["SELECT * FROM nc_filecache WHERE (storage = $1 AND path LIKE $2) ORDER BY fileid ASC NULLS FIRST"]);
     expect(await run(getChildIds(nc, 1, "files/Photos_2024"))).toEqual(["SELECT * FROM nc_filecache WHERE (storage = $1)"]);
     expect(await run(nc.filecache.all().filter(and(eq("storage", 1), includesText("name", "readme", { caseInsensitive: true }))).list())).toEqual(["SELECT * FROM nc_filecache WHERE (storage = $1)"]);
-    expect(await run(nc.share.all().filter(and(eq("share_type", ShareType.USER), eq("reminder_sent", false))).count())).toEqual(["SELECT * FROM nc_share WHERE (share_type = $1)"]);
+    // A count takes only what the filter names from each row.
+    expect(await run(nc.share.all().filter(and(eq("share_type", ShareType.USER), eq("reminder_sent", false))).count())).toEqual([
+      "SELECT uuid, share_type, reminder_sent, _extra FROM nc_share WHERE (share_type = $1)"
+    ]);
     expect(await run(nc.share.all().filter(and(eq("share_type", ShareType.USER), eq("share_with", "bob"))).count())).toEqual(["SELECT COUNT(*) AS n FROM nc_share WHERE (share_type = $1 AND share_with = $2)"]);
   });
 });

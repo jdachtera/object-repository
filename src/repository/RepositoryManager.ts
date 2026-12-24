@@ -1,7 +1,7 @@
 import { Sequence, type SequenceOptions } from "./sequence.ts";
-import type { Backend, IndexSpec, IndexField, FieldSpec } from "../core/Backend.ts";
-import { DERIVED_PREFIXES, withDerivedFields } from "./derived.ts";
-import type { VectorMetric } from "../core/vector.ts";
+import type { Backend, IndexSpec, IndexField, FieldSpec, PersistResult } from "../core/Backend.ts";
+import { isDerivedName, LIBRARY_PREFIX, withDerivedFields } from "./derived.ts";
+import { vectorType, type VectorMetric } from "../core/vector.ts";
 import { isJournalSource, isProvisionWarning, isRawQueryable, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
 import { runMigrations, rollbackMigrations, type RunnerOptions } from "../migrations/run.ts";
 import { BackendJournal, type JournalRow } from "../migrations/journal.ts";
@@ -19,9 +19,11 @@ import type { ScalarProperty } from "../properties/ScalarProperty.ts";
 import { schemaFingerprint } from "../properties/fingerprint.ts";
 import { date, softDeleteMarker } from "../properties/factories.ts";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.ts";
+import { declareModel } from "../backends/util/declaredModels.ts";
 import { Repository, TIMESTAMP_FIELDS, type SoftDeleteConfig, type TimestampFields, type TransactionMode, type TransactionState } from "./Repository.ts";
 import { PendingWrites } from "./pendingWrites.ts";
-import { UnitOfWork } from "./unitOfWork.ts";
+import { canSetApart, flushAlone, rejected } from "./storeQueue.ts";
+import { HELD, UnitOfWork } from "./unitOfWork.ts";
 import { closedAfter, txContext, type ActiveTransaction } from "./txContext.ts";
 import { foldMistypedFilter } from "./storedForm.ts";
 
@@ -79,9 +81,10 @@ export interface RepositoryManagerOptions {
    * unique-constraint mapping) are otherwise NOT retried.
    *
    * It also receives a `ProvisionWarning`: the model is provisioned and its writes go on, but the store
-   * holds something the operator should act on — on Mongo, an index an earlier deploy or release left
-   * (a TTL index the model no longer declares, a unique index built with an older filter), with the
-   * `dropIndex` to run. A warning does not reject `ready()`.
+   * holds something the operator should act on: an index of a declared name that is another one than declared (over
+   * other fields, unique where a plain one is declared, a plain one that duplicates keep from becoming the unique
+   * one), with the migration to write, or on Mongo a TTL index the model no longer declares, with the
+   * `dropIndex` to run (docs/backends.md). A warning does not reject `ready()`.
    */
   onProvisionError?: (model: string, error: unknown) => void;
   /**
@@ -142,7 +145,10 @@ export interface TransactionScope {
 
 /** A model-level index declaration — `{ fields: ["a", { path: "b", descending: true }], unique: true }`. */
 export interface IndexDecl {
-  /** Index name; derived from the field paths when omitted. */
+  /**
+   * Index name; derived from the field paths (and a vector index's metric) when omitted. No two different
+   * indexes of a model may share one.
+   */
   name?: string;
   fields: Array<string | IndexField>;
   unique?: boolean;
@@ -212,7 +218,7 @@ export class RepositoryManager {
    */
   private openTransactions = 0;
   /** Writes the outer repositories queued on the backend and haven't flushed, so a failed flush can drop them. */
-  private readonly pending = new PendingWrites();
+  private readonly pending: PendingWrites;
   /** Whether the repositories read `get()`/`list()` through to the store (see the `readThrough` option). */
   private readonly readThrough: boolean;
   /** Which compatibility windows the store says have closed — read once a model declares one. */
@@ -241,6 +247,7 @@ export class RepositoryManager {
     this.onProvisionError =
       options.onProvisionError ?? ((model, error) => console.error(`[object-repository] provisioning "${model}" failed`, error));
     this.backend = options.backend ?? new InMemoryBackend();
+    this.pending = new PendingWrites(this.backend);
     this.ctx = options.context ?? SYSTEM_CONTEXT;
     this.readThrough = options.readThrough ?? this.backend.capabilities.sharedStore === true;
     this.generateId = options.generateId;
@@ -305,6 +312,7 @@ export class RepositoryManager {
     const typed = properties as P;
     assertNoReservedNames(config.name, typed);
     assertMirrorsAreSound(config.name, typed);
+    namedIndexes(typed, config.indexes); // refuses two of one name
     const repository = new Repository<P>(
       config.name,
       typed,
@@ -349,6 +357,7 @@ export class RepositoryManager {
     // before the contract that adds it is released.
     if (!waits) this.register(config.name);
     else if (this.windows.known) this.registerGated(config.name);
+    else this.declare(config.name); // (a policy knows of the window from now on)
 
     return repository;
   }
@@ -374,8 +383,9 @@ export class RepositoryManager {
    *
    * Every other backend (in-memory, IndexedDB, SQLite / D1, Mongo) **batches**: the `tx` repositories
    * queue their writes in a unit of work of the transaction's own, and it commits as one flush when `fn`
-   * returns. There a `tx` repository's `persist()` writes nothing yet (and a query doesn't see the
-   * transaction's own writes); `patch`/`patchWhere`/`upsert`/`create`, which can't be held, are refused.
+   * returns. There a `tx` repository's `persist()` writes nothing yet, and a query finds the records that
+   * matched before the transaction's own writes, though each as those have left it; `get`, `patch`/`patchWhere`/`upsert`/
+   * `create` read with those writes applied, and the latter queue what they change.
    * (On Mongo that flush is a multi-document transaction on a replica set, and its writes are undone on
    * failure elsewhere — see `MongoBackend.persist`.)
    *
@@ -387,9 +397,10 @@ export class RepositoryManager {
    * The transaction covers the code running inside `fn`, followed through every `await` (an
    * `AsyncLocalStorage` context), and nothing else. Writes made through the *outer* repositories inside
    * `fn` join it as if made through `tx` (an outer `persist()` there writes nothing until the transaction
-   * ends, on a batching backend), but reads through them see only committed data, and
-   * `patch`/`patchWhere`/`upsert`/`create` on them are refused there: use the `tx` repositories for those. Code outside `fn` is untouched: a concurrent request's writes are
-   * neither committed nor discarded with the transaction, and its `patch()`/`upsert()` run as usual.
+   * ends, on a batching backend), but reads through them see only committed data, and in a database
+   * transaction `patch`/`patchWhere`/`upsert`/`create` on them are refused: use the `tx` repositories for
+   * those. Code outside `fn` is untouched: a concurrent request's writes are neither committed nor
+   * discarded with the transaction, and its `patch()`/`upsert()` run as usual.
    * Where the runtime has no `AsyncLocalStorage` (a browser), the transaction can't tell its own code
    * from a concurrent caller's, and falls back to covering the whole manager while it is open: outer
    * writes go to the backend's shared queue and commit with the transaction, a throw discards that
@@ -412,33 +423,40 @@ export class RepositoryManager {
     if (this.txState.migrating) throw new Error(`transaction() while ${this.txState.migrating} is running on the same store. Wait for it to finish.`);
     // So no write inside `fn` has to wait for the journal to be read, and saves held until it was are
     // committed before the transaction, as their persist() would have.
-    await this.windows.release();
-    await this.windows.ready;
+    await this.windows.settled();
+    this.pending.release();
     // Without AsyncLocalStorage the transaction's own code can't be told from a concurrent caller's: the
     // outer repositories write to the backend's shared queue, and a throw discards that queue.
     const scoped = txContext.available;
     // A backend that has transaction() but declares `transactions: false` (a SQL executor with no
     // transaction hook) can't isolate or roll back: it takes the write-batching path below.
     if (isTransactional(this.backend) && this.backend.capabilities.transactions) {
-      let pending: PendingWrites | undefined;
+      const pending = this.pending.begin();
       try {
-        return await this.backend.transaction(async (txBackend) => {
-          const active: ActiveTransaction = { owner: this.txState, mode: "interactive", backend: txBackend, pending: new PendingWrites() };
-          const scope = this.scopeOver(closedAfter(txBackend, active), active.pending);
-          pending = active.pending;
+        const result = await this.backend.transaction(async (txBackend) => {
+          const active: ActiveTransaction = { owner: this.txState, mode: "interactive", backend: txBackend, pending };
+          const scope = this.scopeOver(closedAfter(txBackend, active), pending);
           this.enterTransaction("interactive");
           try {
-            return await txContext.run(active, () => fn(scope.scope));
+            const answer = await txContext.run(active, () => fn(scope.scope));
+            await pending.finished(); // a persist() `fn` didn't wait for
+            await this.settleRemovals(active, scope.scope);
+            return answer;
           } finally {
             this.close(active);
             scope.dispose();
           }
         }, this.ctx);
+        // Committed, and the change feed has told what (`TransactionalBackend`).
+        pending.settle(pending.take(), HELD, true);
+        return result;
       } catch (error) {
         // Rolled back: the instances its writes carried were never stored. Writes queued outside it are
         // left alone.
-        if (pending) PendingWrites.drop(pending.take());
+        pending.drop(pending.take(), error);
         throw error;
+      } finally {
+        this.pending.end(pending);
       }
     }
     if (typeof this.backend.discardPending !== "function") {
@@ -451,27 +469,29 @@ export class RepositoryManager {
       owner: this.txState,
       mode: "batching",
       backend: unit.view,
-      pending: new PendingWrites(),
-      heldRows: (model) => unit.heldRows(model)
+      pending: this.pending.begin(),
+      heldRows: (model) => unit.heldRows(model),
+      atOnce: (queue) => unit.atOnce(queue)
     };
     const scope = this.scopeOver(closedAfter(unit.view, active), active.pending);
     this.enterTransaction("batching");
     let result: T;
     try {
       result = await txContext.run(active, () => fn(scope.scope));
-      // The relations' `onDelete` for the removals it queued and didn't persist itself, into the same
-      // commit (a refusal rolls the transaction back).
-      const [model] = this.defs.keys();
-      if (active.pending.hasRemovals() && model !== undefined) await txContext.run(active, () => scope.scope.repository(model).settleRemovals());
+      await active.pending.finished();
+      await this.settleRemovals(active, scope.scope);
     } catch (error) {
       // The unit's writes, the outer repositories' made inside `fn` among them, are just dropped, with
       // the instances they carried.
-      PendingWrites.drop(active.pending.take());
+      active.pending.drop(active.pending.take(), error);
+      this.pending.end(active.pending);
       if (!scoped) {
         // Without the async context, writes made through the outer repositories inside `fn` are on the
         // backend's queue: discard it, and stop serving the instances it carried.
+        const outer = this.pending.take();
         this.backend.discardPending();
-        PendingWrites.drop(this.pending.take());
+        outer.drop(error);
+        outer.outcome = rejected(error);
       }
       throw error;
     } finally {
@@ -479,39 +499,33 @@ export class RepositoryManager {
       scope.dispose();
     }
     const taken = active.pending.take();
-    if (!scoped) {
-      // Without the async context, the writes the outer repositories made inside `fn` are on the
-      // backend's queue, and commit with the transaction.
-      for (const [holder, uuids] of this.pending.take()) {
-        const into = taken.get(holder);
-        if (into) uuids.forEach((uuid) => into.add(uuid));
-        else taken.set(holder, uuids);
-      }
-    }
-    // Commit. Writes other callers queued and haven't persisted are taken off the queue as they are
-    // (nothing runs again: see `Backend.takePending`), so the flush carries the transaction's writes
-    // alone, and put back in the same synchronous turn as the flush starts: it takes the queue in its
-    // first step. A backend that can't do that flushes them with the transaction's.
-    const others = scoped ? this.backend.takePending?.() : undefined;
-    let flushing: Promise<unknown>;
+    const { flying } = this.pending.store;
+    flying.add(taken); // for those who hear of its writes (`StoreQueue.told`)
     try {
-      try {
-        unit.replay();
-        flushing = this.backend.persist(this.ctx);
-      } catch (error) {
-        // A layer refused one of the writes as it was queued (a policy, a hook): the transaction fails
-        // whole, so drop what was queued already.
-        this.backend.discardPending();
-        throw error;
-      } finally {
-        if (others !== undefined) this.backend.restorePending?.(others);
-      }
-      await flushing;
+      // Writes other callers queued and haven't persisted stay theirs. Not so where the backend can't set them apart, nor
+      // without the async context, where the writes the outer repositories made inside `fn` are among them.
+      const [repository] = this.registry.values();
+      const alone = !repository || (scoped && canSetApart(this.backend));
+      const queue = () => unit.replay();
+      const result = await (alone ? flushAlone(this.backend, queue, this.ctx) : repository.persistWith(queue));
+      active.pending.settle(taken, result, true);
     } catch (error) {
-      PendingWrites.drop(taken);
+      active.pending.drop(taken, error);
       throw error;
+    } finally {
+      flying.delete(taken);
+      this.pending.end(active.pending);
     }
     return result;
+  }
+
+  /**
+   * The relations' `onDelete` for the removals a transaction queued and didn't persist itself, into its commit (a
+   * refusal rolls it back).
+   */
+  private async settleRemovals(active: ActiveTransaction, scope: TransactionScope): Promise<void> {
+    const [model] = this.defs.keys();
+    if (active.pending.hasRemovals() && model !== undefined) await txContext.run(active, () => scope.repository(model).settleRemovals());
   }
 
   /**
@@ -558,6 +572,15 @@ export class RepositoryManager {
       }
     };
     return { scope, dispose: () => registry.forEach((repository) => repository.dispose()) };
+  }
+
+  /**
+   * Have the backend tell none of this manager's repositories of writes any more: for one made for a single request or job,
+   * once that is done. Without it, the backend keeps the manager, with every record it has read, for as long as it lives itself.
+   * (Nobody has to call it for a manager made in a client's command.)
+   */
+  dispose(): void {
+    for (const repository of this.registry.values()) repository.dispose();
   }
 
   /**
@@ -639,14 +662,9 @@ export class RepositoryManager {
     // Writes the application queued and hasn't persisted yet go out first, as it asked, under the shape
     // it wrote them for. Left queued, the runner's first flush would commit them with its own writes,
     // and a failed run's discard would drop them.
-    await this.windows.release();
-    const taken = this.pending.take();
-    try {
-      await this.backend.persist(this.ctx);
-    } catch (error) {
-      PendingWrites.drop(taken);
-      throw error;
-    }
+    const [repository] = this.registry.values();
+    if (repository) await repository.persist();
+    else await this.backend.persist(this.ctx);
     this.txState.migrating = what;
     try {
       return await body();
@@ -759,19 +777,20 @@ export class RepositoryManager {
 
   /** (Re-)register a model's layout under the current window state; `holdUnique` leaves out its unique indexes. */
   private register(model: string, holdUnique = false): void {
-    const def = this.defs.get(model);
-    if (!def || !isSchemaAware(this.backend)) return;
+    this.declare(model);
+    if (!this.defs.has(model) || !isSchemaAware(this.backend)) return;
     // define() stays synchronous, so a rejected async provision must not become an unhandled rejection
     // (fatal on Workers/Node). Report it via onProvisionError and keep it observable through ready().
     // Whether the backend retries lazily is its own (see `onProvisionError`).
     let provisioned: Promise<void>;
     try {
+      const layout = this.layout(model);
       provisioned = Promise.resolve(
         this.backend.registerModel(
           model,
           // A unique index a pending contract still owes is the contract's to build (`isWithheld`).
-          indexSpecs(def.properties, def.indexes).filter((index) => !(index.unique && (holdUnique || this.windows.isWithheld(model, index.name)))),
-          withDerivedFields(fieldSpecs(def.properties, (legacy) => this.windows.isClosed(model, legacy)), indexSpecs(def.properties, def.indexes))
+          layout.indexes.filter((index) => !(index.unique && (holdUnique || this.windows.isWithheld(model, index.name)))),
+          layout.fields
         )
       );
     } catch (error) {
@@ -833,13 +852,23 @@ export class RepositoryManager {
    */
   layouts(): Record<string, { fields: FieldSpec[]; indexes: IndexSpec[] }> {
     const models: Record<string, { fields: FieldSpec[]; indexes: IndexSpec[] }> = {};
-    for (const [name, def] of this.defs) {
-      models[name] = {
-        fields: withDerivedFields(fieldSpecs(def.properties, (legacy) => this.windows.isClosed(name, legacy)), indexSpecs(def.properties, def.indexes)),
-        indexes: indexSpecs(def.properties, def.indexes)
-      };
-    }
+    for (const name of this.defs.keys()) models[name] = this.layout(name);
     return models;
+  }
+
+  /** Let the layers over the store that this manager doesn't write through know of `model` as well (`declareModel`). */
+  private declare(model: string): void {
+    try {
+      declareModel(this.backend, model, this.layout(model));
+    } catch {
+      // an index it can't have: that is for `register` to tell
+    }
+  }
+
+  private layout(model: string): { fields: FieldSpec[]; indexes: IndexSpec[] } {
+    const { properties, indexes: declared } = this.defs.get(model)!;
+    const indexes = indexSpecs(properties, declared);
+    return { fields: withDerivedFields(fieldSpecs(properties, (legacy) => this.windows.isClosed(model, legacy)), indexes), indexes };
   }
 
   /**
@@ -924,6 +953,11 @@ function withSoftDelete(properties: PropertyMap, field: string): PropertyMap {
   return { ...properties, [field]: softDeleteMarker() };
 }
 
+/** A field's type as a store is told it: a vector() is text, but one a store may have a column type of its own for. */
+function storedType(property: { type: string; dimensions: number | undefined }): string {
+  return property.dimensions === undefined ? property.type : vectorType(property.dimensions);
+}
+
 /**
  * The scalar columns a backend should provision, in declaration order.
  *
@@ -944,7 +978,7 @@ function fieldSpecs(properties: PropertyMap, closed: (legacy: string) => boolean
     if (property.kind !== "scalar") continue;
     if (property.mirrors && closed(name)) continue;
     const legacy = heldBy.get(name);
-    fields.push(legacy ? { name, type: property.type, mirroredBy: legacy } : { name, type: property.type });
+    fields.push(legacy ? { name, type: storedType(property), mirroredBy: legacy } : { name, type: storedType(property) });
   }
   return fields;
 }
@@ -988,8 +1022,8 @@ function assertNoReservedNames(model: string, properties: PropertyMap): void {
         ? `a "." in a property name reads as a path into a subdocument`
         : name.startsWith("$")
           ? `a property name can't start with "$" (Mongo reads it as an operator)`
-          : DERIVED_PREFIXES.some((prefix) => name.toLowerCase().startsWith(prefix))
-            ? `names starting with ${DERIVED_PREFIXES.join(" or ")} are reserved for the fields a portable index keeps`
+          : isDerivedName(name)
+            ? `names starting with "${LIBRARY_PREFIX}" are reserved for the fields the library keeps on a record, such as a portable index's`
             : null;
     if (why) throw new Error(`"${model}.${name}": ${why}. Declare the field under another name.`);
   }
@@ -1017,12 +1051,12 @@ function assertMirrorsAreSound(model: string, properties: PropertyMap): void {
       throw new Error(`"${model}.${name}" declares \`mirrors\` without \`deprecatedSince\`, so its window has no gate to close.`);
     }
     const target = properties[canonical] as AnyProperty;
-    if (target.kind === "scalar" && (target.type !== property.type || (target.type === "scalar" && target.codec !== property.codec))) {
+    if (target.kind === "scalar" && (storedType(target) !== storedType(property) || (target.type === "scalar" && target.codec !== property.codec))) {
       // Mirroring copies stored values between the halves as they are. Different types would hand
       // the canonical field values in the legacy field's encoding — strings from an integer field,
       // comparisons that never match — and write them back into a field an older build reads.
       throw new Error(
-        `"${model}.${name}" (${property.type}) mirrors "${canonical}" (${target.type}). Both halves of a window must have the same type; change a type by adding a new field and migrating values with a transform.`
+        `"${model}.${name}" (${storedType(property)}) mirrors "${canonical}" (${storedType(target)}). Both halves of a window must have the same type; change a type by adding a new field and migrating values with a transform.`
       );
     }
     if (target.kind === "scalar" && target.unique) {
@@ -1040,8 +1074,12 @@ function assertMirrorsAreSound(model: string, properties: PropertyMap): void {
   }
 }
 
-/** Index specs from per-scalar `index`/`unique` hints plus the model-level `indexes` declarations. */
-function indexSpecs(properties: PropertyMap, declared: IndexDecl[] | undefined): IndexSpec[] {
+/**
+ * Index specs from per-scalar `index`/`unique` hints plus the model-level `indexes` declarations. Two that
+ * share a name are one index declared twice (in full, or by the hint and then in detail), or refused: a store
+ * would build the first and skip the other.
+ */
+function namedIndexes(properties: PropertyMap, declared: IndexDecl[] | undefined): IndexSpec[] {
   const specs: IndexSpec[] = [];
   for (const name of Object.keys(properties)) {
     const property = properties[name] as AnyProperty;
@@ -1051,17 +1089,10 @@ function indexSpecs(properties: PropertyMap, declared: IndexDecl[] | undefined):
   }
   for (const decl of declared ?? []) {
     const fields: IndexField[] = decl.fields.map((f) => (typeof f === "string" ? { path: f } : f));
-    for (const field of fields) {
-      if (!field.caseInsensitive) continue;
-      const property = properties[field.path] as AnyProperty | undefined;
-      if (property?.kind !== "scalar" || property.type !== "text") {
-        throw new Error(`Index field "${field.path}" is caseInsensitive: it must be a top-level text() property.`);
-      }
-    }
     const vector = vectorIndex(properties, decl, fields);
     if (decl.portable && !decl.text) throw new Error(`Index over "${fields.map((f) => f.path).join(", ")}": portable belongs to a text index (a vector index takes vector: { portable: "compact" }).`);
     specs.push({
-      name: decl.name ?? `${fields.map((f) => f.path).join("_")}_idx`,
+      name: decl.name ?? `${fields.map((f) => f.path).join("_")}${vector ? `_${vector.metric}` : ""}_idx`,
       fields,
       unique: decl.unique,
       sparse: decl.sparse,
@@ -1073,6 +1104,36 @@ function indexSpecs(properties: PropertyMap, declared: IndexDecl[] | undefined):
       // A mistyped comparison in the predicate gets the reference's answer, as in a filter.
       where: decl.where ? foldMistypedFilter(decl.where.serialize(), properties) : undefined
     });
+  }
+  const hinted = specs.length - (declared?.length ?? 0);
+  const byName = new Map<string, IndexSpec>();
+  const definition = (spec: IndexSpec) => JSON.stringify(spec, (_key, value: unknown) => (value === false ? undefined : value));
+  specs.forEach((spec) => {
+    const same = byName.get(spec.name);
+    const path = (index: IndexSpec) => index.fields.map((f) => f.path).join(", ");
+    // A property's own `index: true` says less than a declaration of that index, which takes its place. `unique: true`
+    // says more than one that holds the key for some of the records (`where`), or for none (a TTL index).
+    const weaker = same?.unique && (spec.where !== undefined || spec.ttlSeconds !== undefined);
+    const refined = same && specs.indexOf(same) < hinted && path(same) === path(spec) && !spec.text && !spec.vector && !weaker;
+    if (same && !refined && definition(same) !== definition(spec)) {
+      throw new Error(
+        `Two different indexes are named "${spec.name}", over "${path(same)}" and "${path(spec)}": give one of them a \`name\` of its own.`
+      );
+    }
+    if (!same || refined) byName.set(spec.name, refined && same.unique ? { ...spec, unique: true } : spec);
+  });
+  return [...byName.values()];
+}
+
+/** The model's indexes as a store is told them (`namedIndexes`), their fields checked. */
+function indexSpecs(properties: PropertyMap, declared: IndexDecl[] | undefined): IndexSpec[] {
+  const specs = namedIndexes(properties, declared);
+  for (const field of specs.flatMap((spec) => spec.fields)) {
+    if (!field.caseInsensitive) continue;
+    const property = properties[field.path] as AnyProperty | undefined;
+    if (property?.kind !== "scalar" || property.type !== "text") {
+      throw new Error(`Index field "${field.path}" is caseInsensitive: it must be a top-level text() property.`);
+    }
   }
   return specs;
 }

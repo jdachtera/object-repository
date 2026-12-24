@@ -6,17 +6,36 @@
 import fc from "fast-check";
 import { isWidening } from "../migrations/ops.js";
 import { everything } from "../migrations/paging.js";
+import { bigintKey } from "../core/bigint.js";
+import { decimalKey, decimalSpec } from "../core/decimal.js";
+import { formatVector } from "../core/vector.js";
 import { SYSTEM_CONTEXT, type JsonObject, type JsonValue } from "../core/types.js";
 import type { Backend, FieldSpec, IndexSpec } from "../core/Backend.js";
-import type { Migration, MigrationBuilder, RecordTransform, StoredType } from "../migrations/types.js";
+import { SqlBackend, type SqlExecutor } from "../backends/sql/SqlBackend.js";
+import type { SqlDialect } from "../backends/sql/dialect.js";
+import { MongoBackend, type Decimal128Class, type MongoDatabase, type MongoIdentity } from "../backends/mongo/MongoBackend.js";
+import type { Migration, MigrationBuilder, MigrationOp, RecordTransform, StoredType } from "../migrations/types.js";
 import { rollbackMigrations, runMigrations, type RunnerOptions } from "../migrations/run.js";
+import { derivedFields, derivedFieldNames, withDerivedFields } from "../repository/derived.js";
 
 const ctx = SYSTEM_CONTEXT;
 export const MODEL = "Prop";
 
 // --- values -------------------------------------------------------------------------------------
 
-export const TYPES: StoredType[] = ["text", "integer", "float", "boolean", "array", "scalar", "json"];
+export const TYPES: StoredType[] = [
+  "text",
+  "integer",
+  "float",
+  "boolean",
+  "array",
+  "scalar",
+  "json",
+  "bigint",
+  "decimal(12,2)",
+  "decimal(30,6)", // holds any of the numbers before it but a float
+  "vector(3)"
+];
 
 const awkwardText = fc.constantFrom("", "42", "-7", "1e15", "0.1", "abc", 'say "hi"', "null", "true", "[1]", "ünïcødé", " padded ");
 // text() refuses U+0000 on every engine (Postgres can't store it: properties/schema.ts NUL_MESSAGE).
@@ -41,8 +60,15 @@ export function valueOf(type: StoredType): fc.Arbitrary<JsonValue> {
     case "json":
       // The json() codec stores JSON text.
       return fc.oneof(fc.integer(), awkwardText, fc.array(fc.integer(), { maxLength: 3 })).map((v) => JSON.stringify(v));
-    default:
-      return fc.constant(null);
+    case "bigint":
+      return fc.oneof(fc.constantFrom(0n, -7n, 9007199254740995n, 2n ** 63n - 1n, -(2n ** 63n)), fc.bigInt({ min: -1000n, max: 1000n })).map((n) => bigintKey(n));
+    case "vector(3)":
+      return fc.array(fc.constantFrom(0, 1, -0.5, 0.1, 1e-7), { minLength: 3, maxLength: 3 }).map((v) => formatVector(v));
+    default: {
+      const { precision, scale } = decimalSpec(type)!;
+      const most = 10n ** BigInt(precision) - 1n;
+      return fc.oneof(fc.constantFrom(0n, 1n, -5n, 150n, most, -most), fc.bigInt({ min: -100_000n, max: 100_000n })).map((units) => decimalKey(units, precision, scale));
+    }
   }
 }
 
@@ -71,7 +97,7 @@ export function recordsOf(layout: FieldSpec[], max = 6): fc.Arbitrary<JsonObject
 
 /** An intent, turned into a valid step against whatever layout the steps before it left. */
 export interface Intent {
-  kind: "add" | "drop" | "rename" | "copy" | "retype" | "transform" | "index" | "unindex";
+  kind: "add" | "drop" | "rename" | "copy" | "retype" | "transform" | "index" | "unindex" | "portable";
   pick: number;
   pick2: number;
   type: StoredType;
@@ -80,7 +106,7 @@ export interface Intent {
   seed: number;
 }
 
-export const ALL_KINDS: Intent["kind"][] = ["add", "drop", "rename", "copy", "retype", "transform", "index", "unindex"];
+export const ALL_KINDS: Intent["kind"][] = ["add", "drop", "rename", "copy", "retype", "transform", "index", "unindex", "portable"];
 
 export function intentArb(kinds: Intent["kind"][] = ["add", "drop", "rename", "copy", "retype"]): fc.Arbitrary<Intent> {
   return fc.record({
@@ -98,15 +124,23 @@ export type Step = (m: MigrationBuilder) => void;
 
 export interface Plan {
   steps: Step[];
-  /** The steps undoing `steps`, in the order a rollback runs them; `null` when one can't be undone. */
-  down: Step[] | null;
+  /** The step undoing each of `steps`: `null` when it can't be undone, `"none"` when there is nothing to undo. */
+  undo: Array<Step | null | "none">;
   describe: string[];
+  /** The application's layout after each of `steps`: that of a build which ships no further than it. */
+  layouts: Layout[];
   /** The layout before the steps. */
   initial: FieldSpec[];
   final: FieldSpec[];
   /** The indexes the steps leave, for the application's layout. */
   indexes: IndexSpec[];
   transforms: Record<string, RecordTransform>;
+}
+
+/** What a build of the application declares of the model. */
+export interface Layout {
+  fields: FieldSpec[];
+  indexes: IndexSpec[];
 }
 
 /** Plan the steps, following the layout as each one changes it. */
@@ -116,12 +150,13 @@ export function plan(initial: FieldSpec[], intents: Intent[]): Plan {
   const describe: string[] = [];
   const transforms: Record<string, RecordTransform> = {};
   const indexes = new Map<string, IndexSpec>();
-  // Built back to front: each step's inverse goes first. A retype has none (narrowing is refused).
-  let down: Step[] | null = [];
-  const undo = (step: Step | null) => {
-    if (!step) down = null;
-    else down?.unshift(step);
-  };
+  const undone: Plan["undo"] = [];
+  const undo = (step: Plan["undo"][number]) => void undone.push(step);
+  const layouts: Layout[] = [];
+  const now = (): Layout => ({
+    fields: withDerivedFields([...layout].map(([name, type]) => ({ name, type })), [...indexes.values()]),
+    indexes: [...indexes.values()]
+  });
   /** A field leaving under its name takes its indexes' tracking with it (a SQL index follows the column). */
   const forget = (field: string) => {
     for (const [name, index] of indexes) if (index.fields[0]!.path === field) indexes.delete(name);
@@ -176,6 +211,7 @@ export function plan(initial: FieldSpec[], intents: Intent[]): Plan {
         const type = layout.get(to)!;
         const fromType = layout.get(from)!;
         steps.push((m) => m.copyField(MODEL, from, to, type, { overwrite: intent.overwrite, fromType }));
+        undo("none");
         describe.push(`copyField ${from}→${to}:${type}${intent.overwrite ? " overwrite" : ""}`);
         break;
       }
@@ -185,16 +221,26 @@ export function plan(initial: FieldSpec[], intents: Intent[]): Plan {
         const from = layout.get(field)!;
         if (from === intent.type || !isWidening(from, intent.type)) continue;
         steps.push((m) => m.retypeField(MODEL, field, from, intent.type));
-        undo(null);
+        undo(null); // narrowing is refused
         describe.push(`retypeField ${field} ${from}→${intent.type}`);
         layout.set(field, intent.type);
         break;
       }
       case "transform": {
-        // ×10 on an integer field: deliberately not safe to apply twice.
+        // ×10 on an integer field, a word more on a portably indexed text: deliberately not safe to apply twice.
         const integers = present.filter((name) => layout.get(name) === "integer");
-        if (!integers.length) continue;
-        const field = integers[intent.pick % integers.length]!;
+        const texts = [...indexes.values()].filter((index) => index.portable && layout.get(index.fields[0]!.path) === "text").map((index) => index.fields[0]!.path);
+        if (!integers.length && !texts.length) continue;
+        const field = [...integers, ...texts][intent.pick % (integers.length + texts.length)]!;
+        if (!integers.includes(field)) {
+          const [more, less] = [`more_${steps.length}`, `less_${steps.length}`];
+          transforms[more] = (row) => (typeof row[field] === "string" ? { ...row, [field]: `${row[field] as string} more` } : row);
+          transforms[less] = (row) => (typeof row[field] === "string" ? { ...row, [field]: (row[field] as string).replace(/ more$/, "") } : row);
+          steps.push((m) => m.transform(MODEL, more, [field], undefined, { phase: "expand" }));
+          undo((m) => m.transform(MODEL, less, [field], undefined, { phase: "expand" }));
+          describe.push(`transform ${field} + " more"`);
+          break;
+        }
         const id = `times10_${steps.length}`;
         transforms[id] = (row) => (typeof row[field] === "number" ? { ...row, [field]: (row[field] as number) * 10 } : row);
         steps.push((m) => m.transform(MODEL, id, [field], undefined, { phase: "expand" }));
@@ -206,7 +252,7 @@ export function plan(initial: FieldSpec[], intents: Intent[]): Plan {
       }
       case "index": {
         // On a field of a type every store can index directly; `overwrite` doubles as "unique".
-        const candidates = present.filter((name) => ["text", "integer", "float", "boolean"].includes(layout.get(name)!));
+        const candidates = present.filter((name) => ["text", "integer", "float", "boolean", "bigint", "decimal(12,2)", "decimal(30,6)"].includes(layout.get(name)!));
         if (!candidates.length) continue;
         const field = candidates[intent.pick % candidates.length]!;
         const name = `i_${field}`;
@@ -216,6 +262,21 @@ export function plan(initial: FieldSpec[], intents: Intent[]): Plan {
         undo((m) => m.dropIndex(MODEL, name));
         describe.push(`addIndex ${name}${intent.overwrite ? " unique" : ""}`);
         indexes.set(name, index);
+        break;
+      }
+      case "portable": {
+        const candidates = present.filter((name) => layout.get(name) === "text" && !indexes.has(`p_${name}`));
+        // One text index at a time: a Mongo collection holds no more.
+        if (!candidates.length || [...indexes.values()].some((index) => index.text)) continue;
+        const field = candidates[intent.pick % candidates.length]!;
+        const index: IndexSpec = { name: `p_${field}`, fields: [{ path: field }], text: true, portable: true };
+        steps.push((m) => m.addIndex(MODEL, index));
+        undo((m) => {
+          m.dropIndex(MODEL, index.name);
+          for (const name of derivedFieldNames(index)) m.dropField(MODEL, name);
+        });
+        describe.push(`addIndex ${index.name} portable`);
+        indexes.set(index.name, index);
         break;
       }
       case "unindex": {
@@ -230,19 +291,50 @@ export function plan(initial: FieldSpec[], intents: Intent[]): Plan {
         break;
       }
     }
+    layouts.push(now());
   }
-  return { steps, down, describe, initial, final: [...layout].map(([name, type]) => ({ name, type })), indexes: [...indexes.values()], transforms };
+  const final = now();
+  return { steps, undo: undone, describe, layouts, initial, final: final.fields, indexes: final.indexes, transforms };
 }
 
-export function migrationOf(planned: Plan, schemaVersion?: number): Migration {
-  const down = planned.down;
-  return {
-    name: "0001_random",
-    ...(schemaVersion === undefined ? {} : { schemaVersion }),
-    transforms: planned.transforms,
-    up: (m) => planned.steps.forEach((step) => step(m)),
-    ...(down ? { down: (m: MigrationBuilder) => down.forEach((step) => step(m)) } : {})
-  };
+/** The copies a portable index of `indexes` keeps in `rows` that aren't their stored values'. */
+export function wrongCopies(rows: JsonObject[], indexes: IndexSpec[]): unknown[] {
+  return rows.flatMap((row) =>
+    derivedFields(indexes)
+      .filter((field) => JSON.stringify(row[field.name] ?? null) !== JSON.stringify(field.compute(row)))
+      .map((field) => ({ uuid: row.uuid, value: row[field.source], copy: row[field.name] }))
+  );
+}
+
+/** Whether each step after the first starts a migration of its own. */
+export type Cuts = boolean[];
+/** Half of the scenarios in one migration, half in several. */
+export const cutsArb: fc.Arbitrary<Cuts> = fc.oneof(fc.constant<Cuts>([]), fc.array(fc.boolean(), { minLength: 4, maxLength: 4 }));
+
+/** The steps' positions, by the migration they are in. */
+function parts(planned: Plan, cuts: Cuts): number[][] {
+  const out: number[][] = [];
+  planned.steps.forEach((_, i) => (i === 0 || cuts[i - 1] ? out.push([i]) : out[out.length - 1]!.push(i)));
+  return out;
+}
+
+/** The steps in words, a bar where a migration ends. */
+export function describeSteps(planned: Plan, cuts: Cuts = []): string[] {
+  return parts(planned, cuts).flatMap((part, i) => [...(i ? ["|"] : []), ...part.map((at) => planned.describe[at]!)]);
+}
+
+/** The planned steps as migrations, versioned from 2 up when `gated`. */
+export function migrationsOf(planned: Plan, cuts: Cuts = [], gated = false): Migration[] {
+  return parts(planned, cuts).map((part, i) => {
+    const undo = part.map((at) => planned.undo[at] ?? null).reverse();
+    return {
+      name: `${String(i + 1).padStart(4, "0")}_random`,
+      ...(gated ? { schemaVersion: i + 2 } : {}),
+      transforms: planned.transforms,
+      up: (m) => part.forEach((at) => planned.steps[at]!(m)),
+      ...(undo.includes(null) ? {} : { down: (m: MigrationBuilder) => undo.forEach((step) => typeof step === "function" && step(m)) })
+    };
+  });
 }
 
 /**
@@ -271,20 +363,31 @@ export function lateRowsOf(layout: FieldSpec[]): fc.Arbitrary<JsonObject[]> {
   return recordsOf(layout, 3).map((rows) => rows.map((row, i) => ({ ...row, uuid: `w${String(i).padStart(2, "0")}` })));
 }
 
-/** `late`: what an older build writes between a gated migration's two deploys. */
-export function scriptOf(planned: Plan, mode: Mode, late: JsonObject[] = []): Script {
+/**
+ * `late`: what an older build writes between a gated migration's two deploys. `cuts`: where the steps are
+ * split into several migrations, all brought by one build and pending in one run; `apart` deploys each with a
+ * build of its own instead, which must come to the same.
+ */
+export function scriptOf(planned: Plan, mode: Mode, late: JsonObject[] = [], cuts: Cuts = [], apart = false): Script {
   // The application's layout declares the indexes the migration leaves, unique ones aside: declared
   // over data that still holds duplicates (its contract not yet released), IndexedDB fails the next
   // operation once to say so, by design. The migration's own `addIndex` steps cover unique indexes.
-  const after = { [MODEL]: { fields: planned.final, indexes: planned.indexes.filter((index) => !index.unique) } };
+  const models = ({ fields, indexes }: Layout) => ({ [MODEL]: { fields, indexes: indexes.filter((index) => !index.unique) } });
+  const migrations = migrationsOf(planned, cuts, mode === "gated");
+  /** What each build declares, the one before them all first. */
+  const layouts = [{ fields: planned.initial, indexes: [] }, ...parts(planned, cuts).map((part) => planned.layouts[part[part.length - 1]!]!)];
+  /** The builds that migrate, by how many of the migrations each brings. */
+  const builds = apart ? migrations.map((_, i) => i + 1) : [migrations.length];
+  const migrate = (count: number, over: RunnerOptions = {}): Deploy => (b, o) =>
+    runMigrations(b, migrations.slice(0, count), { ...o, models: models(layouts[count]!), ...over });
   switch (mode) {
     case "plain":
-      return { deploys: [(b, o) => runMigrations(b, [migrationOf(planned)], { ...o, models: after })], read: planned.final };
+      return { deploys: builds.map((count) => migrate(count)), read: planned.final };
     case "gated": {
-      const migration = migrationOf(planned, 2);
+      const version = migrations.length + 1;
       return {
         deploys: [
-          (b, o) => runMigrations(b, [migration], { ...o, models: after, schemaVersion: 2, minSupportedSchemaVersion: 1 }),
+          ...builds.map((count) => migrate(count, { schemaVersion: count + 1, minSupportedSchemaVersion: 1 })),
           // An older build, still serving during the window, writes under the layout it knows. The
           // window keeps every field it writes in place until the release adopts them.
           // Not with a retype: older builds write the old type into the retyped field, which no store
@@ -292,21 +395,23 @@ export function scriptOf(planned: Plan, mode: Mode, late: JsonObject[] = []): Sc
           async (b) => {
             if (late.length && !planned.describe.some((step) => step.startsWith("retypeField"))) await seed(b, planned.initial, late);
           },
-          (b, o) => runMigrations(b, [migration], { ...o, models: after, schemaVersion: 2, minSupportedSchemaVersion: 2, applyContracts: true })
+          migrate(migrations.length, { schemaVersion: version, minSupportedSchemaVersion: version, applyContracts: true })
         ],
         read: planned.final
       };
     }
-    case "rollback": {
-      const before = { [MODEL]: { fields: planned.initial, indexes: [] } };
+    case "rollback":
       return {
         deploys: [
-          (b, o) => runMigrations(b, [migrationOf(planned)], { ...o, models: after }),
-          (b, o) => rollbackMigrations(b, [migrationOf(planned)], 1, { ...o, models: before })
+          ...builds.map((count) => migrate(count)),
+          ...(apart ? migrations.map((_, i) => [migrations.length - i, 1] as const) : [[migrations.length, migrations.length] as const]).map(
+            ([count, revert]): Deploy =>
+              (b, o) =>
+                rollbackMigrations(b, migrations.slice(0, count), revert, { ...o, models: models(layouts[count - revert]!) })
+          )
         ],
         read: planned.initial
       };
-    }
   }
 }
 
@@ -346,8 +451,114 @@ export async function readBack(backend: Backend, final: FieldSpec[]): Promise<Js
 }
 
 /**
+ * Which of the records `rows` an equality filter finds by each of their numbers and texts: a value can read right
+ * and still be stored in a form the store doesn't compare with a value of its type.
+ */
+export async function foundBy(backend: Backend, final: FieldSpec[], rows: JsonObject[]): Promise<Record<string, string[]>> {
+  const found: Record<string, string[]> = {};
+  for (const { name, type } of final) {
+    if (!["text", "integer", "bigint"].includes(type) && !decimalSpec(type)) continue;
+    for (const value of new Set(rows.map((row) => row[name]))) {
+      if (value === undefined) continue;
+      const where = { type: "compare" as const, property: name, comparator: "=" as const, value };
+      const matched = await backend.query({ model: MODEL, where, order: [], paging: { start: 0 } }, ctx);
+      found[`${name} = ${JSON.stringify(value)}`] = matched.map((row) => String(row.uuid)).sort();
+    }
+  }
+  return found;
+}
+
+/**
  * MariaDB (a local stand-in; the supported target is MySQL 8) renders a DOUBLE with 15 significant
  * digits in the text protocol, so a float needing more doesn't survive a plain round trip there.
  */
 export const exceeds15Digits = (rows: JsonObject[]): boolean =>
   rows.some((row) => Object.values(row).some((value) => typeof value === "number" && Number(value.toPrecision(15)) !== value));
+
+/**
+ * Run `action` right after the migration has read each page of `model`'s records and before it can write what it
+ * made of them: what another process does meanwhile. Inside a transaction too.
+ */
+export function onEachPage(backend: Backend, model: string, action: (page: JsonObject[]) => Promise<void>): void {
+  const watch = (store: Backend) => {
+    const query = store.query.bind(store);
+    store.query = async (plan, ctx) => {
+      const page = await query(plan, ctx);
+      if (plan.model === model && plan.order[0]?.property === "uuid" && plan.paging.end !== undefined && page.length) await action(page);
+      return page;
+    };
+    const transactional = store as Partial<{ transaction(fn: (tx: Backend) => Promise<unknown>, ctx: unknown): Promise<unknown> }>;
+    const transaction = transactional.transaction?.bind(store);
+    if (transaction) transactional.transaction = (fn, ctx) => transaction((tx) => fn(watch(tx)), ctx);
+    return store;
+  };
+  watch(backend);
+}
+
+/** `onEachPage`, on one page only. */
+export function betweenReadAndWrite(
+  backend: Backend,
+  model: string,
+  action: (page: JsonObject[]) => Promise<void>,
+  onPage = 1
+): { fired: () => boolean } {
+  let pages = 0;
+  onEachPage(backend, model, async (page) => {
+    if (++pages === onPage) await action(page);
+  });
+  return { fired: () => pages >= onPage };
+}
+
+/** The same store as another process has it: a backend of its own over the same database. (A document store: the same one.) */
+export function anotherProcess(backend: Backend): Backend {
+  if (!(backend instanceof SqlBackend)) return backend;
+  const { dialect, exec } = backend as unknown as { dialect: SqlDialect; exec: SqlExecutor };
+  return new SqlBackend(dialect, exec, { capabilities: backend.capabilities, interactiveTransactions: dialect.name !== "sqlite" });
+}
+
+/** The same store as a process that starts now has it: `anotherProcess`, and on Mongo a backend told of no model yet. */
+export function restarted(backend: Backend): Backend {
+  if (!(backend instanceof MongoBackend)) return anotherProcess(backend);
+  const { db, identity, decimal128 } = backend as unknown as { db: MongoDatabase; identity: MongoIdentity; decimal128?: Decimal128Class };
+  return new MongoBackend(db, identity, { decimal128 });
+}
+
+/**
+ * Run `action` once, right after `backend` has read which columns `model`'s table has and before it acts on what
+ * it read: what another process changes in between. `reading`: for provisioning the model (`registerModel`), or for a
+ * migration's `addField`. `fired`: whether it ran at all; a document store has no columns to read.
+ */
+export function afterColumnsRead(backend: Backend, model: string, reading: "provision" | "addField", action: (columns: Set<string>) => Promise<unknown>): { fired: () => boolean } {
+  let fired = false;
+  type Internals = Backend & {
+    liveColumns?(model: string): Promise<Set<string>>;
+    lowerMigrationOp(op: MigrationOp, ctx: unknown): Promise<unknown>;
+    lowerMigrationOpRecorded(op: MigrationOp, ctx: unknown, record: unknown): Promise<unknown>;
+    transaction?(fn: (tx: Backend) => Promise<unknown>, ctx: unknown): Promise<unknown>;
+  };
+  const watch = (store: Internals): Internals => {
+    const read = store.liveColumns?.bind(store);
+    if (!read) return store;
+    let armed = reading === "provision";
+    for (const lower of ["lowerMigrationOp", "lowerMigrationOpRecorded"] as const) {
+      const run = store[lower].bind(store) as (...args: unknown[]) => Promise<unknown>;
+      store[lower] = async (...args: unknown[]) => {
+        armed ||= (args[0] as MigrationOp).kind === "addField";
+        return run(...args);
+      };
+    }
+    store.liveColumns = async (name) => {
+      const columns = await read(name);
+      if (armed && !fired && name === model) {
+        fired = true;
+        await action(columns);
+      }
+      return columns;
+    };
+    const transaction = store.transaction?.bind(store);
+    if (transaction) store.transaction = (fn, ctx) => transaction((tx) => fn(watch(tx as Internals)), ctx);
+    return store;
+  };
+  watch(backend as Internals);
+  return { fired: () => fired };
+}

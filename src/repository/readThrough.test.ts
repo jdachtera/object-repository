@@ -190,6 +190,23 @@ describe("reads over a store other processes write to", () => {
         expect(await docs.get("d")).toBeNull();
       });
 
+      it("readThrough: false keeps unsaved edits too, in a query that reads the instance again", async (context) => {
+        const backend = await engine.open();
+        if (!backend) return context.skip();
+        const { writer, reader } = await processes(backend, { readThrough: false });
+        const [held, saved] = [(await reader.get("t1"))!, (await reader.get("t2"))!];
+        held.title = "Edited here"; // not saved yet
+        saved.title = "Saved here"; // saved, and not persisted yet
+        reader.save(saved);
+        await close(writer, "t1");
+        const listed = await reader.all().sort("n").list();
+        expect([listed[0] === held, listed[1] === saved]).toEqual([true, true]);
+        expect([held.title, held.state, saved.title]).toEqual(["Edited here", "closed", "Saved here"]);
+        await reader.save(held).persist();
+        const fresh = define(new RepositoryManager({ backend, readThrough: true }));
+        expect((await fresh.all().sort("n").list()).map((t) => [t.title, t.state])).toEqual([["Edited here", "closed"], ["Saved here", "open"]]);
+      });
+
       it("readThrough: false keeps the caches", async (context) => {
         const backend = await engine.open();
         if (!backend) return context.skip();

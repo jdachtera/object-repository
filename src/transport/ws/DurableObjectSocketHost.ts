@@ -1,10 +1,13 @@
-import type { ChangeEvent, Unsubscribe } from "../../core/Backend.ts";
+import type { ChangeEvent } from "../../core/Backend.ts";
 import type { SchemaAdvertisement } from "../../core/schema.ts";
 import type { TransportAdapter, WireError } from "../../core/Transport.ts";
 import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import { generateUuid } from "../../core/uuid.ts";
-import { errorFrame, eventFrame, replyToFrame, subscribeMessage, subscribedFrame } from "./frames.ts";
+import { CHANGES, INTERNAL, subscribeSafely, tell } from "../answer.ts";
+import { foreignUpgrade, type AllowedOrigins } from "../crossSite.ts";
+import { Connection, endFeed, replaceFeed, type ConnectionLimits, type Feed } from "../connection.ts";
+import { errorFrame, eventFrame, isPing, replyToFrame, subscribeMessage, subscribedFrame } from "./frames.ts";
 
 /**
  * The server socket as the Workers hibernation API hands it out. Structural, so the library needs
@@ -15,6 +18,8 @@ export interface HibernatableSocket {
   close(code?: number, reason?: string): void;
   serializeAttachment(value: unknown): void;
   deserializeAttachment(): unknown;
+  /** Where the runtime tells it, a client that doesn't read is noticed (`maxFeedBacklogBytes`). */
+  readonly bufferedAmount?: number;
 }
 
 /** The slice of `DurableObjectState` the host uses. */
@@ -26,16 +31,23 @@ export interface DurableObjectStateLike<S extends HibernatableSocket> {
 /** Workers' `WebSocketPair`: index 0 goes back to the client, index 1 is the server end. */
 type WebSocketPairCtor<S> = new () => { 0: unknown; 1: S };
 
-export interface DurableObjectSocketHostOptions {
+export interface DurableObjectSocketHostOptions extends ConnectionLimits {
   /**
    * Resolve the connection's context from the upgrade request (the authentication seam, as on the
    * `ws` host). A throw rejects the upgrade with 401. Defaults to the anonymous `SYSTEM_CONTEXT`.
    */
   context?: (request: Request) => Context | Promise<Context>;
   /**
-   * Gate for events handed to `publish()`. Feed events from the adapter are already filtered by any
-   * `PolicyBackend` below it; published events bypass the backend, so this is their only filter.
-   * Defaults to delivering every published event to every socket.
+   * The other origins whose pages may connect with the user's cookie, as on the `ws` host: `upgrade()` answers any
+   * other 403, before `context` runs.
+   */
+  allowedOrigins?: AllowedOrigins;
+  /**
+   * Gate for events handed to `publish()`: whether `ctx` may see the record. Feed events from the adapter
+   * are already filtered by any `PolicyBackend` below it; published events bypass the backend, so this is
+   * the only thing to choose their readers. (The fields the policy hides from a reader are taken out all
+   * the same.) A reader it throws for gets nothing, and the adapter's `onError` hears of it. Defaults to
+   * delivering every published event to every socket.
    */
   visible?: (event: ChangeEvent, ctx: Context) => boolean;
   /** `WebSocketPair` constructor; defaults to the Workers global. Inject it in tests. */
@@ -50,9 +62,19 @@ export interface DurableObjectSocketHostOptions {
 interface Attachment {
   host: "object-repository";
   id: string;
+  /** Applications read it to find a user's sockets (docs/durable-object-host.md). */
   ctx: Context;
   /** The schema advertisement of the socket's last `subscribe` frame; judged again on every wake. */
   schema?: SchemaAdvertisement;
+}
+
+/** What the host holds of a socket while the object is awake. */
+interface Client {
+  connection: Connection;
+  /** The change-feed subscription, opened in the socket's own context. */
+  feed: Feed | null;
+  /** Where the feed's events go. */
+  deliver: (event: unknown, id?: string) => void;
 }
 
 // Only 1000 and the application range may be passed to `close()`; 1005/1006 etc. throw.
@@ -83,15 +105,17 @@ const closeCodeFor = (code: number): number => (code === 1000 || (code >= 3000 &
  * Worker writing the same D1) reach the sockets through `publish()`.
  */
 export class DurableObjectSocketHost<S extends HibernatableSocket> {
-  /** Change-feed subscription per socket id, so each socket gets the events its own context may see. */
-  private readonly feeds = new Map<string, Unsubscribe>();
+  /** By socket id. */
+  private readonly clients = new Map<string, Client>();
+  private readonly foreign: ReturnType<typeof foreignUpgrade>;
 
   constructor(
     private readonly state: DurableObjectStateLike<S>,
     private readonly adapter: TransportAdapter,
     private readonly options: DurableObjectSocketHostOptions = {}
   ) {
-    for (const socket of state.getWebSockets()) this.ensureFeed(socket);
+    this.foreign = foreignUpgrade(options.allowedOrigins);
+    for (const socket of state.getWebSockets()) this.tryFeed(socket);
   }
 
   /** Handle the Durable Object's `fetch`: authenticate, accept a hibernatable socket, answer 101. */
@@ -99,6 +123,9 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Expected a WebSocket upgrade.", { status: 426, headers: { Upgrade: "websocket" } });
     }
+    const header = (name: string) => request.headers.get(name) ?? (name === "host" ? new URL(request.url).host : null);
+    const refusal = this.foreign(header);
+    if (refusal) return new Response(refusal, { status: 403 });
     let ctx: Context;
     try {
       ctx = await (this.options.context ?? ((): Context => SYSTEM_CONTEXT))(request);
@@ -115,11 +142,14 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
     return new Response(null, { status: 101, webSocket: pair[0] } as ResponseInit);
   }
 
-  /** Accept an already-created server socket under `ctx` (for callers that build the pair themselves). */
+  /**
+   * Accept an already-created server socket under `ctx`, for callers that build the pair themselves. They also
+   * judge its request themselves: whom it is from and, if a cookie says so, its `Origin` (`allowedOrigins`).
+   */
   accept(socket: S, ctx: Context): void {
     this.state.acceptWebSocket(socket);
     socket.serializeAttachment({ host: "object-repository", id: generateUuid(), ctx } satisfies Attachment);
-    this.ensureFeed(socket);
+    this.tryFeed(socket);
   }
 
   /** Forward of the Durable Object's `webSocketMessage`. Never rejects. */
@@ -131,6 +161,17 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
       return;
     }
     const data = typeof message === "string" ? message : new TextDecoder().decode(message);
+    // The runtime can't be told to leave a socket unread, so frames wait here for their turn, and a client
+    // that sends far more than is served in time is cut.
+    const { connection } = this.clientOf(socket, attachment.id);
+    await new Promise<void>((done) => connection.receive(data, isPing(data), done));
+  }
+
+  /** Serve one frame, in its turn. */
+  private async serve(socket: S, client: Client, data: string): Promise<void> {
+    const attachment = this.attachmentOf(socket);
+    if (!attachment) return;
+    const { connection } = client;
     const subscribe = subscribeMessage(data);
     if (subscribe) {
       // The client (re)opening its feed with its schema advertisement: judged afresh every time, as the
@@ -145,22 +186,17 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
       }
       const refusal = this.refusal(subscribe.schema);
       if (refusal) {
-        this.unsubscribe(attachment.id);
-        this.trySend(socket, errorFrame(refusal));
+        endFeed(client.feed);
+        client.feed = null;
+        connection.send(errorFrame(refusal));
         return;
       }
-      if (subscribe.resume) this.unsubscribe(attachment.id); // the resumed feed replaces this one
-      this.trySend(socket, subscribedFrame(this.ensureFeed(socket, subscribe.resume)));
+      connection.send(subscribedFrame(this.ensureFeed(socket, client, subscribe.resume)));
       return;
     }
-    this.ensureFeed(socket);
-    try {
-      const reply = await replyToFrame(this.adapter, data, attachment.ctx);
-      if (reply !== null) socket.send(reply);
-    } catch {
-      // A structurally invalid request or a send on a socket that closed meanwhile: drop it, as the
-      // `ws` host does, rather than fail the Durable Object's event handler.
-    }
+    this.tryFeed(socket, client);
+    const reply = await replyToFrame(this.adapter, data, attachment.ctx);
+    if (reply !== null) connection.send(reply); // dropped where the socket closed meanwhile
   }
 
   /** Forward of the Durable Object's `webSocketClose`. */
@@ -177,23 +213,43 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
 
   /**
    * Push change events that did not come through this host's backend (e.g. a Pages Function wrote
-   * D1 and notified the Durable Object) to every connected socket that `options.visible` allows.
+   * D1 and notified the Durable Object) to every connected socket that `options.visible` allows. As with
+   * the feed, models the adapter doesn't expose aren't told of, and a reader doesn't get the fields the
+   * policy hides from it.
    */
   publish(events: readonly ChangeEvent[]): void {
     for (const socket of this.state.getWebSockets()) {
       const attachment = this.attachmentOf(socket);
       if (!attachment || this.refusal(attachment.schema)) continue; // a refused subscriber gets no events
+      const connection = this.clients.get(attachment.id)?.connection;
+      if (!connection) continue; // closed, though the runtime may still list it
       for (const event of events) {
-        if (this.options.visible && !this.options.visible(event, attachment.ctx)) continue;
-        if (!this.trySend(socket, eventFrame(event))) break;
+        const told = this.published(event, attachment.ctx);
+        if (told && !connection.event(eventFrame(told))) break;
       }
+    }
+  }
+
+  /** What `ctx` gets of a published event; nothing if one of the policy's rules throws, as in the feed. */
+  private published(event: ChangeEvent, ctx: Context): unknown {
+    try {
+      if (this.options.visible && !this.options.visible(event, ctx)) return null;
+    } catch (error) {
+      tell(this.adapter, error, CHANGES, ctx); // for one reader, whom the others needn't go without it for
+      return null;
+    }
+    try {
+      // An adapter of the application's own may not say; the library's own models are nobody's business.
+      return this.adapter.published ? this.adapter.published(event, ctx) : event.model.startsWith("_") ? null : event;
+    } catch {
+      return null;
     }
   }
 
   /** Drop every change-feed subscription (for tests and for a Durable Object being torn down). */
   dispose(): void {
-    for (const unsubscribe of this.feeds.values()) unsubscribe();
-    this.feeds.clear();
+    for (const { feed } of this.clients.values()) feed?.();
+    this.clients.clear();
   }
 
   /**
@@ -204,33 +260,66 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
     return this.adapter.admitSubscriber?.(schema) ?? null;
   }
 
+  /** `ensureFeed` where nobody asked for the feed: one socket whose feed fails must not cost the others theirs on a wake. */
+  private tryFeed(socket: S, client?: Client): void {
+    try {
+      this.ensureFeed(socket, client);
+    } catch (error) {
+      tell(this.adapter, error, CHANGES, this.attachmentOf(socket)?.ctx ?? SYSTEM_CONTEXT);
+    }
+  }
+
   /** Open the socket's feed if it has none; resolves whether it resumed the subscription `resume` names. */
-  private ensureFeed(socket: S, resume?: string): boolean {
+  private ensureFeed(socket: S, client?: Client, resume?: string): boolean {
     const attachment = this.attachmentOf(socket);
-    if (!attachment || this.feeds.has(attachment.id)) return false;
+    if (!attachment) return false;
+    client ??= this.clientOf(socket, attachment.id);
+    if (client.feed && !resume) return false;
+    if (this.clients.get(attachment.id) !== client) return false; // its frame waited until the socket was gone
     if (this.refusal(attachment.schema)) return false; // not admitted (yet): a `subscribe` frame may admit it
-    if (!this.adapter.subscribe) return false;
-    const { id } = attachment;
-    const subscription = this.adapter.subscribe(
-      (event: unknown, eventId?: string) => {
-        // A failed send means the socket is gone without a close event reaching us yet; stop feeding it.
-        if (!this.trySend(socket, eventFrame(event, eventId))) this.unsubscribe(id);
+    client.feed = replaceFeed(this.adapter, client.feed, client.deliver, attachment.ctx, resume);
+    return !!client.feed?.resumed;
+  }
+
+  private clientOf(socket: S, id: string): Client {
+    const known = this.clients.get(id);
+    if (known) return known;
+    const connection = new Connection(
+      {
+        write: (frame) => socket.send(frame),
+        unsent: () => socket.bufferedAmount,
+        end: () => this.safeClose(socket, 1008, "Too far behind.")
       },
-      attachment.ctx,
-      resume
+      this.options
     );
-    this.feeds.set(id, subscription);
-    return !!subscription.resumed;
+    const client: Client = {
+      connection,
+      feed: null,
+      deliver: (event, eventId) => {
+        if (connection.event(eventFrame(event, eventId))) return;
+        // A failed send means the socket is gone without a close event reaching us yet; stop feeding it.
+        client.feed?.();
+        client.feed = null;
+      }
+    };
+    connection.open((data) =>
+      this.serve(socket, client, data).catch((error) => {
+        tell(this.adapter, error, CHANGES, this.attachmentOf(socket)?.ctx ?? SYSTEM_CONTEXT);
+        connection.send(errorFrame(INTERNAL));
+      })
+    );
+    this.clients.set(id, client);
+    return client;
   }
 
   private drop(socket: S): void {
-    const attachment = this.attachmentOf(socket);
-    if (attachment) this.unsubscribe(attachment.id);
-  }
-
-  private unsubscribe(id: string): void {
-    this.feeds.get(id)?.();
-    this.feeds.delete(id);
+    const id = this.attachmentOf(socket)?.id;
+    const client = id === undefined ? undefined : this.clients.get(id);
+    if (!client) return;
+    this.clients.delete(id!);
+    client.feed?.();
+    client.feed = null;
+    client.connection.leave();
   }
 
   private attachmentOf(socket: S): Attachment | null {
@@ -243,15 +332,6 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
     const candidate = value as Partial<Attachment> | null | undefined;
     if (candidate?.host !== "object-repository" || typeof candidate.id !== "string" || !candidate.ctx) return null;
     return candidate as Attachment;
-  }
-
-  private trySend(socket: S, data: string): boolean {
-    try {
-      socket.send(data);
-      return true;
-    } catch {
-      return false;
-    }
   }
 
   private safeClose(socket: S, code: number, reason: string): void {

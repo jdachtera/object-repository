@@ -7,7 +7,9 @@ import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { decimal, text } from "./factories.js";
 import { eq, gt, lte, inList, between } from "../expressions/builders.js";
 import { inc, mul } from "../repository/patch.js";
-import { decimalKey, decimalKeyText, decimalOfKey } from "../core/decimal.js";
+import { decimalKey, decimalKeyOf, decimalKeyText, decimalOfKey, isDecimalKey, ownDecimalKey } from "../core/decimal.js";
+import { bigintKeyOf } from "../core/bigint.js";
+import { bigintComparand, decimalComparand } from "../repository/storedForm.js";
 import { field } from "../expressions/values.js";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import type { Backend } from "../core/Backend.js";
@@ -150,5 +152,41 @@ describe("decimal()", () => {
       overflow: true,
       after: [["a", "0.30"], ["d", "999999999999999999.99"], ["f", "5.00"], ["g", "3600.00"]]
     });
+  });
+});
+
+describe("a value no decimal can hold", () => {
+  const zeros = "0".repeat(60_000);
+  const hostile = [
+    "1e-20000",
+    "1e4000000",
+    `1.${zeros}1E+0`,
+    `1.${zeros}1`,
+    `${"0".repeat(60_000)}1e-1x`,
+    "9".repeat(400_000),
+    `${"9".repeat(400_000)}e0`,
+    `\u0000d02${"1".repeat(400_000)}`
+  ];
+
+  // The first takes two seconds where the zeros are looked for by a regular expression, and 1e-80000 half a minute.
+  it("is refused at once, however long it is", () => {
+    const from = performance.now();
+    for (const value of hostile) {
+      expect(() => decimalKeyOf(value, 20, 2)).toThrow(TypeError);
+      expect(() => bigintKeyOf(value)).toThrow(TypeError);
+      expect(ownDecimalKey(value)).toBeNull();
+      expect(isDecimalKey(value)).toBe(false);
+      decimalComparand({ type: "compare", property: "amount", comparator: "<", value }, 20, 2);
+      bigintComparand({ type: "compare", property: "amount", comparator: "<", value });
+    }
+    expect(performance.now() - from).toBeLessThan(1_000);
+  });
+
+  it("isn't one that zeros alone make long", () => {
+    const of = (value: string) => decimalKeyText(decimalKeyOf(value, 20, 2)!);
+    expect(
+      [`1.5${zeros}`, `${zeros}1.5`, `-${zeros}.00`, "15e-1", "1.500E+2", "0e6000", "-12.050"].map(of)
+    ).toEqual(["1.50", "1.50", "0.00", "1.50", "150.00", "0.00", "-12.05"]);
+    expect(() => of("913.")).toThrow(TypeError);
   });
 });

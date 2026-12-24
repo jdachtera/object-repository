@@ -7,9 +7,13 @@
 import { describe, it, expect } from "vitest";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { BackendSyncTarget, type BackendSyncTargetOptions } from "./BackendSyncTarget.js";
-import { SYSTEM_CONTEXT as ctx, type JsonObject } from "../core/types.js";
+import { SYSTEM_CONTEXT as ctx, type Context, type JsonObject } from "../core/types.js";
+import type { AccessPolicy } from "../backends/decorators/PolicyBackend.js";
+import { SyncTargetAdapter } from "../transport/SyncTargetAdapter.js";
+import { HybridLogicalClock } from "./hlc.js";
+import { standingChange } from "./merge.js";
 import type { Backend } from "../core/Backend.js";
-import type { SyncChange, SyncPullResult } from "../core/SyncTarget.js";
+import type { SyncChange, SyncPullResult, SyncPushResult } from "../core/SyncTarget.js";
 import pg from "pg";
 import { createPool } from "mysql2/promise";
 import { PostgresBackend } from "../backends/sql/PostgresBackend.js";
@@ -259,6 +263,90 @@ describe("sync hubs in several processes, on live servers", () => {
         const again = edits.find((edit) => edit.version === first.version)!;
         expect((await hubs[1]!.push([again], ctx)).acknowledged).toEqual(["n1"]);
         expect(await hubs[1]!.history("Note", "n1")).toHaveLength(13);
+      } finally {
+        await engine.end();
+      }
+    }, 60_000);
+
+    it(`under a policy no push undoes what another process has just stored [${name}]`, async (context) => {
+      const engine = await setup();
+      if (!engine) return context.skip();
+      try {
+        const [admin, mallory] = ["admin", "mallory"].map((id): Context => ({ identity: { id } })) as [Context, Context];
+        const policy: AccessPolicy = {
+          write: (_model, record, { identity }) => identity!.id === "admin" || (record.owner === identity!.id && record.locked !== "yes"),
+          hide: (_model, { identity }) => (identity!.id === "admin" ? null : ["suspended"])
+        };
+        const hubs = [0, 1, 2].map(() => new BackendSyncTarget(engine.open(), { changelogModel: "scale_changes" }));
+        const served = hubs.map((target) => new SyncTargetAdapter({ target, models: null, policy }));
+        const clock = new HybridLogicalClock("x");
+        for (const byField of [false, true]) {
+          const push = async (hub: number, who: Context, uuid: string, values: JsonObject): Promise<boolean> => {
+            const version = clock.now();
+            const fieldVersions = Object.fromEntries(Object.keys(values).map((field) => [field, version]));
+            const record = { uuid, owner: "mallory", ...values };
+            const pushed = { model: "Note", uuid, kind: "saved", version, record, ...(byField ? { fieldVersions } : {}) };
+            const answer = await served[hub]!.handle({ method: "push", params: { changes: [pushed] } as never }, who);
+            return answer.ok && (answer.result as SyncPushResult).acknowledged.length > 0;
+          };
+          for (let i = 0; i < 6; i++) {
+            const uuid = `${byField ? "f" : "w"}${i}`;
+            await push(0, admin, uuid, { owner: "mallory", locked: "no", suspended: "no" });
+            let done = false;
+            let taken = 0;
+            const loops = [1, 2, 1, 2].map(async (hub, n) => {
+              for (let round = 0; !done; round++) if (await push(hub, mallory, uuid, { title: `m${n}.${round}`, locked: "no" })) taken++;
+            });
+            // (On a busy machine it takes longer until the first is.)
+            do await new Promise((resolve) => setTimeout(resolve, 30));
+            while (!taken);
+            const closing = i % 2 ? { locked: "yes", suspended: "no" } : { locked: "no", suspended: "yes" };
+            const standing = async () => {
+              const { locked, suspended } = standingChange(await hubs[0]!.standing([{ model: "Note", uuid }], ctx))!.record!;
+              return { locked, suspended };
+            };
+            // (Again where a change stamped later was stored before it: field by field, that is the later word.)
+            for (let stands = false; !stands; ) {
+              const stored = await push(0, admin, uuid, { owner: "mallory", ...closing });
+              stands = stored && JSON.stringify(await standing()) === JSON.stringify(closing);
+            }
+            await new Promise((resolve) => setTimeout(resolve, 60));
+            done = true;
+            await Promise.all(loops);
+            expect(taken).toBeGreaterThan(0);
+            expect(await standing(), uuid).toEqual(closing);
+          }
+        }
+      } finally {
+        await engine.end();
+      }
+    }, 120_000);
+
+    it(`compare and set: a push another process beats to the record many times over is still merged in [${name}]`, async (context) => {
+      const engine = await setup();
+      if (!engine) return context.skip();
+      try {
+        const v = (n: number, node: string): string => `${String(n).padStart(15, "0")}:000000:${node}`;
+        const put = (value: string, version: string, base: string | null): SyncChange => ({ model: "Note", uuid: "n1", kind: "saved", record: { uuid: "n1", [value]: "1" }, version, base });
+        const options: BackendSyncTargetOptions = {
+          changelogModel: "scale_changes",
+          compareAndSet: true,
+          merge: ({ ours, theirs }) => ({ ...theirs.record, ...ours.record }) as JsonObject
+        };
+        const fast = new BackendSyncTarget(engine.open(), options);
+        // Whenever the slow hub is about to commit, the fast one has just stored another edit of the record.
+        let races = 0;
+        const slow = new BackendSyncTarget(engine.open(), {
+          ...options,
+          beforeCommit: async () => {
+            if (races < 12) await fast.push([put(`fast${++races}`, v(2, `f${races}`), v(1, "s"))], ctx);
+          }
+        });
+        await fast.push([put("first", v(1, "s"), null)], ctx);
+        const answer = await slow.push([put("slow", v(2, "slow"), v(1, "s"))], ctx);
+        expect([races, answer.merged?.length, answer.rejected]).toEqual([12, 1, undefined]);
+        const [last] = await fast.history("Note", "n1", { limit: 1 });
+        expect(Object.keys(last!.record!).filter((name) => /^(slow|fast)/.test(name))).toHaveLength(13); // none lost
       } finally {
         await engine.end();
       }
