@@ -335,6 +335,18 @@ describe("MongoBackend index builds and writes", () => {
     }
   });
 
+  it("builds a plain index beside the unique one that has just replaced another on its key", async (ctx) => {
+    if (!db) return ctx.skip();
+    await people(db, { index: true }).orm.ready();
+    const errors: unknown[] = [];
+    const orm = new RepositoryManager({ backend: new MongoBackend(mongo(db)), onProvisionError: (_model, error) => errors.push(error) });
+    const indexes = [{ name: "email", fields: ["email"], unique: true }, { name: "by_email", fields: ["email"] }];
+    orm.define({ name: "people", properties: { email: text(), city: text() }, indexes });
+    await orm.ready();
+    expect(errors).toEqual([]);
+    expect(await listed("people")).toEqual(["_id_", "by_email", "email!", "uuid_1!"]);
+  });
+
   it("doesn't take an older build's plain index for the unique one that Mongo has lost", async (ctx) => {
     if (!db) return ctx.skip();
     const store = db;

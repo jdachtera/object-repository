@@ -1283,15 +1283,19 @@ export class MongoBackend
           if (code !== 85 && code !== 86) throw error;
           const existing = await this.listIndexes(model);
           const found = existing.find((candidate) => candidate.name === index.name);
-          // Another process that starts beside this one has changed it since the refusal. It is there as declared by now, or
-          // on its way (`replaceIndex`): asked for again, for Mongo compares more than is looked at here (a collation).
-          if (found && !index.text && sameIndex([found], keys, options)) {
+          /** Asks for it once more, where what is there has changed since the refusal: whether it is built. */
+          const isBuiltNow = async (): Promise<boolean> => {
             try {
-              return await buildIndex(collection, keys, options);
+              await buildIndex(collection, keys, options);
+              return true;
             } catch (again) {
               if (errorCode(again) !== 85 && errorCode(again) !== 86) throw again;
+              return false;
             }
-          }
+          };
+          // Another process that starts beside this one has changed it. It is there as declared by now (asked, for Mongo
+          // compares more than is looked at here, a collation say), or on its way (`replaceIndex`).
+          if (found && !index.text && sameIndex([found], keys, options) && (await isBuiltNow())) return;
           const canReplace = index.unique && !index.text && !options.sparse && canList && typeof collection.dropIndex === "function";
           const isPlain = ({ name, unique }: ListedIndex) => name === index.name && !unique;
           if (!found && code === 86 && canReplace) return this.replaceIndex(model, keys, options, isPlain);
@@ -1332,6 +1336,8 @@ export class MongoBackend
             return;
           }
           if (!found) {
+            // What was in its way has gone: a plain index on its key that the model's own unique one has replaced, say.
+            if (canList && !index.text && (await isBuiltNow())) return;
             // A driver view that lists none, or a text index beside another: Mongo says which.
             if (index.unique || migrating) throw error;
             const other = index.text && existing.find(({ weights }) => weights);

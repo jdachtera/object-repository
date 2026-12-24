@@ -179,12 +179,14 @@ describe("MongoBackend: an index already there under another name or options isn
       const server = new FakeServer();
       server.exists = true;
       server.refuse = { uuid_1: key, city: plain };
+      server.indexes = [{ name: "city", key: { zip: 1 } }]; // what is in the way of the declared one
       const error = await new MongoBackend(server.db()).registerModel("users", INDEXES, FIELDS).catch((e: unknown) => e);
       expect(isProvisionWarning(error)).toBe(true);
       expect((error as Error).message).toContain('The index "city" on "users" can\'t be built as declared');
       expect((error as Error).message.includes("Remove the duplicates")).toBe(key === 11000);
       expect(server.asked).toHaveLength(4);
-      expect(server.names()).toEqual(["email_u", "handle_u"]);
+      expect(server.names()).toEqual(["city", "email_u", "handle_u"]);
+      expect(server.indexes[0]!.key).toEqual({ zip: 1 });
     }
   });
 

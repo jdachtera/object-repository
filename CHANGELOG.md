@@ -829,6 +829,9 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   can report one as built that it dropped while the collection was being created. The first index is now
   built alone, and after the builds each index is looked up and built again when missing (several
   instances may start on an empty database at once); one that stays missing fails provisioning.
+- Mongo: a changed `ttlSeconds` wasn't applied at a start that also built another index, so documents went on
+  expiring by the old one until the next start. Several instances that start at once while an index becomes
+  unique no longer fail some of those starts.
 - mysql2 3.27 refuses to fetch MySQL 8's RSA key over a connection without TLS. The test setup asks for
   it (`allowPublicKeyRetrieval`) on its local servers; docs/backends.md says what to do in production.
 - Mongo: `contains(field, null)` also matched documents without the field. It now takes only an
