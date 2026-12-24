@@ -80,8 +80,33 @@ export class RemovalConditionError extends ObjectRepositoryError {
 /** The `code` of a `RemovalConditionError`. */
 export const REMOVAL_CONDITION = "REMOVAL_CONDITION";
 
+/**
+ * A transaction refused at its commit, on a store that writes all of a transaction's changes there (every one but Postgres
+ * and MySQL): what a patch in it went by of the record `uuid` of `model` (its guard, the value it added to, that the record is
+ * there) has been changed by somebody else since. Nothing of the transaction was stored. Run again, it goes by what
+ * is there now: `orm.transaction(fn, { retries })` does that.
+ */
+export class TransactionConflictError extends ObjectRepositoryError {
+  constructor(
+    readonly model: string,
+    readonly uuid: string
+  ) {
+    super(
+      `The transaction was refused, and nothing of it is stored: the "${model}" record ${JSON.stringify(uuid)}, which it had patched by what it read, ` +
+        "was changed by another writer before the commit. Run the transaction again, or have that done: orm.transaction(fn, { retries: 5 }).",
+      TRANSACTION_CONFLICT
+    );
+    this.name = "TransactionConflictError";
+  }
+}
+
+/** The `code` of a `TransactionConflictError`. */
+export const TRANSACTION_CONFLICT = "TRANSACTION_CONFLICT";
+
 /** `VALIDATION_FAILED` and so on: see `isRefusal`. */
-const REFUSALS: ReadonlySet<string> = new Set(["VALIDATION_FAILED", "UNIQUE_CONSTRAINT", "FORBIDDEN", "SCAN_LIMIT", REMOVAL_CONDITION]);
+const REFUSALS: ReadonlySet<string> = new Set([
+  "VALIDATION_FAILED", "UNIQUE_CONSTRAINT", "FORBIDDEN", "SCAN_LIMIT", REMOVAL_CONDITION, TRANSACTION_CONFLICT
+]);
 
 /**
  * Whether a client is told of `error` in full: its input or its write refused, a rule it is under. What else the

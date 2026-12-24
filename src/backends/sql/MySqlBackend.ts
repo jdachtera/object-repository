@@ -14,7 +14,7 @@
 import { SqlBackend, type SqlBackendOptions, type SqlExecutor } from "./SqlBackend.ts";
 import { mysqlDialect } from "./dialect.ts";
 import { resilientExecutor, type ResilienceOptions } from "./resilience.ts";
-import { executorOf, SAVEPOINT, sharedTransactions } from "./sharedConnection.ts";
+import { executorOf, sharedTransactions, type Nested } from "./sharedConnection.ts";
 
 /** The slice of a `mysql2/promise` connection/pool this backend needs. */
 export interface MySqlConnection {
@@ -91,17 +91,19 @@ function sharedExecutor(connection: MySqlConnection): SqlExecutor {
     begin: () => connection.beginTransaction!(), // it would commit one that is open
     commit: () => connection.commit!(),
     rollback: () => connection.rollback!(),
-    join: async (known) => {
-      await run(`SAVEPOINT ${SAVEPOINT}`, []);
+    join: async (known, savepoint) => {
+      await run(`SAVEPOINT ${savepoint}`, []);
       if (known) return true;
       // Outside a transaction the savepoint is gone with its statement, and there is none to go back to.
-      return run(`ROLLBACK TO SAVEPOINT ${SAVEPOINT}`, []).then(
+      return run(`ROLLBACK TO SAVEPOINT ${savepoint}`, []).then(
         () => true,
         () => false
       );
     }
   });
-  return { run, transaction: (fn, options) => inTurn(() => fn({ run }), options) };
+  /** In a transaction, one inside it takes its turn among all that is joined to it on the connection. */
+  const inside = (nested: Nested): SqlExecutor => ({ run, savepoint: (fn) => nested((inner) => fn(inside(inner))) });
+  return { run, transaction: (fn, options) => inTurn((nested) => fn(inside(nested)), options) };
 }
 
 export class MySqlBackend extends SqlBackend {

@@ -54,7 +54,8 @@ export const isAsStored = (record: JsonObject): boolean => exact.has(record);
 /** Whether a save is of some fields only. */
 export const namesFields = (change: PersistedChange): boolean => change.dirty !== undefined && !change.insert;
 
-function withFields(record: JsonObject, from: JsonObject, fields: readonly string[]): JsonObject {
+/** `record` with these `fields` as `from` has them. */
+export function withFields(record: JsonObject, from: JsonObject, fields: readonly string[]): JsonObject {
   const next = { ...record };
   for (const field of fields) setField(next, field, from);
   return next;

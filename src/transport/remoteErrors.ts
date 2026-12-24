@@ -1,5 +1,7 @@
 import type { WireError } from "../core/Transport.ts";
-import { REMOVAL_CONDITION, RemoteError, RemovalConditionError, ScanLimitError, type ObjectRepositoryError } from "../core/errors.ts";
+import {
+  REMOVAL_CONDITION, RemoteError, RemovalConditionError, ScanLimitError, TRANSACTION_CONFLICT, TransactionConflictError, type ObjectRepositoryError
+} from "../core/errors.ts";
 import { ValidationError } from "../properties/schema.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
@@ -7,7 +9,8 @@ import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
 /**
  * The typed error a server's answer stands for, rebuilt on the client: a `ValidationError` (with its
  * issues) for `VALIDATION_FAILED`, a `UniqueConstraintError` (model and fields) for `UNIQUE_CONSTRAINT`,
- * a `PolicyError` for `FORBIDDEN`, a `ScanLimitError` for `SCAN_LIMIT`, and a `RemoteError` carrying the server's code for anything else.
+ * a `PolicyError` for `FORBIDDEN`, a `ScanLimitError` for `SCAN_LIMIT`, a `TransactionConflictError` (model and uuid) for
+ * `TRANSACTION_CONFLICT`, and a `RemoteError` carrying the server's code for anything else.
  * So the same `catch (e) { if (e instanceof UniqueConstraintError) … }` works in-process and remote.
  */
 export function remoteError(error: WireError | undefined, fallback: string): ObjectRepositoryError {
@@ -33,6 +36,8 @@ export function remoteError(error: WireError | undefined, fallback: string): Obj
       return Object.assign(new ScanLimitError(details.model, details.maxScan, ""), { message: error.message });
     case REMOVAL_CONDITION:
       return new RemovalConditionError(String(details.model), String(details.uuid));
+    case TRANSACTION_CONFLICT:
+      return new TransactionConflictError(String(details.model), String(details.uuid));
     case "FORBIDDEN":
       return new PolicyError(error.message);
     default:

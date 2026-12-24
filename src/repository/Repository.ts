@@ -26,6 +26,7 @@ import type { AnyProperty, InferModel, PropertyMap, Snapshot } from "../properti
 import { backOff, PatchContentionError, patchReturning } from "./returning.ts";
 import { uuidsNamed } from "../backends/util/scan.ts";
 import { unchanged, unchangedInside } from "../backends/util/unchanged.ts";
+import { withFields } from "../backends/util/ontoStored.ts";
 import { forgetFlush } from "../backends/util/keptFlush.ts";
 import { hasNode, namedPaths } from "../expressions/names.ts";
 import { ValidationError, isBuiltinSchema } from "../properties/schema.ts";
@@ -49,6 +50,7 @@ import { writes, type Batch, type InstanceHolder, type QueuedWrite, type Removal
 import { PendingWrites } from "./pendingWrites.ts";
 import { changesWhileHeld } from "./changesWhileHeld.ts";
 import { txContext, type ActiveTransaction } from "./txContext.ts";
+import type { HeldRecord, UnitOfWork } from "./unitOfWork.ts";
 
 /** The repositories with live queries on them that the change feed doesn't hold (`changesWhileHeld`), and perhaps nobody else. */
 const LISTENING = new Set<object>();
@@ -178,6 +180,16 @@ interface WriteTarget {
 /** Instances are plain objects at runtime; this is their internal, untyped view. */
 type Record_ = Record<string, unknown>;
 
+/** A row as a write-batching transaction sees it. */
+interface TransactionRow {
+  row: JsonObject;
+  /** As it was stored, but for what the transaction has written of it: the fields `own`. Neither where all of it is its own. */
+  stored?: JsonObject;
+  own?: ReadonlySet<string>;
+}
+
+const NOTHING: ReadonlySet<string> = new Set();
+
 /** The field names auto-managed by `timestamps: true`. */
 export const TIMESTAMP_FIELDS = { createdAt: "createdAt", updatedAt: "updatedAt" } as const;
 export type TimestampFields = { createdAt: string; updatedAt: string };
@@ -205,7 +217,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   readonly modelName: string;
   readonly properties: P;
 
-  private readonly backend: Backend;
+  /** The backend it was made on (`backend`). */
+  private readonly given: Backend;
   private readonly ctx: Context;
   private readonly resolve: RelationResolver;
   private readonly timestamps: TimestampFields | null;
@@ -225,6 +238,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private readonly liveListeners = new Set<{ notify: () => void; affects: (previous?: JsonObject, next?: JsonObject) => boolean }>();
   private readonly txState: TransactionState;
   private readonly scoped: boolean;
+  /** Of a transaction scope's repository: that transaction. */
+  private readonly active: ActiveTransaction | undefined;
   /**
    * `get()`/`list()` ask the store every time instead of serving the caches: other processes write to
    * it, and the change feed doesn't report their writes (see `RepositoryManagerOptions.readThrough`).
@@ -284,7 +299,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     timestamps: TimestampFields | null = null,
     softDelete: SoftDeleteConfig | null = null,
     generateId: () => string = generateUuid,
-    txGuard?: { state: TransactionState; scoped: boolean; pending?: PendingWrites },
+    txGuard?: { state: TransactionState; scoped: boolean; pending?: PendingWrites; active?: ActiveTransaction },
     windows: WindowState | null = null,
     readThrough = false,
     indexes: readonly IndexSpec[] = []
@@ -294,10 +309,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     this.readThrough = readThrough;
     this.modelName = modelName;
     this.properties = properties;
-    this.backend = backend;
+    this.given = backend;
     this.ctx = ctx;
     this.txState = txGuard?.state ?? { mode: "none" };
     this.scoped = txGuard?.scoped ?? false;
+    this.active = txGuard?.active;
     this.pending = txGuard?.pending ?? new PendingWrites(backend);
     this.holder = {
       model: modelName,
@@ -391,6 +407,14 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     };
     this.isOfCommand = this.pending.command !== undefined;
     this.unsubscribe = this.isOfCommand ? changesWhileHeld(backend, this.heard, ctx) : backend.changes(this.heard, ctx);
+  }
+
+  /**
+   * Where it reads and writes. A transaction scope's repository that is used in a transaction inside that one is part of the inner
+   * one, as the outer repositories are of the transaction their caller runs in (`joined`): it reads and writes on its backend.
+   */
+  private get backend(): Backend {
+    return this.nested()?.backend ?? this.given;
   }
 
   /**
@@ -928,7 +952,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     this.assertNotMigrating("restore()");
     const { field } = this.softDelete;
     (row as Record_)[field] = null;
-    await this.saveNow(row as Record_, new Set([field]));
+    await this.inTurn(() => this.saveNow(row as Record_, new Set([field])));
     return row as InferModel<P>;
   }
 
@@ -947,7 +971,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     this.assertInsertOnly();
     const instance = this.buildInstance(data as Record_); // now: the caller may go on with the object it gave
     // Queued only once the flushes before it are done: two creates of one uuid at once each have their own outcome.
-    const { result } = await this.flushOwn(() => this.enqueueSave(instance, options?.onConflict ?? "fail"));
+    const { result } = await this.inTurn(() => this.flushOwn(() => this.enqueueSave(instance, options?.onConflict ?? "fail")));
     return { inserted: this.carried(result, instance as InferModel<P>), instance: instance as InferModel<P> };
   }
 
@@ -992,7 +1016,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   persist(): Promise<this> {
     const isHooks = this.writeTarget().pending.store.queueing !== undefined;
-    const call = this.persistQueued();
+    const call = this.inTurn(() => this.persistQueued());
     // A hook can't wait for it, and may leave it at that: what refuses the write it runs for mustn't end the process then.
     if (isHooks) call.catch(() => {});
     return call;
@@ -1026,7 +1050,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * the caller is in.
    */
   persistWith(queue: () => void): Promise<PersistResult> {
-    const target: WriteTarget = { backend: this.backend, pending: this.pending };
+    const target: WriteTarget = { backend: this.given, pending: this.pending };
     let batch = target.pending.claim(target.backend);
     return target.pending.exclusive(async () => {
       if (batch.carried.length) await batch.ready();
@@ -1197,7 +1221,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // inside the transaction is held to it; elsewhere, everything is while any transaction is open.
     const mode = txContext.available ? (txContext.current(this.txState)?.mode ?? "none") : this.txState.mode;
     // Inside a write-batching transaction the write is read-then-write into its unit (`batching()`).
-    if (mode === "batching" && this.batching()) return;
+    if (this.batching()) return;
     if (mode === "batching") {
       throw new Error(
         `${op} cannot run inside a transaction on a non-transactional backend in a runtime without AsyncLocalStorage — the transaction's own calls can't be told from a concurrent caller's, so its write would commit immediately. Use save()/remove() inside the transaction, or run on a backend with interactive transactions (Postgres/MySQL).`
@@ -1258,7 +1282,15 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     this.assertImmediateWriteAllowed("patch()");
     const named = uuidOf(uuid);
     if (named === undefined) return null; // no such record
-    uuid = named;
+    const given = spec && { ...spec }; // now: the caller may go on with the object it gave
+    return this.inTurn(() => this.patchNow(named, given, options));
+  }
+
+  private async patchNow(
+    uuid: Uuid,
+    spec: PatchSpecFor<InferModel<P>>,
+    options?: { where?: Expression; returning?: boolean }
+  ): Promise<InferModel<P> | { before: Snapshot<P>; after: Snapshot<P> } | null> {
     // Which windows are open decides the fields written — and a model declaring one is registered only
     // once that's known.
     if (this.mirrors.size > 0) await this.windows?.ready;
@@ -1271,7 +1303,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const where = options?.where ? and(eq("uuid", uuid), options.where) : eq("uuid", uuid);
       const pre = await this.preprocessWhere(where.serialize());
       const [row] = await this.patchInTransaction(substituteNode(pre.node, this.mirrors), ops);
-      return row ? ((await this.instancesOf([row]))[0] as InferModel<P>) : null;
+      return row ? ((await this.instancesOf([row.after]))[0] as InferModel<P>) : null;
     }
     const seen = this.baselinesOf([uuid]);
     if (!(await this.writePatch(uuid, ops, options?.where))) return null;
@@ -1304,9 +1336,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const node = substituteNode(pre.node, this.mirrors);
     let result: { before: JsonObject; after: JsonObject } | null;
     if (this.batching()) {
-      const [before] = await this.rowsInTransaction({ model: this.modelName, where: node, order: [], paging: { start: 0, end: 1 } });
-      const [after] = before ? await this.patchInTransaction(eq("uuid", uuid).serialize(), ops) : [];
-      result = before && after ? { before, after } : null;
+      result = (await this.patchInTransaction(node, ops, true))[0] ?? null;
     } else {
       const seen = this.baselinesOf([uuid]);
       result = isRewriting(this.backend)
@@ -1734,6 +1764,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   async removeWhere(filter: Expression, options?: { hard?: boolean }): Promise<number> {
     this.assertImmediateWriteAllowed("removeWhere()");
+    return this.inTurn(() => this.removeNow(filter, options));
+  }
+
+  private async removeNow(filter: Expression, options?: { hard?: boolean }): Promise<number> {
     await this.queuedFirst();
     if (this.softDelete && !options?.hard) {
       const live = and(filter, isNull(this.softDelete.field));
@@ -1818,6 +1852,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   async patchWhere(filter: Expression, spec: PatchSpecFor<InferModel<P>>): Promise<number> {
     this.assertImmediateWriteAllowed("patchWhere()");
+    const given = spec && { ...spec }; // now: the caller may go on with the object it gave
+    return this.inTurn(() => this.patchWhereNow(filter, given));
+  }
+
+  private async patchWhereNow(filter: Expression, spec: PatchSpecFor<InferModel<P>>): Promise<number> {
     if (this.mirrors.size > 0) await this.windows?.ready;
     const matching = filter.serialize();
     const named = uuidsNamed(matching);
@@ -1887,6 +1926,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     this.assertImmediateWriteAllowed("upsert()");
     const set: Partial<InferModel<P>> = { ...data.set! }; // now: the caller may go on with the objects it gave
     const setOnInsert: Partial<InferModel<P>> = { ...data.setOnInsert! };
+    return this.inTurn(() => this.upsertNow(match, set, setOnInsert));
+  }
+
+  private async upsertNow(match: Expression, set: Partial<InferModel<P>>, setOnInsert: Partial<InferModel<P>>): Promise<InferModel<P>> {
     await this.queuedFirst();
     const pre = await this.preprocessWhere(match.serialize());
     pre.node = substituteNode(pre.node, this.mirrors);
@@ -1895,12 +1938,19 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const insertData = { ...this.upsertSeed(match.serialize()), ...(setOnInsert as Record_), ...(set as Record_) };
     /** What a record that is there takes: not an edit made on its instance and not saved yet. */
     const given = new Set(Object.keys(set));
-    if (this.batching()) {
-      const [row] = await this.rowsInTransaction(plan);
+    const unit = this.batching();
+    if (unit) {
+      const row = await this.readInTransaction(plan, ([found]) => {
+        if (found) this.relyOn(unit, found, fieldsGoneBy(pre.node, []));
+        return found?.row;
+      });
       if (!row) await this.refuseTaken(insertData.uuid, plan, (stored) => this.rowsInTransaction(stored));
       const instance = row ? (await this.instancesOf([row]))[0]! : this.createInstance(insertData as Partial<InferModel<P>>);
       if (row) this.applyFields(instance as Record_, set);
-      this.atOnce(() => this.enqueueSave(instance as Record_, undefined, row && given));
+      // Under a uuid it was given, it inserts because there is no such record: nor may there be one by the commit.
+      const isNew = !row && typeof insertData.uuid === "string" && !unit.heldRows(this.modelName).has(insertData.uuid);
+      this.atOnce(() => this.enqueueSave(instance as Record_, isNew ? "fail" : undefined, row && given));
+      if (isNew) unit.rely({ model: this.modelName, uuid: insertData.uuid as Uuid, ctx: this.ctx, stored: undefined, fields: [], same: sameValue });
       this.cache.invalidateResults();
       return instance as InferModel<P>;
     }
@@ -3669,10 +3719,35 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   /**
    * The transaction of this repository's manager that the calling code runs inside, if this is one of
    * the manager's own (outer) repositories. Its writes join that transaction: committed with it, or
-   * dropped when it rolls back. A transaction scope's repositories already write into theirs.
+   * dropped when it rolls back. A transaction scope's repositories already write into theirs, or into one inside it.
    */
   private joined(): ActiveTransaction | undefined {
-    return this.scoped ? undefined : txContext.current(this.txState);
+    return this.active ? this.nested() : txContext.current(this.txState);
+  }
+
+  /** Of a transaction scope's repository: the transaction inside that one which the calling code runs in, if any. */
+  private nested(): ActiveTransaction | undefined {
+    if (!this.active) return undefined;
+    const inner = txContext.innermost(this.active);
+    // What is read on the database's connection while one inside it runs is as that has left it: if that is taken back, nothing
+    // of it is to be left here.
+    const running = inner === this.active ? inner.child : inner;
+    if (running?.mode === "interactive" && !running.closed && !running.pending.guests.has(this.holder)) {
+      running.pending.guests.add(this.holder);
+      running.pending.onDrop(this.cache.keep());
+    }
+    return inner === this.active ? undefined : inner;
+  }
+
+  /** The transaction of the manager that a call made now is part of, if any. */
+  private transaction(): ActiveTransaction | undefined {
+    return this.active ? txContext.innermost(this.active) : txContext.current(this.txState);
+  }
+
+  /** Run a write that is made at once in its turn: see `Turns`. */
+  private inTurn<T>(write: () => Promise<T>): Promise<T> {
+    const turns = this.transaction()?.turns;
+    return turns ? turns.write(write) : write();
   }
 
   /**
@@ -3819,34 +3894,62 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   /**
-   * The held writes of the write-batching transaction this call runs in, or `undefined` outside one. There
+   * What the write-batching transaction this call runs in holds, or `undefined` outside one. There
    * `create`, `patch`, `patchWhere`, `upsert` and `removeWhere` read the records — the transaction's own
-   * uncommitted writes over the store's (`rowsInTransaction`) — compute the result, and queue it into the
-   * transaction, which commits it with the rest or drops it: atomic with the transaction, though a
-   * concurrent writer outside it can still change a record between the read and the commit.
+   * uncommitted writes over the store's (`readInTransaction`) — compute the result, and queue it into the
+   * transaction, which commits it with the rest or drops it. What another writer changes between the read and the
+   * commit is found out there: for what the patches went by of it, the unit keeps (`UnitOfWork.rely`).
    */
-  private batching(): ((model: string) => Map<string, JsonObject | null>) | undefined {
-    if (!txContext.available) return undefined;
-    const active = txContext.current(this.txState);
-    return active?.mode === "batching" ? active.heldRows : undefined;
+  private batching(): UnitOfWork | undefined {
+    return this.transaction()?.unit;
   }
 
   /** In a write-batching transaction (`batching`): queue writes that are its own from now on, not from the next `persist()`. */
   private atOnce(queue: () => void): void {
-    txContext.current(this.txState)!.atOnce!(queue);
+    this.batching()!.atOnce(queue);
   }
 
-  /** The stored rows `plan` matches, as the transaction sees them: its held writes over the store's. */
-  private async rowsInTransaction(plan: QueryPlan): Promise<JsonObject[]> {
-    const rows = await this.backend.query({ ...plan, paging: { start: 0 } }, this.ctx);
-    const held = this.batching()?.(this.modelName);
-    let matched = rows;
-    if (held && held.size > 0) {
-      const where = parse(plan.where);
-      matched = rows.filter((row) => !held.has(String(row.uuid)));
-      for (const record of held.values()) if (record && where.match(record)) matched.push(copyStored(record));
+  /**
+   * Have `use` take the stored rows `plan` matches as the write-batching transaction sees them: its held writes over the store's.
+   * In the turn in which they are put together, for in the next one another call of the transaction may have written one.
+   */
+  private async readInTransaction<T>(plan: QueryPlan, use: (rows: TransactionRow[]) => T): Promise<T> {
+    const unit = this.batching()!;
+    const { backend } = this;
+    const found = await backend.query({ ...plan, paging: { start: 0 } }, this.ctx);
+    const read = new Map<string, JsonObject | undefined>(found.map((row) => [String(row.uuid), row]));
+    const uuids = uuidsNamed(plan.where);
+    const named = uuids && new Set(uuids);
+    let held: Map<string, HeldRecord | null>;
+    for (;;) {
+      held = unit.heldRows(this.modelName);
+      // Of a record it has written some fields of the others are as they are stored, which an instance saved in it needn't show.
+      const isUnread = ([uuid, write]: [string, HeldRecord | null]) =>
+        write?.dirty && !read.has(uuid) && (!named || named.has(uuid)) && !unit.readAs(this.modelName, uuid);
+      const unread = [...held].filter(isUnread).map(([uuid]) => uuid);
+      if (!unread.length) break;
+      for (const uuid of unread) read.set(uuid, undefined);
+      for (let at = 0; at < unread.length; at += RELOAD_CHUNK) {
+        const those: ExpressionNode = { type: "in", property: "uuid", values: unread.slice(at, at + RELOAD_CHUNK) };
+        const rows = await backend.query({ model: this.modelName, where: those, order: [], paging: { start: 0 } }, this.ctx);
+        for (const row of rows) read.set(String(row.uuid), row);
+      }
     }
-    return plan.paging.end !== undefined ? matched.slice(0, plan.paging.end) : matched;
+    const rows: TransactionRow[] = [];
+    for (const row of found) if (!held.has(String(row.uuid))) rows.push({ row: copyStored(row), stored: row, own: NOTHING });
+    const where = held.size ? parse(plan.where) : undefined;
+    for (const [uuid, write] of held) {
+      if (!write || (named && !named.has(uuid))) continue;
+      const stored = write.dirty && (unit.readAs(this.modelName, uuid) ?? read.get(uuid));
+      const row = stored ? withFields(stored, write.record, write.dirty!) : write.record;
+      if (where!.match(row)) rows.push({ row: copyStored(row), stored, own: stored && new Set(write.dirty) });
+    }
+    return use(plan.paging.end !== undefined ? rows.slice(0, plan.paging.end) : rows);
+  }
+
+  /** The stored rows `plan` matches, as the transaction sees them (`readInTransaction`). */
+  private rowsInTransaction(plan: QueryPlan): Promise<JsonObject[]> {
+    return this.readInTransaction(plan, (rows) => rows.map(({ row }) => row));
   }
 
   /**
@@ -3854,7 +3957,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * from what was there before would put a field that is patched in it back, once it is saved.
    */
   private asWritten(rows: JsonObject[]): JsonObject[] {
-    const held = this.batching()?.(this.modelName);
+    const unit = this.batching();
+    const held = unit?.heldRows(this.modelName);
     if (!held?.size) return rows;
     const { pending } = this.writeTarget();
     return rows.map((row) => {
@@ -3863,36 +3967,100 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (!own) return row;
       this.keepBaseline(uuid, pending);
       pending.add(this.holder, uuid); // dropped from the identity map if the transaction rolls back
-      return copyStored(own);
+      return copyStored(own.dirty ? withFields(unit!.readAs(this.modelName, uuid) ?? row, own.record, own.dirty) : own.record);
     });
   }
 
   /**
    * Inside a write-batching transaction: patch the rows `where` matches (as it sees them), each computed
-   * and checked before any is queued, and queue them into it. Resolves the patched rows.
+   * and checked before any is queued, and queue them into it. Resolves the rows before and after. It goes by the fields that the
+   * filter and the ops read, by `everything` where the caller is given the records: the commit holds the stored ones to that.
    */
-  private async patchInTransaction(where: ExpressionNode, ops: Record<string, PatchOp>): Promise<JsonObject[]> {
-    const rows = await this.rowsInTransaction({ model: this.modelName, where, order: [], paging: { start: 0 } });
+  private patchInTransaction(where: ExpressionNode, ops: Record<string, PatchOp>, everything = false): Promise<Array<{ before: JsonObject; after: JsonObject }>> {
     const target = this.writeTarget();
+    const unit = this.batching()!;
     const dirty = dirtyHint(this.patchedFields(ops));
-    const before = rows.map(copyStored);
-    for (const row of rows) this.patchRow(row, ops);
-    for (const [i, row] of rows.entries()) {
-      const uuid = String(row.uuid);
-      const was = this.keepBaseline(uuid, target.pending);
-      // Dropped from the identity map if the transaction rolls back.
-      target.pending.add(this.holder, uuid, { record: copyStored(row), dirty, baseline: was });
-      this.atOnce(() => target.backend.save(this.modelName, row, this.ctx, dirty));
-      // The record's one instance takes the patched values, keeping edits made here and not yet saved.
+    const goneBy = everything ? undefined : fieldsGoneBy(where, this.computedFrom(ops));
+    return this.readInTransaction({ model: this.modelName, where, order: [], paging: { start: 0 } }, (rows) => {
+      const patched = rows.map(({ row }) => ({ before: copyStored(row), after: this.patchRow(row, ops) }));
+      for (const [i, { before, after }] of patched.entries()) {
+        const uuid = String(after.uuid);
+        this.relyOn(unit, rows[i]!, goneBy);
+        const was = this.keepBaseline(uuid, target.pending);
+        // Dropped from the identity map if the transaction rolls back.
+        target.pending.add(this.holder, uuid, { record: copyStored(after), dirty, baseline: was });
+        unit.atOnce(() => target.backend.save(this.modelName, after, this.ctx, dirty));
+        // The record's one instance takes the patched values, keeping edits made here and not yet saved.
+        const instance = this.cache.getInstance(uuid) as Record_ | undefined;
+        if (!instance) continue;
+        // (By way of what the transaction held before: of a field saved in it, the baseline would say that it is such an edit.)
+        if (was) this.adoptCommitted(instance, was, before);
+        this.adoptCommitted(instance, before, after);
+        this.cache.setBaseline(uuid, after);
+      }
+      this.cache.invalidateResults();
+      return patched;
+    });
+  }
+
+  /** What the transaction does with a row it has read goes by these `fields` of it (all of them where it isn't said), as far as they are the store's. */
+  private relyOn(unit: UnitOfWork, { row, stored, own }: TransactionRow, fields: ReadonlySet<string> | undefined): void {
+    if (!stored || !own) return; // the transaction's own, as it is
+    unit.rely({
+      model: this.modelName,
+      uuid: String(row.uuid),
+      ctx: this.ctx,
+      stored,
+      fields: fields ? [...fields].filter((name) => !own.has(name)) : [],
+      allBut: fields ? undefined : own,
+      same: (field, a, b) => this.sameValueStored(field, a, b)
+    });
+  }
+
+  /** The top-level fields whose stored values `ops` compute from. (What a portable index keeps is computed from what they write.) */
+  private computedFrom(ops: Record<string, PatchOp>): string[] {
+    return Object.entries(ops).flatMap(([name, op]) => {
+      const head = this.embeddedHead(name);
+      const named = op.kind === "setExpr" ? namedPaths(op.value) : op.kind === "set" || op.kind === "unset" ? [] : [name];
+      return head ? [head, ...named] : named;
+    });
+  }
+
+  /**
+   * Whether a field holds the same in two stored records, in whatever form: an amount or a date stored before its field was
+   * declared may be written anew in the field's own, and the keys of a JSON value in another order.
+   */
+  private sameValueStored(name: string, a: JsonValue | undefined, b: JsonValue | undefined): boolean {
+    if (this.sameStored(name, a, b)) return true;
+    const property = this.properties[name] as AnyProperty | undefined;
+    if (property?.kind === "relationToMany") return this.sameStored(name, a ?? [], b ?? []);
+    const inOrder = (value: JsonValue | undefined): JsonValue => {
+      if (value === undefined || value === null) return null;
+      const saved = property?.kind === "scalar" ? asSaved(property, value) : value;
+      return sorted(property?.kind === "scalar" && property.type === "json" && typeof saved === "string" ? parsed(saved) : saved);
+    };
+    return sameValue(inOrder(a), inOrder(b));
+  }
+
+  /**
+   * A transaction inside this scope's has finished, and these records of the model are as it has written them: what is held of
+   * them here follows, as after a write of this repository's own.
+   */
+  takeOver(written: ReadonlyMap<Uuid, HeldRecord | null>): void {
+    for (const [uuid, write] of written) {
+      const was = this.cache.getBaseline(uuid);
       const instance = this.cache.getInstance(uuid) as Record_ | undefined;
-      if (!instance) continue;
-      // (By way of what the transaction held before: of a field saved in it, the baseline would say that it is such an edit.)
-      if (was) this.adoptCommitted(instance, was, before[i]!);
-      this.adoptCommitted(instance, before[i]!, row);
-      this.cache.setBaseline(uuid, row);
+      if (!write) {
+        this.cache.deleteInstance(uuid);
+        this.cache.deleteBaseline(uuid);
+      } else if (was) {
+        const now = write.dirty ? withFields(was, write.record, write.dirty) : write.record;
+        if (instance) this.adoptCommitted(instance, was, now);
+        this.cache.setBaseline(uuid, now);
+        if (this.softDelete && now[this.softDelete.field] != null) this.cache.deleteInstance(uuid);
+      } else if (instance) this.cache.deleteInstance(uuid);
     }
     this.cache.invalidateResults();
-    return rows;
   }
 
   /** `create()` inside a write-batching transaction: refused or skipped if the uuid is taken as it sees it. */
@@ -3934,7 +4102,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /** Where a write queued now goes, and the tracker that records the instance it carries. */
   private writeTarget(): WriteTarget {
-    return this.joined() ?? { backend: this.backend, pending: this.pending };
+    return this.joined() ?? { backend: this.given, pending: this.pending };
   }
 
   /**
@@ -4073,6 +4241,31 @@ function resultMatcher(where: ExpressionNode): Expression | null {
     return parse(where);
   } catch {
     return null;
+  }
+}
+
+/**
+ * The top-level fields that a write goes by which is made where `where` matches, and computes from the fields `read`. (A path may
+ * be the name of a field, too.) `undefined`: that can't be told, and it may be any.
+ */
+function fieldsGoneBy(where: ExpressionNode, read: readonly string[]): ReadonlySet<string> | undefined {
+  if (hasNode(where, "related") || hasNode(where, "outer") || hasNode(where, "relatedAggregate")) return undefined;
+  return new Set([...namedPaths(where), ...read].flatMap((path) => [path, path.split(".")[0]!]));
+}
+
+/** A JSON value with the keys of its objects in one order. */
+function sorted(value: JsonValue): JsonValue {
+  if (Array.isArray(value)) return value.map(sorted);
+  if (!isRecord(value)) return value;
+  return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sorted(value[key]!)]));
+}
+
+/** The value that a JSON text says; the text where it is none. */
+function parsed(text: string): JsonValue {
+  try {
+    return JSON.parse(text) as JsonValue;
+  } catch {
+    return text;
   }
 }
 

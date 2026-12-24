@@ -18,7 +18,7 @@
 import { SqlBackend, type SqlBackendOptions, type SqlExecutor } from "./SqlBackend.ts";
 import { postgresDialect } from "./dialect.ts";
 import { resilientExecutor, type ResilienceOptions } from "./resilience.ts";
-import { executorOf, SAVEPOINT, sharedTransactions } from "./sharedConnection.ts";
+import { executorOf, inSavepoint, sharedTransactions, type Nested } from "./sharedConnection.ts";
 
 /** The slice of a `pg` client/pool this backend needs (a `Pool` also exposes `connect`). */
 export interface PgClient {
@@ -84,10 +84,11 @@ class Searches {
   }
 }
 
-/** What runs statements in the transaction that is open on the connection. */
-const inTransaction = (query: Query, searches: Searches): SqlExecutor => ({
+/** What runs statements in the transaction that is open on the connection. `savepoint`: how one inside it is run. */
+const inTransaction = (query: Query, searches: Searches, savepoint?: SqlExecutor["savepoint"]): SqlExecutor => ({
   run: async (sql, params) => (await query(sql, params)).rows,
-  runWith: (settings, sql, params) => searches.run(async () => readInTransaction(query, await set(query, settings), sql, params))
+  runWith: (settings, sql, params) => searches.run(async () => readInTransaction(query, await set(query, settings), sql, params)),
+  savepoint: savepoint ?? ((fn, name) => inSavepoint((sql) => query(sql, []), name, () => fn(inTransaction(query, searches)), () => searches.done()))
 });
 
 /** A read under settings in a transaction of its own. */
@@ -156,13 +157,15 @@ function sharedExecutor(client: PgClient): SqlExecutor {
     begin: () => query("BEGIN", []),
     commit: () => query("COMMIT", []),
     rollback: () => query("ROLLBACK", []),
-    join: async (known) => {
+    join: async (known, savepoint) => {
       await searches.done(); // one may be in a transaction of its own
       if (!known && !(await isOpen())) return false;
-      await query(`SAVEPOINT ${SAVEPOINT}`, []);
+      await query(`SAVEPOINT ${savepoint}`, []);
       return true;
     }
   });
+  /** In a transaction, one inside it takes its turn among all that is joined to it on the connection. */
+  const inside = (nested: Nested): SqlExecutor => inTransaction(query, searches, (fn) => nested((inner) => fn(inside(inner))));
 
   /** A search, in the transaction that is open on the connection, or else in one of its own. */
   const readShared = async (settings: Settings, sql: string, params: unknown[]) => {
@@ -177,7 +180,7 @@ function sharedExecutor(client: PgClient): SqlExecutor {
     transaction: async (fn, options) => {
       open++;
       try {
-        return await inTurn(() => fn(inTransaction(query, searches)), options);
+        return await inTurn((nested) => fn(inside(nested)), options);
       } finally {
         open--;
       }

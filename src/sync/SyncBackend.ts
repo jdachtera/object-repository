@@ -3,6 +3,7 @@ import type {
   Backend,
   ChangeEvent,
   ChangeListener,
+  CheckingBackend,
   CountingBackend,
   FieldSpec,
   IndexSpec,
@@ -18,7 +19,7 @@ import type {
   VectorSearchingBackend,
   WindowingBackend
 } from "../core/Backend.ts";
-import { isAggregating, isCounting, isReservedModel, isSchemaAware, isTextSearching, isVectorSearching, isWindowing } from "../core/Backend.ts";
+import { isAggregating, isChecking, isCounting, isReservedModel, isSchemaAware, isTextSearching, isVectorSearching, isWindowing } from "../core/Backend.ts";
 import type { MigrationOp, StoredType } from "../migrations/types.ts";
 import { coerce } from "../migrations/coerce.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../core/types.ts";
@@ -158,11 +159,25 @@ interface Write {
   received?: Set<string>;
 }
 
+/** A look at the record as it is when the writes beside it are stored (`CheckingBackend`). */
+interface Look {
+  kind: "check";
+  model: string;
+  record: JsonObject;
+  ctx: Context;
+  check: (stored: JsonObject | undefined) => void;
+}
+
+const isLook = (waiting: Write | Look): waiting is Look => waiting.kind === "check";
+
 /** The outbox entries of each record. */
 type Unsent = Map<string, readonly OutboxEntry[]>;
 
 /** Local records by key, kept in step with what is queued. */
 type Rows = Map<string, JsonObject>;
+
+/** A record of the local store as a reader is shown it: one that is removed isn't there. */
+const shown = (row: JsonObject | undefined): JsonObject | undefined => (isTombstone(row) ? undefined : row);
 
 /** Whether `version` is one of a client's own changes still in its outbox. */
 const isOwn = (entries: readonly OutboxEntry[] | undefined, version: string | undefined): boolean =>
@@ -350,6 +365,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   readonly vectorSearch?: VectorSearchingBackend["vectorSearch"];
   /** Of an access policy the local store is under. */
   readonly hiddenFields?: FieldHiding["hiddenFields"];
+  /** Set where the local store has it: a record is looked at here in the step that stores the writes, and once more by that store. */
+  readonly queueCheck?: CheckingBackend["queueCheck"];
   private readonly local: Backend;
   private readonly remote: SyncTarget;
   private readonly onRejected: SyncBackendOptions["onRejected"];
@@ -367,8 +384,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   /** The models records of which may be here. */
   private readonly models = new Set<string>();
 
-  /** The writes since the last `persist`. */
-  private waiting: Write[] = [];
+  /** The writes since the last `persist`, and what is to be looked at with them. */
+  private waiting: Array<Write | Look> = [];
   /**
    * The writes not in the store yet, by record: those waiting, and those of a `persist` under way. A pull or
    * a push's answer so knows of an edit before the store can show it.
@@ -482,6 +499,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       this.textMatchesAny = local.textMatchesAny;
     }
     passOn(this, local, ["hiddenFields"]);
+    if (isChecking(local)) this.queueCheck = (model, uuid, check, ctx) => void this.waiting.push({ kind: "check", model, record: { uuid }, ctx, check });
     if (isVectorSearching(local)) this.vectorSearch = (plan, search, ctx) => local.vectorSearch(this.excludeTombstones(plan), search, ctx);
     const own = [OUTBOX_MODEL, STATE_MODEL, ...(this.based ? [BASE_MODEL] : [])];
     if (isSchemaAware(local)) for (const model of own) local.registerModel(model, []);
@@ -618,8 +636,9 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   }
 
   /** These writes are in the store, or dropped. */
-  private settle(writes: readonly Write[]): void {
+  private settle(writes: ReadonlyArray<Write | Look>): void {
     for (const write of writes) {
+      if (isLook(write)) continue;
       const key = keyOf(write.model, String(write.record.uuid));
       const others = this.unsettled.get(key);
       others?.delete(write);
@@ -649,9 +668,9 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   }
 
   restorePending(taken: PendingQueue): void {
-    const writes = taken as unknown as Write[];
+    const writes = taken as unknown as Array<Write | Look>;
     this.waiting = [...writes, ...this.waiting];
-    for (const write of writes) this.unsettle(write); // (settled, where the local store couldn't begin a flush of it)
+    for (const write of writes) if (!isLook(write)) this.unsettle(write); // (settled, where the local store couldn't begin a flush of it)
   }
 
   /** Run `step` once every step before it is done: nothing else changes the local store between its reads and its writes. */
@@ -664,9 +683,9 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   /**
    * Store what `queue` puts and drops (`put`, `drop`) in one flush, begun in the same turn, so that no flush but this
    * carries any of it. If `queue` throws, or the flush fails, none of it is stored. The exception is what came from
-   * the server and doesn't fit a unique index here: that is put aside, and the rest stored without it. (`alone`: see `flush`.)
+   * the server and doesn't fit a unique index here: that is put aside, and the rest stored without it. (`alone`, `looks`: see `flush`.)
    */
-  private async write(queue: () => void, ctx: Context, alone: Batch | null = new Batch()): Promise<PersistResult> {
+  private async write(queue: () => void, ctx: Context, alone: Batch | null = new Batch(), looks: readonly Look[] = []): Promise<PersistResult> {
     this.queue = [];
     queue();
     const queued = this.queue;
@@ -674,7 +693,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     const last = new Map(queued.filter((write) => write.theirs).map((write) => [keyOf(write.model, String(write.record.uuid)), write]));
     const writes = queued.filter((write) => !write.theirs || last.get(keyOf(write.model, String(write.record.uuid))) === write);
     try {
-      const result = await this.flush([...writes, ...this.asideRows()], ctx, alone);
+      const result = await this.flush([...writes, ...this.asideRows()], ctx, alone, looks);
       this.asideChanged.clear();
       for (const write of queued) write.stored?.();
       return result;
@@ -817,10 +836,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
    * Store these in the local store, begun in this turn: by themselves, where they are the sync's own. What the application
    * persists takes along what it has queued there itself (`alone` is null then: see `passOn` in storeQueue.ts).
    * (Where that can't be opened, what it keeps for its next flush would be of a step that has failed here, and is done
-   * again as a whole, from what the store then holds: it is taken off.)
+   * again as a whole, from what the store then holds: it is taken off.) `looks` are taken by that store as it writes.
    */
-  private flush(writes: readonly LocalWrite[], ctx: Context, alone: Batch | null = new Batch()): Promise<PersistResult> {
+  private flush(writes: readonly LocalWrite[], ctx: Context, alone: Batch | null = new Batch(), looks: readonly Look[] = []): Promise<PersistResult> {
+    const { local } = this;
     const queue = () => {
+      if (isChecking(local)) for (const { model, record, check, ctx } of looks) local.queueCheck(model, String(record.uuid), (now) => check(shown(now)), ctx);
       for (const { kind, model, record, dirty, insert, where, unmet, ...own } of writes as ReadonlyArray<LocalWrite & { ctx?: Context }>) {
         if (kind === "remove") this.local.remove(model, record, own.ctx ?? ctx, where, unmet);
         else this.local.save(model, record, own.ctx ?? ctx, dirty, insert);
@@ -840,15 +861,19 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   }
 
   /** Store these writes, each stamped past what the store holds of its record, with their outbox entries. */
-  private async commit(given: readonly Write[], ctx: Context, alone: Batch | null, isKept: boolean): Promise<PersistResult> {
+  private async commit(waiting: ReadonlyArray<Write | Look>, ctx: Context, alone: Batch | null, isKept: boolean): Promise<PersistResult> {
     let written = false;
     let kept = false;
+    const looks = waiting.filter(isLook);
+    const given = waiting.filter((write): write is Write => !isLook(write));
     try {
-      const synced = given.filter((write) => !isLocalOnly(write.model)).map(({ model, record }) => ({ model, uuid: String(record.uuid) }));
+      const synced = waiting.filter((write) => !isLocalOnly(write.model)).map(({ model, record }) => ({ model, uuid: String(record.uuid) }));
       // Whole-record modes need only the stamp; a field-level write is merged into the record, and a removal's
-      // condition judged on it.
-      const whole = this.fieldLevel || given.some((write) => write.where);
+      // condition judged on it, as is a look at it.
+      const whole = this.fieldLevel || looks.length > 0 || given.some((write) => write.where);
       const rows = await this.localRecords(synced, ctx, whole ? undefined : [VERSION_FIELD, TOMBSTONE_FIELD]);
+      // Before the writes are stamped, for a check may bring a record queued beside it up to date (`CheckingBackend`).
+      for (const { model, record, check } of looks) if (!isLocalOnly(model)) check(shown(rows.get(keyOf(model, String(record.uuid)))));
       const writes = given.some((write) => write.unchanged) ? await this.withoutUnchanged(given, rows, ctx) : given;
       const made: Array<{ write: Write; change: SyncChange; entry: string }> = [];
       const result = await this.write(() => {
@@ -856,7 +881,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
           const queued = this.apply(write, rows);
           if (queued) made.push({ write, ...queued });
         }
-      }, ctx, alone);
+      }, ctx, alone, looks);
       written = true;
       // An insert left out because another connection to the store took the uuid since it was read: that record
       // stands, and nothing is to be pushed.
@@ -881,8 +906,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       if (written || !forgetFlush(error)) throw error;
       // The local store couldn't be opened. The next persist writes them, as it would without a sync in between.
       kept = true;
-      if (!isKept) this.waiting = [...given, ...this.waiting];
-      const batch = new Set(given);
+      if (!isKept) this.waiting = [...waiting, ...this.waiting];
+      const batch = new Set(waiting);
       throw keepingFlush(error, () => {
         this.waiting = this.waiting.filter((write) => !batch.has(write));
         this.settle(given);

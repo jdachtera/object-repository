@@ -36,7 +36,7 @@ import type { TransportAdapter, WireRequest, WireResponse } from "../core/Transp
 import { executeCommand, CommandError, type CommandMap, type CommandReply } from "./command.ts";
 import { DEFAULT_MAX_RESULT_BYTES, fitting } from "./resultSize.ts";
 import { ValidationError } from "../properties/schema.ts";
-import { isRefusal, RemovalConditionError, ScanLimitError, type ObjectRepositoryError } from "../core/errors.ts";
+import { isRefusal, RemovalConditionError, ScanLimitError, TransactionConflictError, type ObjectRepositoryError } from "../core/errors.ts";
 import { notify } from "../core/notify.ts";
 import { vectorIssue, type VectorMetric } from "../core/vector.ts";
 import { nearestRows } from "../repository/nearest.ts";
@@ -817,7 +817,7 @@ export function errorResponse(error: ObjectRepositoryError): WireResponse {
   if (error instanceof ScanLimitError) {
     return { ok: false, error: { code: error.code, message: error.message, details: { model: error.model, maxScan: error.maxScan } } };
   }
-  if (error instanceof RemovalConditionError) {
+  if (error instanceof RemovalConditionError || error instanceof TransactionConflictError) {
     return { ok: false, error: { code: error.code, message: error.message, details: { model: error.model, uuid: error.uuid } } };
   }
   return { ok: false, error: { code: error.code, message: error.message } };

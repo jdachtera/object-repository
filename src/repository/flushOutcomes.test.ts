@@ -307,13 +307,19 @@ describe("where the backend can't set a caller's writes apart", () => {
     });
   }
 
-  it("a transaction inside another is stored by itself all the same", async () => {
-    const { orm, items, stored } = await open(new Old());
+  it.each([
+    ["another manager's transaction inside one is stored by itself all the same", true, ["0", "1", "inner"]],
+    ["one of the same manager's is a part of it", false, ["0", "1"]]
+  ])("%s", async (_title, isOthers, left) => {
+    const store = new Old();
+    const { orm, items, stored } = await open(store);
+    const theirs = new RepositoryManager({ backend: store });
+    theirs.define({ name: "fot_item", properties: { key: text({ unique: true }), n: integer() } });
     const seen: unknown[] = [];
     const outer = orm.transaction(async (tx) => {
       const mine = tx.repository<typeof items>("fot_item");
       mine.save(mine.createInstance({ uuid: "outer", key: "outer", n: 0 }));
-      await orm.transaction(async (inner) => {
+      await (isOthers ? theirs : orm).transaction(async (inner) => {
         const its = inner.repository<typeof items>("fot_item");
         its.save(its.createInstance({ uuid: "inner", key: "inner", n: 0 }));
       });
@@ -321,7 +327,7 @@ describe("where the backend can't set a caller's writes apart", () => {
       throw new Error("given up");
     });
     await expect(outer).rejects.toThrow("given up");
-    expect([seen, await stored()]).toEqual([[["0", "1", "inner"]], ["0", "1", "inner"]]);
+    expect([seen, await stored()]).toEqual([[left], left]);
   });
 });
 
