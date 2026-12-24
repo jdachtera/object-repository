@@ -1,7 +1,7 @@
 /**
  * Random programs of transactions inside transactions, against a plain model of what each leaves behind. Some of the inner ones
- * fail and the outer one goes on, some outer ones fail in the end, and the writes are made through the scope of the one that runs
- * or of any around it. Each write has to see what was written before it and not taken back, and once the outermost transaction has ended,
+ * fail and the outer one goes on, some outer ones fail in the end, and the writes are made through the scope of the one that runs,
+ * of any around it, or the manager's own repository. Each write has to see what was written before it and not taken back, and once the outermost transaction has ended,
  * the store has to hold the model's records, and the manager's repository to serve them.
  */
 import { describe, expect, it } from "vitest";
@@ -12,7 +12,7 @@ import { integer } from "../properties/factories.js";
 import { eq, gte } from "../expressions/index.js";
 import { HooksBackend } from "../backends/decorators/HooksBackend.js";
 import { inc } from "./patch.js";
-import type { Backend } from "../core/Backend.js";
+import { isTransactional, type Backend } from "../core/Backend.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 
 const engines = useEngines("nhi_");
@@ -90,8 +90,21 @@ const steps: Record<string, (items: Items, uuid: string, model: Model) => Promis
     }
     return [item && before && { n: item.n }, before && { n: before.n }];
   },
+  "save a new one": async (items, uuid, model) => {
+    if (model.has(uuid)) return [0, 0];
+    await items.save(items.createInstance({ uuid, n: 5, m: 5 })).persist();
+    model.set(uuid, { n: 5, m: 5 });
+    return [0, 0];
+  },
+  remove: async (items, uuid, model) => {
+    const item = await items.get(uuid);
+    if (item) await items.remove(item).persist();
+    return [!!item, model.delete(uuid)];
+  },
   get: async (items, uuid, model) => [shown(await items.get(uuid)), shown(model.get(uuid))]
 };
+/** Those that read with `get()`, which through the manager's own repositories shows what is committed. */
+const READING = new Set(["save", "remove", "get"]);
 const KINDS = [...Object.keys(steps), "nested", "nested", "nested"];
 
 async function run(backend: Backend, seed: number): Promise<void> {
@@ -105,6 +118,8 @@ async function run(backend: Backend, seed: number): Promise<void> {
   await items.persist();
   const log: string[] = [];
   const told: string[] = [];
+  /** The manager's own repositories patch in a transaction only where that is written in one flush, and read past it. */
+  const canUseManagers = !(isTransactional(backend) && backend.capabilities.transactions);
   const listening = backend.changes((event) => void told.push(event.uuid), SYSTEM_CONTEXT);
 
   /** The callback of a transaction whose scope is the last of `scopes`: a few steps, then it fails or returns the records as it has left them. */
@@ -116,9 +131,10 @@ async function run(backend: Backend, seed: number): Promise<void> {
       const scope = random() < 0.6 ? scopes.at(-1)! : pick(scopes);
       if (kind !== "nested") {
         const uuid = pick(UUIDS);
-        log.push(`${margin}${kind} ${uuid}, scope ${scopes.indexOf(scope) + 1}`);
-        const [seen, expected] = await steps[kind]!(scope.repository<Items>("nhi_items"), uuid, now);
-        expect(seen, log.join("\n")).toEqual(expected);
+        const isManagers = random() < 0.25 && canUseManagers && !READING.has(kind);
+        log.push(`${margin}${kind} ${uuid}, ${isManagers ? "the manager's" : `scope ${scopes.indexOf(scope) + 1}`}`);
+        const [seen, expected] = await steps[kind]!(isManagers ? items : scope.repository<Items>("nhi_items"), uuid, now);
+        expect(seen).toEqual(expected);
       } else if (scopes.length < 4) {
         log.push(`${margin}a transaction inside`);
         const inner = (tx: TransactionScope) => program([...scopes, tx], now);
@@ -135,17 +151,26 @@ async function run(backend: Backend, seed: number): Promise<void> {
     if (!(error instanceof Failed)) throw error;
   };
 
-  for (let round = 0; round < 3; round++) {
+  const round = async () => {
     log.push("a transaction");
     told.length = 0;
     const before = model;
     await orm.transaction((tx) => program([tx], model)).then((left) => (model = left), unlessFailed);
-    const stored = await define(backend).items.getMany(UUIDS);
-    expect(new Map(stored.map((item) => [item.uuid, shown(item)])), log.join("\n")).toEqual(model);
-    expect(new Map((await items.getMany(UUIDS)).map((item) => [item.uuid, shown(item)])), log.join("\n")).toEqual(model);
-    if (model === before) expect(told, log.join("\n")).toEqual([]); // of what was taken back
+    const other = define(backend);
+    const stored = await other.items.getMany(UUIDS);
+    other.orm.dispose();
+    expect(new Map(stored.map((item) => [item.uuid, shown(item)]))).toEqual(model);
+    expect(new Map((await items.getMany(UUIDS)).map((item) => [item.uuid, shown(item)]))).toEqual(model);
+    if (model === before) expect(told).toEqual([]); // of what was taken back
+  };
+  for (let i = 0; i < 3; i++) {
+    await round().catch((error: Error) => {
+      error.message = `seed ${seed}: ${error.message}\n${log.join("\n")}`;
+      throw error;
+    });
   }
   listening();
+  orm.dispose();
 }
 
 describe("random programs of transactions inside transactions", () => {

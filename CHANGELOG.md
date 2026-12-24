@@ -562,7 +562,8 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 
 - Several `patch()` calls made at once in one transaction on Postgres could lose increments.
 - In a transaction on SQLite, D1, IndexedDB, Mongo and in memory, `get()` still answered with a record that the transaction had read
-  or made and then removed with `removeWhere()` or a cascade.
+  or made and then removed. One removed there and made again by `save()` or `upsert()` with the values it had was lost. One made there
+  and patched by the scope's repository and the manager's was served by the manager with an old value afterwards (SQLite, D1).
 - `page()` over a field nobody declares, a path into an `embedded()` field, an array or a relation whose record is gone
   repeated records without end, or ended early. A text among the numbers of such a field left the whole list unsorted.
 - On MySQL, one text longer than `sort_buffer_size` failed every list sorted by its field; on Postgres and MySQL, so did

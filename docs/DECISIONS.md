@@ -35,9 +35,9 @@ unit of work in front of the outer one's.
 - Reason: one of its own stayed committed when the outer one rolled back, and with a pool waited without end for a row that the
   outer one had written.
 - For users: it is stored, and its events are told, when the outermost commits, which is also the only one that can conflict
-  and to which `retries` belongs. If it throws, its writes alone are taken back. Several begun at once run one after the other. On Postgres and
-  MySQL the outer one's own writes wait meanwhile, so one inside mustn't wait for such a write. Another manager's
-  transaction stays independent. Without `AsyncLocalStorage`, `tx.transaction(fn)` is how to begin one inside `tx`.
+  and to which `retries` belongs. If it throws, its writes alone are taken back. Several begun at once run one after the
+  other. On Postgres and MySQL the outer one's own writes wait meanwhile, so one inside mustn't wait for such a write. Another
+  manager's transaction stays independent. Without `AsyncLocalStorage`, `tx.transaction(fn)` is how to begin one inside `tx`.
 
 ## 2. `patch()` and the identity map
 

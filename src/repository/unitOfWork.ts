@@ -91,6 +91,8 @@ export const HELD: PersistResult = Object.freeze({ saved: [], removed: [] });
  */
 export class UnitOfWork {
   private held: HeldWrite[] = [];
+  /** By record: what the last of them does. */
+  private readonly last = new Map<string, "save" | "remove">();
   /** By record. (More than one of a record where it was read again without anything held of it, and had changed.) */
   private readonly relied = new Map<string, Relied[]>();
   /** How many of them a `persist()` has asked for: they are only dropped with the transaction. */
@@ -102,7 +104,7 @@ export class UnitOfWork {
     private readonly backend: Backend,
     private readonly outer?: UnitOfWork
   ) {
-    const hold = (write: HeldWrite) => void this.held.push(this.making ? { ...write, made: true } : write);
+    const hold = (write: HeldWrite) => this.hold(this.making ? { ...write, made: true } : write);
     const overrides: Partial<Backend> = {
       save: (model, record, ctx, dirty, insert) => hold({ kind: "save", model, record, ctx, dirty, insert }),
       resave: backend.resave && ((model, record, ctx) => hold({ kind: "resave", model, record, ctx })),
@@ -113,7 +115,10 @@ export class UnitOfWork {
         return HELD;
       },
       discardPending: () => {
-        this.held.push(...this.held.splice(this.persisted).filter((write) => write.made));
+        const kept = this.held.filter((write, i) => i < this.persisted || write.made);
+        this.held = [];
+        this.last.clear();
+        for (const write of kept) this.hold(write);
         this.persisted = this.held.length;
       },
       // (The backend's queue isn't the unit's: nothing of what others queued there may be touched here.)
@@ -131,6 +136,11 @@ export class UnitOfWork {
         return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
       }
     });
+  }
+
+  private hold(write: HeldWrite): void {
+    this.held.push(write);
+    if (write.kind !== "resave") this.last.set(recordKey(write.model, write.record.uuid), write.kind);
   }
 
   /** Hold what `queue` writes as made: for a call that does so at once (`create`, `patch`), not at the next `persist()`. */
@@ -162,6 +172,12 @@ export class UnitOfWork {
       last.set(uuid, write.kind === "remove" ? null : before ? asOne([before, write]) : write);
     }
     return last;
+  }
+
+  /** Whether the last that was made of the record here is a removal. */
+  removes(model: string, uuid: Uuid): boolean {
+    const last = this.last.get(recordKey(model, uuid));
+    return last ? last === "remove" : (this.outer?.removes(model, uuid) ?? false);
   }
 
   /** The records of `model` as `heldRows` has them, of those written in this transaction or one around it that is inside `outer`. */
@@ -211,7 +227,7 @@ export class UnitOfWork {
   /** The transaction is done: what it has written, and gone by, is the outer one's from now on. */
   finish(): void {
     const outer = this.outer!;
-    for (const write of this.held.splice(0)) outer.held.push({ ...write, made: true });
+    for (const write of this.held.splice(0)) outer.hold({ ...write, made: true });
     for (const relied of this.relied.values()) relied.forEach((one) => outer.rely(one));
   }
 

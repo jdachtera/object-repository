@@ -535,6 +535,10 @@ export class RepositoryManager {
   private async commit(unit: UnitOfWork, pending: PendingWrites): Promise<void> {
     const { backend } = this;
     const taken = pending.take();
+    for (const [{ model }, queued] of taken.writes) {
+      const rows = unit.heldRows(model);
+      for (const [uuid, write] of queued) if (write) queued.set(uuid, { ...write, within: rows.get(uuid) ?? undefined });
+    }
     const { flying } = this.pending.store;
     flying.add(taken); // for those who hear of its writes (`StoreQueue.told`)
     try {

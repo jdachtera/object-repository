@@ -7,10 +7,10 @@
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";
 import { integer, relationToOne, text } from "../properties/factories.js";
-import { eq, inList } from "../expressions/builders.js";
+import { eq, gte, inList } from "../expressions/builders.js";
 import { inc } from "./patch.js";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
-import type { Backend } from "../core/Backend.js";
+import { isTransactional, type Backend } from "../core/Backend.js";
 import type { TransactionScope } from "./RepositoryManager.js";
 
 const engines = useEngines("btx_");
@@ -106,6 +106,38 @@ describe("a record removed in a transaction and made again in it", () => {
     out.push(await replace(["a", "b"], (repo, row) => repo.create(row), (repo) => repo.removeWhere(eq("uuid", "p:a"))), await stored());
     await tags.persist();
     out.push(await stored(), (await tags.get("p:b"))?.n);
+    return out;
+  }, undefined, skip);
+
+  onEveryEngine(engines, "is stored though it is just what it was, whichever repository knew it", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const marks = orm.define({ name: "btx_marks", properties: { n: integer(), m: integer() } });
+    await orm.ready();
+    const row = (uuid: string) => ({ uuid, n: 9, m: 2 });
+    const makes: Record<string, (repo: typeof marks, uuid: string) => unknown> = {
+      save: (repo, uuid) => repo.save(repo.createInstance(row(uuid))).persist(),
+      create: (repo, uuid) => repo.create(row(uuid)),
+      upsert: (repo, uuid) => repo.upsert(eq("uuid", uuid), { set: { n: 9 }, setOnInsert: { m: 2 } })
+    };
+    const out: unknown[] = [];
+    for (const isScopes of [true, false]) for (const [name, make] of Object.entries(makes)) for (const how of ["remove", "removeWhere"]) {
+      const uuid = `${name} after ${how}, ${isScopes ? "scope" : "manager"}`;
+      await marks.save(marks.createInstance(row(uuid))).persist();
+      const found = await orm.transaction(async (tx) => {
+        const own = tx.repository<typeof marks>("btx_marks");
+        const repo = isScopes || isTransactional(backend) ? own : marks;
+        const mark = (await repo.get(uuid))!;
+        if (how === "remove") await repo.remove(mark).persist();
+        else await repo.removeWhere(eq("uuid", uuid));
+        const gone = await repo.get(uuid);
+        await make(repo, uuid);
+        return [gone, await own.patchWhere(eq("uuid", uuid), { n: inc(1) })];
+      });
+      const theirs = new RepositoryManager({ backend }).define({ name: "btx_marks", properties: { n: integer(), m: integer() } });
+      const [stored, served] = [await theirs.get(uuid), await marks.get(uuid)];
+      out.push([uuid, found, stored?.n, stored?.m, served?.n]);
+      expect(out.at(-1)).toEqual([uuid, [null, 1], 10, 2, 10]);
+    }
     return out;
   }, undefined, skip);
 
@@ -214,6 +246,32 @@ describe("a record read in a transaction after a patch of it", () => {
     });
     return out;
   }, undefined, { "Postgres (pg-mem)": "pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation)" });
+});
+
+describe("a record that a transaction makes and patches", () => {
+  onEveryEngine(engines, "is served by the manager as it is stored, where its own repository patched it too", async (backend) => {
+    const seen: unknown[] = [];
+    for (const how of ["create", "upsert"] as const) {
+      const orm = new RepositoryManager({ backend });
+      const lots = orm.define({ name: "btx_lots", properties: { n: integer(), m: integer() } });
+      await orm.ready();
+      await lots.save(lots.createInstance({ uuid: `${how} a`, n: 1, m: 1 })).persist();
+      const uuid = `${how} b`;
+      await orm.transaction(async (tx) => {
+        const own = tx.repository<typeof lots>("btx_lots");
+        const managers = isTransactional(backend) ? own : lots;
+        await managers.patch(`${how} a`, { n: inc(1) });
+        if (how === "create") await own.create({ uuid, n: 9, m: 2 });
+        else await own.upsert(eq("uuid", uuid), { set: { n: 9 }, setOnInsert: { m: 2 } });
+        await own.patchWhere(gte("n", 2), { n: 0, m: inc(1) });
+        await managers.patch(uuid, { n: inc(1) });
+      });
+      const [a, made] = [await lots.get(`${how} a`), await lots.get(uuid)];
+      seen.push([a?.n, a?.m, made?.n, made?.m]);
+    }
+    expect(seen).toEqual([[0, 2, 1, 3], [0, 2, 1, 3]]);
+    return seen;
+  });
 });
 
 describe("a create() in a transaction of a record that is there", () => {

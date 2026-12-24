@@ -442,7 +442,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (!baseline || baseline === save.baseline) return record;
     const now = { ...record };
     for (const name of new Set([...Object.keys(record), ...Object.keys(known)])) {
-      if (writes(save, name) || !this.sameStored(name, record[name], save.record[name])) continue; // written, or news
+      if (writes(save, name) || (write.within && writes(write.within, name))) continue; // written
+      if (!this.sameStored(name, record[name], save.record[name])) continue; // news
       if (baseline[name] === undefined) delete now[name];
       else now[name] = baseline[name];
     }
@@ -933,7 +934,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const target = this.writeTarget();
       target.pending.store.by(target.pending, () => target.backend.remove(this.modelName, { uuid: record.uuid as Uuid }, this.ctx));
       target.pending.noteRemoval(this.modelName, record.uuid as Uuid);
-      this.tellOthers(record.uuid as Uuid, null);
+      this.removedInside(record.uuid as Uuid);
     }
     return this;
   }
@@ -1789,8 +1790,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       this.atOnce(() => {
         for (const uuid of uuids) {
           backend.remove(this.modelName, { uuid }, this.ctx, followed ? undefined : pre.node);
-          this.cache.deleteInstance(uuid); // gone, for whoever reads it in here
-          this.tellOthers(uuid, null);
+          this.removedInside(uuid);
         }
         for (const queue of consequences) queue();
       });
@@ -3710,7 +3710,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private write(instance: Record_, record: JsonObject, target: WriteTarget, insert?: InsertMode, only?: ReadonlySet<string>): void {
     const uuid = instance.uuid as Uuid;
     const baseline = this.cache.getBaseline(uuid);
-    const dirty = baseline && this.changedFields(instance, baseline, record, only);
+    // One that a write-batching transaction has removed is made again whole, though it be as the one before was.
+    const isKnown = baseline && !this.batching()?.removes(this.modelName, uuid);
+    const dirty = isKnown ? this.changedFields(instance, baseline, record, only) : undefined;
     const { backend, pending } = target;
     if (dirty === null && !insert) return pending.store.by(pending, () => backend.resave?.(this.modelName, record, this.ctx));
     // An insert is of the whole record: the one the baseline is of is gone.
@@ -3749,7 +3751,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /** Whether a read asks the store: also in a database's transaction inside this scope's, whose events reach that one's own repositories. */
   private readsThrough(): boolean {
-    return this.readThrough || this.nested()?.mode === "interactive";
+    const isInteractive = this.nested()?.mode === "interactive"; // (asked in any case: what is held here is brought up to date there)
+    return this.readThrough || isInteractive;
   }
 
   /**
@@ -3762,6 +3765,17 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     for (const other of [active.repositories.get(this.modelName), ...(active.guests ?? [])]) {
       if (other && other !== this && other.modelName === this.modelName) other.takeOver(new Map([[uuid, write]]), active);
     }
+  }
+
+  /**
+   * `uuid` was removed. In a write-batching transaction no change event says so before the commit: whoever reads it in there finds
+   * none, and one made again under its uuid is a new record, whatever the one before was.
+   */
+  private removedInside(uuid: Uuid): void {
+    const active = this.transaction();
+    if (!active?.unit) return;
+    this.takeOver(new Map([[uuid, null]]), active);
+    this.tellOthers(uuid, null);
   }
 
   /** The transaction of the manager that a call made now is part of, if any. */
@@ -3823,9 +3837,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
               const { backend } = repository.writeTarget();
               queue.push(() => {
                 backend.remove(repository.modelName, { uuid }, repository.ctx, where, "fail");
-                if (!repository.batching()) return; // (a change event says that it is gone)
-                repository.cache.deleteInstance(uuid);
-                repository.tellOthers(uuid, null);
+                repository.removedInside(uuid);
               });
               next.push({ model: repository.modelName, uuid });
             }

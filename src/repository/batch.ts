@@ -16,6 +16,8 @@ export interface QueuedWrite {
   instance?: object;
   /** Of several saves as one (`together`): each of them. */
   saves?: QueuedWrite[];
+  /** Of one that a write-batching transaction commits: all that this has written of the record, with whichever repository. */
+  within?: Pick<QueuedWrite, "dirty">;
   /** Whether the store holds just that already, by the last change event of the record (`PendingWrites.confirm`). */
   isStored?: boolean;
 }
@@ -40,7 +42,7 @@ export interface InstanceHolder {
 export type TakenWrites = Map<InstanceHolder, Map<Uuid, QueuedWrite | undefined>>;
 
 /** Whether `write` names `field` among those it writes. */
-export const writes = (write: QueuedWrite, field: string): boolean => !write.dirty || write.dirty.includes(field);
+export const writes = (write: Pick<QueuedWrite, "dirty">, field: string): boolean => !write.dirty || write.dirty.includes(field);
 
 /** A hard removal, to be settled against the relations' `onDelete` before the flush that carries it. */
 export interface Removal {
