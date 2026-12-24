@@ -11,6 +11,7 @@ import { decimalKey, decimalSpec } from "../core/decimal.js";
 import { formatVector } from "../core/vector.js";
 import { SYSTEM_CONTEXT, type JsonObject, type JsonValue } from "../core/types.js";
 import type { Backend, FieldSpec, IndexSpec } from "../core/Backend.js";
+import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SqlBackend, type SqlExecutor } from "../backends/sql/SqlBackend.js";
 import type { SqlDialect } from "../backends/sql/dialect.js";
 import { MongoBackend, type Decimal128Class, type MongoDatabase, type MongoIdentity } from "../backends/mongo/MongoBackend.js";
@@ -416,6 +417,34 @@ export function scriptOf(planned: Plan, mode: Mode, late: JsonObject[] = [], cut
 }
 
 // --- stores -------------------------------------------------------------------------------------
+
+/**
+ * The in-memory store as the reference for these scenarios: a unique index that a migration has added holds until one
+ * drops it, as in a database. By itself the store has the indexes it is registered with, and a run registers a model for a
+ * record pass without the unique ones it hasn't built itself (docs/OPEN_BUGS.md, `reference-pass-unique`): a later deploy
+ * could store duplicates that every database refuses.
+ */
+export class ReferenceStore extends InMemoryBackend {
+  private readonly unique = new Map<string, Map<string, IndexSpec>>();
+
+  /** Told of each step before the portable executor runs it: this lowers none. */
+  async lowerMigrationOp(op: MigrationOp): Promise<null> {
+    if (op.kind === "dropModel") this.unique.delete(op.model);
+    if (op.kind !== "addIndex" && op.kind !== "dropIndex" && op.kind !== "dropField") return null;
+    const held = this.unique.get(op.model) ?? new Map<string, IndexSpec>();
+    this.unique.set(op.model, held);
+    if (op.kind === "dropIndex") held.delete(op.index);
+    else if (op.kind === "dropField") for (const [name, { fields }] of held) void (fields.some(({ path }) => path === op.field) && held.delete(name));
+    else if (op.index.unique) held.set(op.index.name, op.index);
+    else held.delete(op.index.name);
+    return null;
+  }
+
+  override registerModel(model: string, indexes: IndexSpec[]): void {
+    const held = [...(this.unique.get(model)?.values() ?? [])];
+    super.registerModel(model, [...indexes.filter(({ name }) => !held.some((index) => index.name === name)), ...held]);
+  }
+}
 
 type Registering = Partial<{ registerModel(model: string, indexes: never[], fields: FieldSpec[]): unknown }>;
 

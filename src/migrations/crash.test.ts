@@ -45,6 +45,7 @@ import {
   plan,
   readBack,
   recordsOf,
+  ReferenceStore,
   scriptOf,
   seed,
   type Cuts,
@@ -360,7 +361,7 @@ type Scenario = { initial: FieldSpec[]; rows: JsonObject[]; intents: Intent[]; m
 
 /** What the scenario's deploys, one for each migration, leave on the in-memory reference, or `null` if one is refused. */
 async function reference({ initial, rows, mode, late, cuts }: Scenario, planned: Plan): Promise<JsonObject[] | null> {
-  const backend = new InMemoryBackend();
+  const backend = new ReferenceStore();
   await seed(backend, initial, rows);
   const script = scriptOf(planned, mode, late, cuts, true);
   try {

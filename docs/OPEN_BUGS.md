@@ -96,7 +96,7 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 - `closed-window-unique-index`, probed on SQLite and Postgres: while the old half of a closed rename window is still declared `unique`, every start builds its index again, over the JSON overflow. It would be in the way of a later index of that name.
 - `dropped-relation-index`, probed on Postgres and MySQL: `dropField` of a relation leaves its unique index over the JSON overflow. Drop it with a `dropIndex` ([MIGRATIONS.md](MIGRATIONS.md#what-this-does-not-protect-you-from)).
 - `portable-index-renamed-in-one-run`, probed: a portable index added and its field renamed in one run isn't filled under the new name. Searches read those records without it, so they are right but slower.
-- `reference-pass-unique`, probed: in memory, a pass over the records (`transform`) can store duplicates of a unique index, which the SQL engines refuse.
+- `reference-pass-unique`, probed: in memory, a pass over the records (`transform`, `copyField`) can store duplicates of a unique index that an earlier run has built, which every database refuses. A run holds its passes to the ones it has built itself.
 - `violation-names-no-field`, probed: a unique violation during a migration's pass names no fields on Postgres and MySQL, and for an index over an expression on SQLite not even the model.
 
 ### Sync
