@@ -332,7 +332,8 @@ See [MIGRATIONS.md](MIGRATIONS.md).
   `patch()`/`patchWhere()`, or a unique key. In an `orm.transaction` the guard holds as well: on Postgres and MySQL the
   second transaction waits for the first, and on the other stores it is refused at its end with a `TransactionConflictError`.
   Give those that meet often `{ retries: 5 }`, and keep them short; a single `patch()` never has to be run again. What the
-  callback has read with `get()` or a query and compares by itself is held on no store.
+  callback has read with `get()` or a query and compares by itself is held on no store. For transactions over several
+  records, several processes on Mongo need a replica set: a standalone server can't take one back safely beside others.
 - **Memory.** A repository keeps each record it has read, so that it is one instance, for as long as the repository
   lives. (`BackendAdapter` and `SyncTargetAdapter` read past it.) A manager that lives as long as the server, and whose
   `get()` and `list()` read whatever clients ask for, comes to hold all of it. Read for a request with `select()`, which

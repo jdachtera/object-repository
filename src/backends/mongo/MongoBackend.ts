@@ -60,6 +60,7 @@ import { hasNode } from "../../expressions/names.ts";
 import { getPath } from "../../expressions/path.ts";
 import { nullability, valueKind, type ValueKind } from "../sql/valueSql.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
+import { DocumentTurns } from "./documentTurns.ts";
 
 /** The unfiltered predicate, for a migration operation that touches every record. */
 const ALL_RECORDS: ExpressionNode = all().serialize();
@@ -1844,7 +1845,7 @@ export class MongoBackend
     const collection = this.db.collection(model);
     const key = keyFilter(uuid, this.identityFor(model));
     const { update, after } = compileMongoUpdate(this.storedOps(model, ops), this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
-    await collection.updateOne(key, update).catch((error: unknown) => {
+    await this.turns.atomic(this.named(model, [uuid]), () => collection.updateOne(key, update)).catch((error: unknown) => {
       throw this.uniqueViolation(error) ?? error;
     });
     if (after) await collection.updateOne(key, after);
@@ -1972,8 +1973,9 @@ export class MongoBackend
     let matched = 0;
     for (const chunk of keyChunks(keys)) {
       const byKey = { [field]: { $in: chunk } };
+      const documents = this.named(model, chunk.map((key) => this.identityFor(model).decode(key)));
       matched += matchedCount(
-        await collection.updateMany({ $and: [filter, byKey] }, update).catch((error: unknown) => {
+        await this.turns.atomic(documents, () => collection.updateMany({ $and: [filter, byKey] }, update)).catch((error: unknown) => {
           throw this.uniqueViolation(error) ?? error;
         })
       );
@@ -2035,7 +2037,9 @@ export class MongoBackend
     const insertWrites = [...Object.keys(mappedSet), ...Object.keys(mappedInsert), field];
     const seeds = filterPaths(filter).some((path) => !insertWrites.some((key) => overlaps(key, path)));
     const sent = seeds ? { $or: [filter, { _id: { $type: "minKey" } }] } : filter;
-    const upsertOnce = async () => (await collection.updateOne(sent, update, { upsert: true })) as { upsertedId?: unknown } | null | undefined;
+    const documents = found ? this.named(model, [this.identityFor(model).decode(found[field])]) : [];
+    const upsertOnce = async () =>
+      (await this.turns.atomic(documents, () => collection.updateOne(sent, update, { upsert: true }))) as { upsertedId?: unknown } | null | undefined;
     let result: { upsertedId?: unknown } | null | undefined;
     try {
       try {
@@ -2323,8 +2327,10 @@ export class MongoBackend
       let result: Resolved = { saved: [], removed: [] };
       const session = await this.transactionSession();
       try {
-        if (!session) result = await this.rewriteInPlace(model, queued);
-        else {
+        if (!session) {
+          const documents = this.named(model, queued.map(({ record }) => String(record.uuid)));
+          result = await this.turns.inPlace(documents, () => this.rewriteInPlace(model, queued));
+        } else {
           await session.withTransaction(async () => {
             const { changes, ops } = await this.readRewrites(model, queued, (doc) => ({ _id: doc._id }), session);
             result = changes;
@@ -2526,7 +2532,8 @@ export class MongoBackend
    * - not isolated: until the undo, other readers can see the writes that landed, and act on them;
    * - not a lock: a write another client makes to one of the same records between the read and the undo
    *   is overwritten by the undo (a lost update), and a record another client creates under an id the
-   *   persist created is deleted with it;
+   *   persist created is deleted with it. Within this process they take turns (`DocumentTurns`), so it is only
+   *   another process's write that this can happen to;
    * - not durable against a crash: a process that dies between a failed write and its undo leaves the
    *   writes that landed in place;
    * - when the undo itself fails (the connection lost, say), `MongoRestoreError` carries both errors, and
@@ -2553,7 +2560,9 @@ export class MongoBackend
     if (count === 0 && !checks.length) return kept;
     if (count === 1 && !checks.length) {
       const [[model, collection]] = batches as [[string, CollectionWrites]];
-      const result = (await this.db.collection(model).bulkWrite(collection.ops)) as { deletedCount?: number } | undefined;
+      const result = (await this.turns.atomic(this.named(model, collection.ids), () => this.db.collection(model).bulkWrite(collection.ops))) as
+        | { deletedCount?: number }
+        | undefined;
       for (const change of insertsAt(collection, gaveWay(collection, result))) kept.add(change);
       for (const change of conditional.keys()) settle(change, result?.deletedCount !== 0);
       return kept;
@@ -2576,17 +2585,31 @@ export class MongoBackend
       return kept;
     }
     const untold = new Set<string>();
-    for (let attempt = 1; ; attempt++) {
-      try {
-        return await this.flushInPlace(batches, conditional, checks, untold);
-      } catch (error) {
-        if (!(error instanceof DocumentChanged)) throw error;
-        const { model, id } = error;
-        if (attempt === REWRITE_ATTEMPTS) throw new PatchContentionError(model, REWRITE_ATTEMPTS, "rewrite");
-        // Its check says what it makes of the document as it is now; one that reads as it did isn't equal to itself.
-        if (sameDocument((await this.readByKey(model, [id])).get(id), error.doc)) untold.add(`${model}\0${id}`);
+    const documents = [...batches.flatMap(([model, { ids }]) => this.named(model, ids)), ...checks.flatMap(({ model, record }) => this.named(model, [String(record.uuid)]))];
+    return this.turns.inPlace(documents, async () => {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await this.flushInPlace(batches, conditional, checks, untold);
+        } catch (error) {
+          if (!(error instanceof DocumentChanged)) throw error;
+          const { model, id } = error;
+          if (attempt === REWRITE_ATTEMPTS) throw new PatchContentionError(model, REWRITE_ATTEMPTS, "rewrite");
+          // Its check says what it makes of the document as it is now; one that reads as it did isn't equal to itself.
+          if (sameDocument((await this.readByKey(model, [id])).get(id), error.doc)) untold.add(`${model}\0${id}`);
+        }
       }
-    }
+    });
+  }
+
+  /** Which documents are being written by whom (`DocumentTurns`). */
+  private get turns(): DocumentTurns {
+    return DocumentTurns.of(this.db.client ?? this.db);
+  }
+
+  /** The documents of `model` with these ids, for `turns`. */
+  private named(model: string, ids: readonly string[]): string[] {
+    const identity = this.identityFor(model);
+    return ids.map((id) => `${model}\0${identity.decode(identity.encode(id))}`); // (as documents are found by, however it is spelt)
   }
 
   /** Make `checks` on the documents as they are now, read in `session`'s transaction where there is one; resolves these, by `model\0id`. */

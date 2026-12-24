@@ -561,6 +561,8 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 ### Fixed
 
 - Several `patch()` calls made at once in one transaction on Postgres could lose increments.
+- On a standalone Mongo, what somebody else wrote to a record while a `persist()` of several was refused half way could be lost as
+  that was undone. Writes of one process take turns there now; several processes need a replica set for that.
 - In a transaction on SQLite, D1, IndexedDB, Mongo and in memory, `get()` still answered with a record that the transaction had read
   or made and then removed. One removed there and made again by `save()` or `upsert()` with the values it had was lost. One made there
   and patched by the scope's repository and the manager's was served by the manager with an old value afterwards (SQLite, D1).

@@ -83,7 +83,7 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 
 - `changes-unwritten-fields`, probed: an event of `changes()` on SQL and Mongo gives the fields a save didn't write as the saver knew them. Repositories correct that for themselves, a subscriber of the raw feed can't.
 - `hook-removals-at-commit`, read: removals a hook makes while a transaction commits don't get their `onDelete` consequences.
-- `mongo-undo-crosses`, read: on a standalone Mongo, undoing a refused flush can overwrite or remove what another client has written to the same uuid meanwhile. A replica set has transactions.
+- `mongo-undo-crosses`, probed: on a standalone Mongo, undoing a refused flush can overwrite or remove what another process has written to the same uuid meanwhile. A transaction over several records that finds one of them changed half way is such a flush: of 180 transfers between six accounts, made by twelve callers over three clients, one can be left half made. Writes of one process take turns. A replica set has transactions.
 - `long-uuids-collide`, read: maps by uuid (the in-memory store, identity maps) go through every entry for uuids of more than 16,383 characters.
 
 ### Migrations

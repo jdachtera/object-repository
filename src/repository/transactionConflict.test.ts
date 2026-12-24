@@ -24,6 +24,7 @@ import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
 import { withoutAsyncContext } from "./txContext.js";
 import type { Backend, ChangeEvent } from "../core/Backend.js";
 import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
+import { seededRandom } from "../testing/random.testutil.js";
 
 const engines = useEngines("txc_");
 withD1(engines);
@@ -134,6 +135,36 @@ describe("transactions at once", () => {
     }, { retries: 200 });
     await Promise.all(Array.from({ length: 10 }, add));
     expect([await stored("a"), await stored("b"), await stored("c")]).toMatchObject([{ n: 10, total: "10.10" }, { credits: 0 }, { credits: 0 }]);
+  });
+
+  on(every.filter(isolates), "credits moved from one account to another are neither made nor lost", async (backend) => {
+    const { orm, others, stored } = await boot(backend);
+    const random = seededRandom(1);
+    const outcomes: string[] = [];
+    let added = 0;
+    const move = async () => {
+      const uuids = ["a", "b", "c"].sort(() => random() - 0.5).slice(0, 2);
+      const amount = 1 + Math.floor(random() * 4);
+      const moved = orm.transaction(async (tx) => {
+        // (In one order, so that Postgres and MySQL have no deadlock to find.)
+        for (const uuid of [...uuids].sort()) {
+          const by = uuid === uuids[0] ? -amount : amount;
+          const changed = await mine(tx).patch(uuid, { credits: inc(by) }, by < 0 ? { where: gte("credits", amount) } : {});
+          if (!changed) throw new RangeError("not enough");
+        }
+      }, { retries: 200 });
+      outcomes.push(await outcomeOf(moved));
+      // Beside them, writes that are no transaction.
+      if (await others.patch(uuids[0]!, { n: inc(1) })) added++;
+    };
+    await Promise.all(Array.from({ length: 12 }, async () => {
+      for (let i = 0; i < 6; i++) await move();
+    }));
+    expect(outcomes.filter((outcome) => outcome !== "stored" && outcome !== "RangeError")).toEqual([]);
+    expect(outcomes).toContain("stored");
+    const accounts = [await stored("a"), await stored("b"), await stored("c")] as Array<{ credits: number; n: number }>;
+    expect(accounts.every(({ credits }) => credits >= 0)).toBe(true);
+    expect([accounts.reduce((sum, { credits }) => sum + credits, 0), accounts.reduce((sum, { n }) => sum + n, 0)]).toEqual([30, added]);
   });
 
   on(every.filter(isolates), "the calls of one transaction at once are all made", async (backend) => {
