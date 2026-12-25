@@ -47,6 +47,35 @@ type Relied = Omit<Reliance, "fields"> & { fields: Set<string> };
 /** A look at a stored record, to be taken in the flush that commits (`CheckingBackend.queueCheck`). */
 export type Check = Pick<Reliance, "model" | "uuid" | "ctx"> & { check: (stored: JsonObject | undefined) => void };
 
+type Rows = Map<string, HeldRecord | null>;
+
+/** Writes in the order they were made, and what they leave of each record. */
+class Held {
+  readonly writes: HeldWrite[] = [];
+  /** By model and uuid; `null` for a record that is removed. Kept as they come: a transaction may hold thousands, and is asked at each. */
+  readonly rows = new Map<string, Rows>();
+  /** How many of the writes a `persist()` has asked for: they are only dropped with the transaction. */
+  persisted = 0;
+
+  row(model: string, uuid: string): HeldRecord | null | undefined {
+    return this.rows.get(model)?.get(uuid);
+  }
+
+  add(write: HeldWrite): void {
+    this.writes.push(write);
+    if (write.kind === "resave") return;
+    const rows = this.rows.get(write.model) ?? new Map<string, HeldRecord | null>();
+    this.rows.set(write.model, rows);
+    const uuid = String(write.record.uuid);
+    rows.set(uuid, write.kind === "remove" ? null : over(rows.get(uuid), { record: write.record, dirty: write.dirty })!);
+  }
+}
+
+/** What is left of a record that was `before`, by an earlier write or around this one, and then `then`. (`undefined`: not written.) */
+function over(before: HeldRecord | null | undefined, then: HeldRecord | null | undefined): HeldRecord | null | undefined {
+  return before && then ? asOne([before, then]) : then === undefined ? before : then;
+}
+
 /** Whether `now` is still what the transaction went by. */
 function stands({ stored, fields, allBut, same }: Relied, now: JsonObject | undefined): boolean {
   if (!stored || !now) return stored === now;
@@ -90,13 +119,11 @@ export const HELD: PersistResult = Object.freeze({ saved: [], removed: [] });
  * A transaction inside another has a unit in front of the `outer` one's: finished, it hands over what it holds (`finish`).
  */
 export class UnitOfWork {
-  private held: HeldWrite[] = [];
-  /** By record: what the last of them does. */
-  private readonly last = new Map<string, "save" | "remove">();
+  private held = new Held();
+  /** What this one goes on to write while one inside it is open, which doesn't see that: it comes after what the inner one writes. */
+  private since: Held | undefined;
   /** By record. (More than one of a record where it was read again without anything held of it, and had changed.) */
   private readonly relied = new Map<string, Relied[]>();
-  /** How many of them a `persist()` has asked for: they are only dropped with the transaction. */
-  private persisted = 0;
   private making = false;
   readonly view: Backend;
 
@@ -104,6 +131,7 @@ export class UnitOfWork {
     private readonly backend: Backend,
     private readonly outer?: UnitOfWork
   ) {
+    if (outer) outer.since = new Held();
     const hold = (write: HeldWrite) => this.hold(this.making ? { ...write, made: true } : write);
     const overrides: Partial<Backend> = {
       save: (model, record, ctx, dirty, insert) => hold({ kind: "save", model, record, ctx, dirty, insert }),
@@ -111,15 +139,15 @@ export class UnitOfWork {
       remove: (model, record, ctx, where, unmet) => hold({ kind: "remove", model, record, ctx, where, unmet }),
       // Held until the transaction commits: nothing it writes is in the store before then.
       persist: async (): Promise<PersistResult> => {
-        this.persisted = this.held.length;
+        this.now.persisted = this.now.writes.length;
         return HELD;
       },
       discardPending: () => {
-        const kept = this.held.filter((write, i) => i < this.persisted || write.made);
-        this.held = [];
-        this.last.clear();
-        for (const write of kept) this.hold(write);
-        this.persisted = this.held.length;
+        const { writes, persisted } = this.now;
+        const kept = heldOf(writes.filter((write, i) => i < persisted || write.made));
+        kept.persisted = kept.writes.length;
+        if (this.since) this.since = kept;
+        else this.held = kept;
       },
       // (The backend's queue isn't the unit's: nothing of what others queued there may be touched here.)
       takePending: () => undefined,
@@ -138,9 +166,23 @@ export class UnitOfWork {
     });
   }
 
+  /** Where what is written now goes. */
+  private get now(): Held {
+    return this.since ?? this.held;
+  }
+
+  /**
+   * Hold `write`. Of a save of some fields, the others are as the transaction has left them, whichever of its repositories makes it: a
+   * store that keeps whole records takes the whole of it. A save that changes nothing has nothing to add to one that is held.
+   */
   private hold(write: HeldWrite): void {
-    this.held.push(write);
-    if (write.kind !== "resave") this.last.set(recordKey(write.model, write.record.uuid), write.kind);
+    const { model, kind } = write;
+    const before = this.row(model, String(write.record.uuid));
+    if (kind === "resave" && before !== undefined) return;
+    if (kind === "save" && write.dirty && before) write = { ...write, record: asOne([before, write as HeldRecord]).record };
+    // (One that has been removed meanwhile is made again, with all it has.)
+    if (kind === "save" && before === null) write = { ...write, dirty: undefined };
+    this.now.add(write);
   }
 
   /** Hold what `queue` writes as made: for a call that does so at once (`create`, `patch`), not at the next `persist()`. */
@@ -153,40 +195,41 @@ export class UnitOfWork {
     }
   }
 
-  /** What is held, by the transactions around this one too, in the order it was made. */
-  private all(): readonly HeldWrite[] {
-    return this.outer ? [...this.outer.all(), ...this.held] : this.held;
+  /** Whether what is written now is (`atOnce`). */
+  get isMaking(): boolean {
+    return this.making;
   }
 
   /**
-   * What the transaction has written of the records of `model` and not committed, by uuid: `null` for one it removes.
-   * Lets a write inside the transaction read its own earlier writes, and those of the ones around it.
+   * What the transaction has written of the record and not committed: `null` where it removes it, `undefined` where it hasn't
+   * written it. Lets a write inside the transaction read its own earlier writes, and those of the ones around it.
    */
-  heldRows(model: string): Map<string, HeldRecord | null> {
-    const last = new Map<string, HeldSave | null>();
-    for (const write of this.all()) {
-      if (write.model !== model || write.kind === "resave") continue;
-      const uuid = String(write.record.uuid);
-      const before = last.get(uuid);
-      // (Another repository of the transaction's may have saved another field of it before.)
-      last.set(uuid, write.kind === "remove" ? null : before ? asOne([before, write]) : write);
-    }
-    return last;
+  row(model: string, uuid: Uuid): HeldRecord | null | undefined {
+    return over(this.begun(model, uuid), this.since?.row(model, uuid));
+  }
+
+  /** `row`, for a transaction inside this one: as it was when that began. */
+  private begun(model: string, uuid: Uuid): HeldRecord | null | undefined {
+    return over(this.outer?.begun(model, uuid), this.held.row(model, uuid));
+  }
+
+  /** By uuid, all the records of `model` that the transaction has written, as `row` has them. */
+  rows(model: string): Map<string, HeldRecord | null> {
+    return this.rowsInside(undefined, model);
   }
 
   /** Whether the last that was made of the record here is a removal. */
   removes(model: string, uuid: Uuid): boolean {
-    const last = this.last.get(recordKey(model, uuid));
-    return last ? last === "remove" : (this.outer?.removes(model, uuid) ?? false);
+    return this.row(model, uuid) === null;
   }
 
-  /** The records of `model` as `heldRows` has them, of those written in this transaction or one around it that is inside `outer`. */
-  rowsInside(outer: UnitOfWork, model: string): Map<string, HeldRecord | null> {
-    const inside = new Set<string>();
-    for (let unit: UnitOfWork | undefined = this; unit && unit !== outer; unit = unit.outer) {
-      for (const write of unit.held) if (write.model === model && write.kind !== "resave") inside.add(String(write.record.uuid));
-    }
-    return inside.size ? new Map([...this.heldRows(model)].filter(([uuid]) => inside.has(uuid))) : new Map();
+  /** The records of `model` as `rows` has them, of those written in this transaction or one around it that is inside `outer` (any, without). */
+  rowsInside(outer: UnitOfWork | undefined, model: string): Map<string, HeldRecord | null> {
+    const layers = this.since ? [this.since] : [];
+    for (let unit: UnitOfWork | undefined = this; unit && unit !== outer; unit = unit.outer) layers.push(unit.held);
+    // (In the order the records were written first, as a reader is given them.)
+    const uuids = new Set(layers.reverse().flatMap(({ rows }) => [...(rows.get(model)?.keys() ?? [])]));
+    return new Map([...uuids].map((uuid) => [uuid, this.row(model, uuid)!]));
   }
 
   /**
@@ -224,32 +267,56 @@ export class UnitOfWork {
     return [...this.relied.values()].flat().filter(({ stored }) => !stored);
   }
 
-  /** The transaction is done: what it has written, and gone by, is the outer one's from now on. */
+  /**
+   * The transaction is done: what it has written, and gone by, is the outer one's from now on. That comes before what the outer one
+   * has written meanwhile, as on a database, where its writes wait for the end of the one inside it.
+   */
   finish(): void {
     const outer = this.outer!;
-    for (const write of this.held.splice(0)) outer.hold({ ...write, made: true });
+    for (const write of this.held.writes) outer.held.add({ ...write, made: true });
     for (const relied of this.relied.values()) relied.forEach((one) => outer.rely(one));
+    this.leave();
+  }
+
+  /** The transaction is over, with nothing of it left. */
+  leave(): void {
+    const { outer } = this;
+    if (!outer?.since) return;
+    const { writes, persisted } = outer.since;
+    outer.since = undefined;
+    outer.held.persisted = outer.held.writes.length;
+    writes.forEach((write, i) => {
+      outer.hold(write);
+      if (i < persisted) outer.held.persisted = outer.held.writes.length;
+    });
   }
 
   /**
    * Queue the held writes on the backend, in the order they were made. Flush it in the same turn. A flush makes its
    * removals after all of its saves, though: a record that was removed in the transaction and made again after that is only
-   * saved, whole, over the one that is there.
+   * saved, over the one that is there: whole, and then what it was changed in since.
    */
   replay(): void {
-    const held = this.held;
-    this.held = [];
-    const keyOf = ({ model, record }: HeldWrite) => `${model}\0${String(record.uuid)}`;
-    const lastSave = new Map(held.flatMap((write, i) => (write.kind === "save" ? [[keyOf(write), i] as const] : [])));
+    const { writes } = this.held;
+    this.held = new Held();
+    const keyOf = ({ model, record }: HeldWrite) => recordKey(model, record.uuid);
+    const lastSave = new Map(writes.flatMap((write, i) => (write.kind === "save" ? [[keyOf(write), i] as const] : [])));
     const madeAgain = new Set<string>();
-    held.forEach((write, i) => {
+    writes.forEach((write, i) => {
       const key = keyOf(write);
       if (write.kind === "save") {
-        const { dirty, insert } = madeAgain.has(key) ? {} : (write as Partial<typeof write>);
+        const { dirty, insert } = madeAgain.delete(key) ? ({} as Partial<typeof write>) : write;
         this.backend.save(write.model, write.record, write.ctx, dirty, insert);
       } else if (write.kind === "resave") this.backend.resave!(write.model, write.record, write.ctx);
       else if (lastSave.get(key)! > i) madeAgain.add(key);
       else this.backend.remove(write.model, write.record, write.ctx, write.where, write.unmet);
     });
   }
+}
+
+/** `writes`, held again in the same order. */
+function heldOf(writes: readonly HeldWrite[]): Held {
+  const held = new Held();
+  for (const write of writes) held.add(write);
+  return held;
 }

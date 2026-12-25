@@ -10,7 +10,7 @@ import { FakeD1 } from "../testing/fakeD1.testutil.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { text, integer, array, boolean } from "../properties/factories.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
-import { eq, gt, lte } from "../expressions/index.js";
+import { add, eq, field, gt, gte, lte } from "../expressions/index.js";
 import { inc, push, addToSet, pull, set } from "../repository/patch.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
@@ -181,6 +181,35 @@ describe("D1Backend under concurrent writers", () => {
     await twenty((i) => (i % 2 ? a : b).patch("s", { seen: push(`u${i}`) }));
     const [row] = await a.all().filter(eq("uuid", "s")).select({ seen: true });
     expect([...row!.seen].sort()).toEqual(Array.from({ length: 20 }, (_, i) => `u${i}`).sort());
+  });
+
+  it("holds a patch it computes itself to its guard, and to what it computes from", async () => {
+    const { d1, a, b, open } = await setup();
+    /** Another request writes, right after the row was read for the next patch. */
+    const meanwhile = (write: () => Promise<unknown>) => {
+      const prepare = d1.prepare.bind(d1);
+      d1.prepare = (sql: string) => {
+        const statement = prepare(sql);
+        const all = statement.all.bind(statement);
+        if (/^SELECT \*/.test(sql)) {
+          d1.prepare = prepare;
+          statement.all = (async () => {
+            const rows = await all();
+            await write();
+            return rows;
+          }) as typeof statement.all;
+        }
+        return statement;
+      };
+    };
+    await b.patch("s", { used: 10 });
+    meanwhile(() => b.patch("s", { used: 0 }));
+    expect(await a.patch("s", { seen: push("vip") }, { where: gte("used", 10) })).toBeNull();
+    meanwhile(() => b.patch("s", { used: 20, owner: "b" }));
+    expect(await a.patch("s", { ver: set(add(field("used"), 1)) })).toMatchObject({ ver: 21, used: 20, owner: "b" });
+    meanwhile(() => b.patch("s", { owner: "c" })); // (nothing the patch goes by)
+    expect(await a.patch("s", { seen: push("vip") }, { where: gte("used", 10) })).toMatchObject({ seen: ["vip"], owner: "c" });
+    expect(await (await open()).get("s")).toMatchObject({ used: 20, ver: 21, seen: ["vip"], owner: "c" });
   });
 
   it("refuses all but one racing create({ onConflict: 'fail' }), and reports an ignored one as not inserted", async () => {

@@ -296,8 +296,9 @@ without.
 
 ## Errors
 
-A refusal reaches the client with its code and details, as a typed error (`ValidationError`,
-`UniqueConstraintError`, `PolicyError`, `ScanLimitError`; others as `RemoteError` with the code). Anything else — a
+A refusal reaches the client with its code and details, as a typed error (`ValidationError`, `UniqueConstraintError`,
+`PolicyError`, `ScanLimitError`, `RemovalConditionError`, `TransactionConflictError`; others as `RemoteError` with the code, and
+all of a command as `CommandError`). Anything else — a
 driver error, a bug — reaches it as `BACKEND_ERROR: An internal error occurred.` (`COMMAND_ERROR` from a
 command, `SYNC_ERROR` from the sync adapter), so table names, hosts and stack traces stay on the server;
 log them through `onError`, on `BackendAdapter` and `SyncTargetAdapter` alike. A command's guard refuses with
@@ -331,8 +332,10 @@ See [MIGRATIONS.md](MIGRATIONS.md).
 - **Guards.** What must hold however many requests come at once (credits, stock, one coupon a customer) is a guarded
   `patch()`/`patchWhere()`, or a unique key. In an `orm.transaction` the guard holds as well: on Postgres and MySQL the
   second transaction waits for the first, and on the other stores it is refused at its end with a `TransactionConflictError`.
-  Give those that meet often `{ retries: 5 }`, and keep them short; a single `patch()` never has to be run again. What the
-  callback has read with `get()` or a query and compares by itself is held on no store. For transactions over several
+  Give those that meet `{ retries: 5 }`, and keep them short. That is enough for some twenty that want one record at the same
+  moment; for more, a single `patch()` never has to be run again. Write the records of a transaction in one order, by uuid say:
+  two that lock the same rows in opposite ones are a deadlock, which Postgres takes a second to notice (`deadlock_timeout`), each
+  time. What the callback has read with `get()` or a query and compares by itself is held on no store. For transactions over several
   records, several processes on Mongo need a replica set: a standalone server can't take one back safely beside others.
 - **Memory.** A repository keeps each record it has read, so that it is one instance, for as long as the repository
   lives. (`BackendAdapter` and `SyncTargetAdapter` read past it.) A manager that lives as long as the server, and whose

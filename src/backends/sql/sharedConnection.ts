@@ -85,13 +85,23 @@ export function sharedTransactions(control: ConnectionControl): <T>(fn: (nested:
     return level;
   };
 
+  /**
+   * Where one begins that is asked for inside `level`: in that, or in the one inside it that the calling code runs in. (That may be
+   * another manager's: `level` would wait for it, and it for this one.)
+   */
+  const inside = (level: Level): Level => {
+    const current = around();
+    for (let at: Level | undefined = context && current; at; at = at.parent) if (at === level) return current;
+    return level;
+  };
+
   const begin = <T>(parent: Level, fn: (nested: Nested) => Promise<T>, options?: TransactionOptions): Promise<T> => {
     const turn = parent.last.then(async () => {
       const own: Level = { parent, depth: parent.depth + 1, last: Promise.resolve() };
       const savepoint = savepointName(own.depth);
       const joined = await control.join(parent !== connection, savepoint);
       const outer = interactive;
-      const run = () => fn((inner) => begin(own, inner, { interactive: true }));
+      const run = () => fn((inner) => begin(inside(own), inner, { interactive: true }));
       try {
         if (!joined) await control.begin();
         if (options?.interactive) interactive = own;

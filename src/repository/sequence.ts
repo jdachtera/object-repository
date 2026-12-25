@@ -6,7 +6,7 @@
  *
  * Like a database sequence it is not transactional: a number is taken when `next()` resolves, even
  * inside `orm.transaction`, and not given back if the transaction rolls back (so numbers can have gaps,
- * never repeats). Reserve a block with `reserve(n)` to take several in one step.
+ * never repeats). Only on a single Postgres or MySQL connection is it part of the transaction open there. Reserve a block with `reserve(n)` to take several in one step.
  */
 import type { Backend, FieldSpec } from "../core/Backend.ts";
 import { RESERVED_MODEL_PREFIX, isSchemaAware, isUpserting } from "../core/Backend.ts";

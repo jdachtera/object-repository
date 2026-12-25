@@ -207,8 +207,8 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
   }
 
   /** Patch one record (see `patchMany`); a uuid that names none patches nothing. */
-  async patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<void> {
-    await this.patchMany(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
+  patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
+    return this.patchMany(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
   }
 
   /**

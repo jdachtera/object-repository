@@ -644,7 +644,11 @@ export type PatchOp =
  * wrote, carrying the record as stored after the write (the same holds for `patchMany` and `upsert`).
  */
 export interface PatchingBackend {
-  patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<void>;
+  /**
+   * Resolves to 0 where there is no record of that uuid, else to 1. (A backend may leave it out: then the repository takes the
+   * record to have been there.)
+   */
+  patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<number | void>;
 }
 
 /** Narrow a backend to the patching interface. */
@@ -740,13 +744,14 @@ export function isRewriting(backend: object): backend is RewritingBackend {
  * fields into an upserted document; `setOnInsert` already holds the declared ones).
  */
 export interface UpsertingBackend {
+  /** Resolves to the uuid of the record it has written, where the backend knows it: `set` may have moved it out of what `where` matches. */
   upsert(
     model: string,
     where: ExpressionNode,
     set: JsonObject,
     setOnInsert: JsonObject,
     ctx: Context
-  ): Promise<void>;
+  ): Promise<Uuid | void>;
 }
 
 /** Narrow a backend to the upserting interface. */

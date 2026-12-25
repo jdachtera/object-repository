@@ -8,7 +8,7 @@ import { createConnection } from "mysql2/promise";
 import { useEngines, withD1, withReplicaSet, type Engine } from "../testing/engines.testutil.js";
 import { RepositoryManager, type TransactionScope } from "./RepositoryManager.js";
 import { integer, relationToOne, text } from "../properties/factories.js";
-import { eq, inList } from "../expressions/index.js";
+import { all, eq, inList } from "../expressions/index.js";
 import { inc } from "./patch.js";
 import { withoutAsyncContext } from "./txContext.js";
 import { TransactionConflictError } from "../core/errors.js";
@@ -401,6 +401,44 @@ describe("what is served after an inner transaction was taken back", () => {
 });
 
 describe("an instance held in the outer transaction", () => {
+  on("is what it was once an inner one is taken back, but for what the application has changed on it", async (backend) => {
+    const { orm, stored } = await boot(backend);
+    /** What the inner one does with "a" before it fails, by its own repository (`other`) or the outer one's. */
+    const inside: Array<(own: Items, other: Items) => Promise<unknown>> = [
+      (own) => own.patch("a", { n: inc(10) }),
+      async (own, other) => (await other.patch("a", { n: inc(10) }), await own.get("a")),
+      async (own, other) => (await other.patch("a", { n: inc(10) }), await own.get("b")),
+      async (own, other) => (await other.patch("a", { n: inc(10) }), await own.all().sort("uuid").list(), await own.patch("a", { n: inc(10) })),
+      (own) => own.patchWhere(eq("uuid", "a"), { n: inc(10) }),
+      (own) => own.upsert(eq("uuid", "a"), { set: { n: 50 } }),
+      (own) => own.removeWhere(eq("uuid", "a")),
+      async (own, other) => (await other.removeWhere(eq("uuid", "a")), await own.get("a"), await own.create({ uuid: "a", name: "again", n: 9 }))
+    ];
+    let m = 0;
+    await orm.transaction(async (tx) => {
+      const own = mine(tx);
+      const a = (await own.get("a"))!;
+      for (const write of inside) {
+        a.m = ++m; // not saved: it stays
+        expect(await nameOf(tx.transaction(async (inner) => (await write(own, mine(inner)), await failing())))).toBe("inner");
+        expect([a.n, a.m]).toEqual([1, m]);
+        await own.save(a).persist();
+        await own.patch("a", { n: inc(1) });
+        expect([a.n, a.m]).toEqual([2, m]);
+        await own.patch("a", { n: inc(-1) });
+      }
+      // Saved by the outer one, patched by the inner one, which fails, and saved in another field.
+      a.n = 7;
+      own.save(a);
+      await nameOf(tx.transaction(async (inner) => (await mine(inner).patch("a", { n: inc(1) }), await own.patch("a", { m: inc(1) }), await failing())));
+      expect([a.n, a.m]).toEqual([7, m]);
+      a.name = "renamed";
+      own.save(a);
+    });
+    expect(await stored()).toBe("a7 b1");
+    expect(await define(backend).items.get("a")).toMatchObject({ n: 7, m, name: "renamed" });
+  });
+
   on("takes what one inside patches, also in a field saved before, and keeps an edit that isn't saved", async (backend) => {
     const { orm } = await boot(backend);
     await orm.transaction(async (tx) => {
@@ -446,6 +484,130 @@ describe("an instance held in the outer transaction", () => {
   });
 });
 
+/** `run`, while a transaction inside `tx` is open: that has done `during`, and goes on for a while, and then `fails` or not. */
+async function beside(tx: TransactionScope, during: (inner: TransactionScope) => Promise<unknown>, run: () => Promise<unknown>, fails = false): Promise<string> {
+  let written!: () => void;
+  const isWritten = new Promise<void>((resolve) => (written = resolve));
+  const inner = nameOf(tx.transaction(async (scope) => {
+    await during(scope).finally(written);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    if (fails) await failing();
+  }));
+  await isWritten;
+  await run();
+  return inner;
+}
+
+describe("what the outer one writes while an inner one runs", () => {
+  on("comes after what that writes, and nothing of either is lost", async (backend) => {
+    const { orm, items, stored } = await boot(backend);
+    await orm.transaction(async (tx) => {
+      const own = mine(tx);
+      const b = (await own.get("b"))!;
+      expect(await beside(tx, (inner) => mine(inner).patch("a", { n: inc(1) }), () => own.patch("a", { n: inc(1) }))).toBe("done");
+      await Promise.all([own.patchWhere(inList("uuid", ["a", "b"]), { n: inc(1) }), tx.transaction((inner) => mine(inner).patch("a", { n: inc(1) }))]);
+      // Saved, persisted or not.
+      await beside(tx, (inner) => mine(inner).patch("b", { n: inc(10), m: 1 }), async () => {
+        b.m = 5;
+        own.save(b).save(own.createInstance({ uuid: "c", name: "c", n: 1 }));
+      });
+      await beside(tx, (inner) => mine(inner).patch("c", { n: inc(10) }), () => own.persist());
+      expect(await own.getMany(["a", "b", "c"])).toMatchObject([{ n: 5 }, { n: 12, m: 5 }, { n: 11 }]);
+    });
+    expect([await stored(), (await define(backend).items.get("b"))?.m]).toEqual(["a5 b12 c11", 5]);
+    expect(await items.getMany(["a", "b"])).toMatchObject([{ n: 5 }, { n: 12, m: 5 }]);
+  });
+
+  on("stays where that fails", async (backend) => {
+    const { orm, stored } = await boot(backend);
+    await orm.transaction(async (tx) => {
+      const own = mine(tx);
+      const b = (await own.get("b"))!;
+      const told = await beside(tx, (inner) => mine(inner).patchWhere(inList("uuid", ["a", "b"]), { n: inc(10) }), async () => {
+        b.m = 5;
+        own.save(b);
+        expect((await own.patch("a", { n: inc(1) }))?.n).toBe(2);
+      }, true);
+      expect(told).toBe("inner");
+    });
+    expect([await stored(), (await define(backend).items.get("b"))?.m]).toEqual(["a2 b1", 5]);
+  });
+});
+
+describe("the writes that a callback has begun and not waited for", () => {
+  const writes: Record<string, (items: Items) => Promise<unknown>> = {
+    "a patch": (items) => items.patch("a", { n: inc(10) }),
+    "several at once": (items) => Promise.all(["a", "b"].map((uuid) => items.patch(uuid, { n: inc(10) }))),
+    "one after the other": async (items) => (await items.patch("a", { n: inc(10) }), await items.patch("b", { n: inc(10) })),
+    "a create()": (items) => items.create({ uuid: "c", name: "c", n: 1 }),
+    "an upsert()": (items) => items.upsert(eq("uuid", "a"), { set: { n: 11 } }),
+    "a removal": (items) => items.removeWhere(eq("uuid", "a")),
+    "a persist()": (items) => items.save(items.createInstance({ uuid: "c", name: "c", n: 1 })).persist()
+  };
+  for (const [name, write] of Object.entries(writes)) {
+    on(`are taken back with it where it throws meanwhile: ${name}`, async (backend) => {
+      const { orm, stored } = await boot(backend);
+      const running: Array<Promise<string>> = [];
+      const throws = (ms: number) => async (tx: TransactionScope) => {
+        const written = write(mine(tx));
+        running.push(nameOf(written));
+        await Promise.all([written, new Promise((_, reject) => setTimeout(reject, ms, new Error("inner")))]);
+      };
+      const late = new Promise((resolve) => setTimeout(resolve, 5));
+      await orm.transaction(async (tx) => {
+        for (const ms of [0, 1]) await nameOf(tx.transaction(throws(ms)));
+        await mine(tx).patch("b", { n: inc(1) });
+        await late;
+      });
+      expect(await stored()).toBe("a1 b2");
+      for (const ms of [0, 1]) await nameOf(orm.transaction(throws(ms))); // the outermost, too
+      await Promise.all(running);
+      expect(await stored()).toBe("a1 b2");
+    });
+  }
+
+  on("go with it where it returns, but for those begun after that", async (backend) => {
+    const { orm, stored } = await boot(backend);
+    const running: Array<Promise<string>> = [];
+    await orm.transaction(async (tx) => {
+      await tx.transaction(async (inner) => void running.push(nameOf(mine(inner).patch("a", { n: inc(1) }))));
+      const own = mine(tx);
+      running.push(nameOf((async () => (await own.patch("b", { n: inc(1) }), await new Promise((resolve) => setTimeout(resolve, 1)), await own.patch("b", { n: inc(1) })))()));
+    });
+    expect(await stored()).toBe("a2 b2");
+    expect(await Promise.all(running)).toEqual(["done", expect.stringMatching(/after the transaction ended/)]);
+  });
+});
+
+describe("what the outer one has saved and not persisted when an inner one begins", () => {
+  on("is refused to the outer one, not to the inner one alone", async (backend, { name }) => {
+    const { orm, parts, stored } = await boot(backend);
+    parts.save(parts.createInstance({ uuid: "p", held: { uuid: "a" } }));
+    await parts.persist();
+    const inDatabase = /Postgres|MySQL/.test(name) && !name.startsWith("hooks");
+    const attempt = (queue: (own: Items) => Promise<unknown>, persists: boolean) =>
+      nameOf(orm.transaction(async (tx) => {
+        const own = mine(tx);
+        await queue(own);
+        const told = await nameOf(tx.transaction((inner) => mine(inner).patch("b", { n: inc(1) })));
+        if (persists) expect(await nameOf(own.persist())).toMatch(/ReferenceRestrictError|UniqueConstraintError/);
+        return told;
+      }));
+    const removes = async (own: Items) => {
+      const [a, b] = [(await own.get("a"))!, (await own.get("b"))!];
+      b.m = 7;
+      own.save(b).remove(a);
+    };
+    expect(await attempt(removes, false)).toBe("ReferenceRestrictError");
+    expect(await stored()).toBe("a1 b1");
+    // Told by its own persist(), it may go on: with what the inner one has written.
+    expect(await attempt(removes, true)).toBe("done");
+    expect([await stored(), (await define(backend).items.get("b"))?.m]).toEqual(["a1 b2", 0]);
+    if (inDatabase) expect(await attempt(async (own) => own.save(own.createInstance({ uuid: "z", name: "a" })), false)).toBe("UniqueConstraintError");
+    expect(await stored()).toBe("a1 b2");
+  });
+});
+
 describe("what the patches of an inner transaction went by", () => {
   const batching = [...every.filter(({ name }) => !/Postgres|MySQL/.test(name)), ...layered.filter(({ name }) => name !== "an observer over Postgres")];
   on("is held to at the outermost commit, unless it was taken back; and it is the outermost that is run again", async (backend) => {
@@ -486,6 +648,24 @@ describe("what the patches of an inner transaction went by", () => {
 });
 
 describe("another manager's transaction over the same store", () => {
+  on("may have one of the first manager's inside it", async (backend) => {
+    const { orm, stored } = await boot(backend);
+    const theirs = define(backend);
+    await theirs.orm.ready();
+    const run = (fails: boolean) => orm.transaction(async (tx) => {
+      await mine(tx).patch("a", { n: inc(1) });
+      await theirs.orm.transaction(async (other) => {
+        await mine(other).patch("b", { n: inc(1) });
+        await orm.transaction((inner) => mine(inner).patch("a", { n: inc(1) }));
+      });
+      if (fails) await failing("back");
+    });
+    expect(await nameOf(run(false))).toBe("done");
+    expect(await stored()).toBe("a3 b2");
+    expect(await nameOf(run(true))).toBe("back");
+    expect(await stored()).toMatch(/^a3 b[23]$/); // (on one connection theirs is a part of the first one's)
+  });
+
   on("is one of its own, and what is written through the first manager in it is the first one's", async (backend) => {
     const { orm, items, stored } = await boot(backend);
     const theirs = define(backend);
@@ -502,6 +682,48 @@ describe("another manager's transaction over the same store", () => {
     expect(await nameOf(running)).toBe("back");
     expect(await stored()).toBe("a1 b1 t1");
   }, [...every, ...layered].filter(({ name }) => !name.includes("one connection"))); // (there theirs is a savepoint of the first)
+});
+
+describe("onDelete, in one transaction", () => {
+  const list = every;
+  for (const [kind, field] of [["restrict", "held"], ["cascade", "item"], ["setNull", "kept"]] as const) {
+    on(`goes by a reference that the transaction itself has written: ${kind}`, async (backend) => {
+      for (const how of ["create", "save", "persist"]) {
+        for (const isInside of [false, true]) {
+          const { orm, items, parts, stored, storedParts } = await boot(backend);
+          await parts.removeWhere(all());
+          const told = await nameOf(orm.transaction(async (tx) => {
+            const data = { uuid: "p", [field]: { uuid: "a" }, n: 1 };
+            if (how === "create") await its(tx).create(data);
+            else its(tx).save(its(tx).createInstance(data));
+            if (how === "persist") await its(tx).persist();
+            const removes = async (scope: TransactionScope) => {
+              if (how === "create") return void (await mine(scope).removeWhere(eq("uuid", "a")));
+              mine(scope).remove((await mine(scope).get("a"))!);
+              await mine(scope).persist();
+            };
+            await (isInside ? tx.transaction(removes) : removes(tx));
+          }));
+          expect(told).toBe(kind === "restrict" ? "ReferenceRestrictError" : "done");
+          expect([await stored(), await storedParts()]).toEqual(kind === "restrict" ? ["a1 b1", ""] : ["b1", kind === "cascade" ? "" : "p1"]);
+          expect((await define(backend).parts.get("p"))?.kept ?? null).toBeNull();
+          await items.removeWhere(all());
+        }
+      }
+    }, list);
+  }
+
+  on("removes a record once that hangs on one which is removed twice", async (backend) => {
+    const { orm, parts, stored, storedParts } = await boot(backend);
+    await parts.create({ uuid: "p", item: { uuid: "a" }, n: 1 });
+    await orm.transaction(async (tx) => {
+      for (const n of [1, 2]) {
+        await mine(tx).removeWhere(eq("uuid", "a"));
+        if (n === 1) await mine(tx).create({ uuid: "a", name: "a", n: 1 });
+      }
+    });
+    expect([await stored(), await storedParts()]).toEqual(["b1", ""]);
+  }, [...every, ...layered].filter(({ name }) => name !== "a store and its copy" && name !== "a server"));
 });
 
 describe("inside a client's command", () => {
@@ -551,8 +773,8 @@ describe("without AsyncLocalStorage (a browser)", () => {
           await nameOf(tx.transaction(async (inner) => {
             expect((await mine(inner).get("c"))?.n).toBe(1);
             await mine(inner).patch("a", { n: inc(1) });
-            await own.patch("b", { n: inc(1) }); // through the outer one's: part of the one that runs
-            await tx.transaction((innermost) => mine(innermost).patch("a", { n: inc(1) }));
+            await mine(inner).patch("b", { n: inc(1) });
+            await inner.transaction((innermost) => mine(innermost).patch("a", { n: inc(1) }));
             if (fails === "inner") await failing();
           }));
           await own.patch("a", { n: inc(10) });
@@ -562,6 +784,50 @@ describe("without AsyncLocalStorage (a browser)", () => {
       expect([await run("inner"), await stored()]).toEqual(["done", "a11 b1 c1"]);
       await define(backend).items.removeWhere(eq("uuid", "c"));
       expect([await run(""), await stored()]).toEqual(["done", "a23 b2 c1"]);
+    });
+  }, list);
+
+  on("what is written with the outer one's scope while an inner one runs is refused, for nothing tells where it belongs", async (backend) => {
+    await withoutAsyncContext(async () => {
+      const { orm, stored } = await boot(backend);
+      const told: string[] = [];
+      const beside = async (tx: TransactionScope) => {
+        const b = (await mine(tx).get("b"))!; // (reading is the outer one's)
+        const writes: Array<() => unknown> = [
+          () => mine(tx).patch("b", { n: inc(1) }), () => mine(tx).removeWhere(eq("uuid", "b")), () => mine(tx).create({ uuid: "c", name: "c", n: 1 }),
+          () => mine(tx).upsert(eq("uuid", "b"), { set: { n: 7 } }), () => mine(tx).persist(), () => mine(tx).save(b), () => mine(tx).remove(b),
+          () => tx.transaction((inner) => mine(inner).patch("b", { n: inc(1) }))
+        ];
+        for (const write of writes) told.push(await nameOf((async () => write())()));
+      };
+      await orm.transaction(async (tx) => {
+        // In it, and beside it.
+        let told!: () => void, go!: () => void;
+        const [isInside, isBeside] = [new Promise<void>((resolve) => (told = resolve)), new Promise<void>((resolve) => (go = resolve))];
+        const inner = nameOf(tx.transaction(async (inner) => {
+          await mine(inner).patch("a", { n: inc(10) });
+          await beside(tx);
+          told();
+          await isBeside;
+          await failing();
+        }));
+        await isInside;
+        await beside(tx);
+        go();
+        expect(await inner).toBe("inner");
+        // Those begun at once wait for each other all the same, and what is written before one begins isn't touched by it.
+        await Promise.all([
+          mine(tx).patch("b", { n: inc(1) }),
+          ...[1, 2, 3].map((i) => nameOf(tx.transaction(async (inner) => {
+            await mine(inner).patch("a", { n: inc(1) });
+            if (i === 2) await failing();
+          })))
+        ]);
+        await mine(tx).patch("b", { n: inc(1) });
+      });
+      expect(told.length).toBe(16);
+      for (const refusal of told) expect(refusal).toMatch(/without AsyncLocalStorage it can't be told/);
+      expect(await stored()).toBe("a3 b3");
     });
   }, list);
 });

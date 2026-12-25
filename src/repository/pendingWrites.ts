@@ -54,8 +54,10 @@ export class PendingWrites {
   private answered = 0;
   /** The transactions open on the same repositories, which may hold writes of these instances too. */
   private readonly transactions = new Set<PendingWrites>();
-  /** Puts back what a transaction has changed here ahead of its commit; run if its writes are dropped. */
-  private undo: Array<() => void> = [];
+  /** Puts back what a transaction has changed here ahead of its commit; run if its writes are dropped. `batch`: of what goes with that. */
+  private undo: Array<{ run: () => void; batch?: Batch }> = [];
+  /** What is to be done then after all of those, in this order. */
+  private dropped: Array<() => void> = [];
   /** The flushes of this queue that haven't settled (`exclusive`), and what settles, whatever they come to, once the last has. */
   private readonly flushes = new Set<Promise<unknown>>();
   private tail: Promise<unknown> = Promise.resolve();
@@ -160,7 +162,12 @@ export class PendingWrites {
 
   /** Whether `holder` has a write to `uuid` queued and not yet stored. */
   has(holder: InstanceHolder, uuid: Uuid): boolean {
-    if (this.unstored().some((writes) => writes.get(holder)?.has(uuid) && !writes.get(holder)!.get(uuid)?.isStored)) return true;
+    const isIn = (writes: TakenWrites) => {
+      const queued = writes.get(holder);
+      return queued !== undefined && queued.has(uuid) && !queued.get(uuid)?.isStored;
+    };
+    if (isIn(this.current.writes) || isIn(this.uncommitted)) return true;
+    for (const batches of [this.flying, this.waiting, this.asides]) for (const { writes } of batches) if (isIn(writes)) return true;
     return this.outer?.has(holder, uuid) ?? false;
   }
 
@@ -171,6 +178,22 @@ export class PendingWrites {
       if (write) return write;
     }
     return this.outer?.savedBy(holder, uuid);
+  }
+
+  /** Whether `holder` has a write to `uuid` that isn't stored yet, here or in a transaction that is open. */
+  isAwaited(holder: InstanceHolder, uuid: Uuid): boolean {
+    if (this.has(holder, uuid)) return true;
+    for (const tx of this.transactions) if (tx.isAwaited(holder, uuid)) return true;
+    return false;
+  }
+
+  /** The saves of records of `model` that are queued and go to the store with `batch` (all of them, where none is given), by uuid. */
+  saves(model: string, batch?: Batch): Map<Uuid, QueuedWrite> {
+    const found = new Map<Uuid, QueuedWrite>();
+    for (const { writes } of batch ? [batch] : [...this.flying, ...this.waiting, ...this.asides, this.current]) {
+      for (const [holder, queued] of writes) if (holder.model === model) for (const [uuid, write] of queued) if (write) found.set(uuid, write);
+    }
+    return found;
   }
 
   /** Whether a flush under way carries a write of `holder` to `uuid`. */
@@ -396,6 +419,7 @@ export class PendingWrites {
     this.landed(batch);
     if (committed) {
       this.undo = [];
+      this.dropped = [];
       this.answered = Math.max(this.answered, batch.retried);
     }
     const stored = new Map<string, JsonObject | null>();
@@ -409,13 +433,21 @@ export class PendingWrites {
     }
   }
 
-  /** The flush (or discard) of `batch` didn't store it, for `reason`: drop all of it from the identity maps. */
-  drop(batch: Batch, reason: unknown): void {
+  /**
+   * The flush (or discard) of `batch` didn't store it, for `reason`: drop all of it from the identity maps. In a transaction that is for
+   * what has been noted of each write (`onDrop`): an instance that was only brought up to a patch goes on to be the record's, as it was
+   * before. (With two of them, a later patch would show on one alone, and a save of the other write over it.) `isAll`: it is over.
+   */
+  drop(batch: Batch, reason: unknown, isAll = false): void {
     this.landed(batch);
     const refused = reason instanceof UniqueConstraintError || reason instanceof ReferenceRestrictError || reason instanceof TransactionConflictError;
     if (!refused && batch.writes.size > 0) this.rememberFailed(batch.writes);
-    for (const undo of this.undo.splice(0).reverse()) undo();
-    for (const [holder, queued] of batch.writes) for (const [uuid, write] of queued) if (!write?.isStored) holder.forget(uuid);
+    const isIts = (undo: { batch?: Batch }) => isAll || undo.batch === batch;
+    if (!this.inTransaction) for (const [holder, queued] of batch.writes) for (const [uuid, write] of queued) if (!write?.isStored) holder.forget(uuid);
+    const undone = this.undo.filter(isIts);
+    if (undone.length) this.undo = this.undo.filter((undo) => !isIts(undo));
+    for (const { run } of undone.reverse()) run();
+    if (isAll) for (const run of this.dropped.splice(0)) run();
   }
 
   private rememberFailed(writes: TakenWrites): void {
@@ -429,9 +461,14 @@ export class PendingWrites {
     }
   }
 
-  /** Have `undo` run if what is queued is dropped. */
-  onDrop(undo: () => void): void {
-    this.undo.push(undo);
+  /** Have `run` run if the transaction is taken back: or, for what `isQueued`, if that is refused before. */
+  onDrop(run: () => void, isQueued = false): void {
+    this.undo.push({ run, batch: isQueued ? this.current : undefined });
+  }
+
+  /** Have `run` run once the transaction has been taken back, after all of that. */
+  onDropped(run: () => void): void {
+    this.dropped.push(run);
   }
 
   /** The tracker of a transaction opened on these repositories, until `end`. */
@@ -451,8 +488,10 @@ export class PendingWrites {
   adopt(inner: PendingWrites): void {
     const batch = inner.take();
     inner.landed(batch);
+    this.end(inner);
     for (const [holder, writes] of batch.writes) for (const [uuid, write] of writes) note(this.uncommitted, holder, uuid, write);
-    this.undo.push(...inner.undo.splice(0));
+    for (const undo of inner.undo.splice(0)) this.undo.push(undo);
+    for (const run of inner.dropped.splice(0)) this.dropped.push(run);
   }
 }
 

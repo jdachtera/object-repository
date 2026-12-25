@@ -49,6 +49,10 @@ const MAX_HASH = 20_000;
  * everything else that changes the store under the cache clears every result.
  */
 export class QueryCache<T> {
+  /** How many change events all the repositories have heard: which of two things they know is the later one (`knownSince`). */
+  static events = 0;
+  /** The write baselines, each with how many that were as it was read, or told of. */
+  private static readonly known = new WeakMap<JsonObject, number>();
   private readonly instances = new Map<Uuid, T>();
   private readonly results = new Map<string, CachedResult<T>>();
   private readonly baseline = new Map<Uuid, JsonObject>();
@@ -126,7 +130,13 @@ export class QueryCache<T> {
    */
   setBaseline(uuid: Uuid, record: JsonObject): void {
     this.unhear(uuid);
-    this.baseline.set(uuid, { ...record });
+    const baseline = { ...record };
+    this.baseline.set(uuid, baseline);
+    QueryCache.known.set(baseline, QueryCache.events);
+  }
+  /** At which event `baseline`, a write baseline of any repository, was that its record was: it was read then, or told of. */
+  static knownSince(baseline: JsonObject): number {
+    return QueryCache.known.get(baseline) ?? 0;
   }
   /**
    * `setBaseline` for a record a change event tells of. One that nobody has loaded here is kept only among the last such:
@@ -167,21 +177,6 @@ export class QueryCache<T> {
   /** Apply an out-of-band change of the stored shape to every baseline (a migration dropped a field). */
   editBaselines(edit: (record: JsonObject) => void): void {
     for (const record of this.baseline.values()) edit(record);
-  }
-  /**
-   * What takes the cache back to what it is now, for reads that are to count for nothing. The instance of a record that has been
-   * read or written in between isn't served any more, for that may be on it.
-   */
-  keep(): () => void {
-    const [instances, baselines] = [new Map(this.instances), new Map(this.baseline)];
-    return () => {
-      const changed = new Set([...this.baseline].filter(([uuid, record]) => baselines.get(uuid) !== record).map(([uuid]) => uuid));
-      this.instances.clear();
-      for (const [uuid, instance] of instances) if (!changed.has(uuid) && this.baseline.has(uuid) === baselines.has(uuid)) this.instances.set(uuid, instance);
-      this.clearBaselines();
-      for (const [uuid, record] of baselines) this.baseline.set(uuid, record);
-      this.invalidateResults();
-    };
   }
   /** The uuids that have a write baseline. */
   baselineUuids(): Uuid[] {

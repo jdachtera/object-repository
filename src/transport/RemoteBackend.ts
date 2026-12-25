@@ -132,7 +132,9 @@ export class RemoteBackend implements Backend {
     } else delete this.vectorSearch;
     if (methods.includes("upsert")) {
       this.upsert = async (model, where, set, setOnInsert, ctx) => {
-        await this.remoteWrite("upsert", { model, where, set, setOnInsert }, ctx);
+        const written: Uuid[] = [];
+        await this.remoteWrite("upsert", { model, where, set, setOnInsert }, ctx, written);
+        return written[0];
       };
     } else delete this.upsert;
     if (!methods.includes("patchMany")) {
@@ -141,9 +143,7 @@ export class RemoteBackend implements Backend {
       return;
     }
     this.patchMany = (model, where, ops, ctx, written) => this.remotePatch(model, where, ops, ctx, written);
-    this.patch = async (model, uuid, ops, ctx) => {
-      await this.remotePatch(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
-    };
+    this.patch = (model, uuid, ops, ctx) => this.remotePatch(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
   }
 
   private remotePatch(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context, written?: Uuid[]): Promise<number> {

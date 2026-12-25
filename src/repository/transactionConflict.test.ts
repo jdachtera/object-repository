@@ -22,7 +22,7 @@ import { command, CommandError } from "../transport/command.js";
 import { SyncBackend } from "../sync/SyncBackend.js";
 import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
 import { withoutAsyncContext } from "./txContext.js";
-import type { Backend, ChangeEvent } from "../core/Backend.js";
+import { isTransactional, type Backend, type ChangeEvent } from "../core/Backend.js";
 import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
 import { seededRandom } from "../testing/random.testutil.js";
 
@@ -55,13 +55,13 @@ function on(list: readonly Engine[], title: string, run: (backend: Backend) => P
       }
       void name;
     },
-    60_000
+    Number(process.env.TXC_TIMEOUT ?? 60_000)
   );
 }
 
 type Ref = { uuid: string };
-const define = (backend: Backend) => {
-  const orm = new RepositoryManager({ backend });
+const define = (backend: Backend, readThrough?: boolean) => {
+  const orm = new RepositoryManager({ backend, readThrough });
   const accounts = orm.define({
     name: "txc_accounts",
     properties: {
@@ -106,6 +106,7 @@ async function boot(backend: Backend) {
   const stored = async (uuid = "a") => (await define(backend).accounts.get(uuid)) as Record<string, unknown> | null;
   return { orm, accounts, others, stored };
 }
+const isInDatabase = (backend: Backend): boolean => isTransactional(backend) && backend.capabilities.transactions;
 const outcomeOf = (running: Promise<unknown>) => running.then(() => "stored", (error: Error) => error.name);
 const CONFLICT = "TransactionConflictError";
 
@@ -310,6 +311,171 @@ async function raw(backend: Backend, uuid: string) {
   return (await backend.query({ model: "txc_accounts", where: eq("uuid", uuid).serialize(), order: [], paging: { start: 0 } }, ctx))[0]!;
 }
 
+describe("records that a transaction removes by a filter", () => {
+  on(every.filter(isolates), "are removed by one of several, which is told so", async (backend) => {
+    const { orm, accounts, stored } = await boot(backend);
+    await accounts.create({ uuid: "coupon", name: "free" });
+    const redeem = (uuid: string) => orm.transaction(async (tx) => {
+      if (!(await mine(tx).removeWhere(and(eq("uuid", "coupon"), eq("name", "free"))))) return "taken";
+      await mine(tx).patch(uuid, { credits: inc(10) });
+      return "redeemed";
+    }, { retries: 20 });
+    expect((await Promise.all(["a", "b", "c"].map(redeem))).sort()).toEqual(["redeemed", "taken", "taken"]);
+    const credits = await Promise.all(["a", "b", "c"].map(async (uuid) => (await stored(uuid))!.credits));
+    expect(credits.sort()).toEqual([10, 10, 20]);
+    expect(await stored("coupon")).toBeNull();
+  });
+
+  on(batching, "are held to the filter, and to nothing else", async (backend) => {
+    const { orm, others, stored } = await boot(backend);
+    const remove = (meanwhile: () => Promise<unknown>) => outcomeOf(orm.transaction(async (tx) => {
+      expect(await mine(tx).removeWhere(and(eq("uuid", "c"), gte("credits", 10)))).toBe(1);
+      await mine(tx).patch("a", { n: inc(1) });
+      await meanwhile();
+    }));
+    expect(await remove(() => others.patch("c", { credits: 9 }))).toBe(CONFLICT);
+    expect([await stored("a"), await stored("c")]).toMatchObject([{ n: 0 }, { credits: 9 }]);
+    await others.patch("c", { credits: 10 });
+    expect(await remove(() => others.patch("c", { name: "renamed" }))).toBe("stored");
+    expect([(await stored("a"))!.n, await stored("c")]).toEqual([1, null]);
+  });
+});
+
+describe("an upsert that several want to make", () => {
+  on(every.filter(isolates), "is made by one of them, where the match says of whom", async (backend) => {
+    const { orm, stored } = await boot(backend);
+    const claim = (name: string) => orm.transaction(async (tx) => {
+      await mine(tx).upsert(and(eq("uuid", "a"), eq("open", true)), { set: { open: false, name } });
+      return name;
+    }, { retries: 20 }).catch((error: Error) => error.name);
+    const outcomes = await Promise.all(["one", "two", "three"].map(claim));
+    const [winner] = outcomes.filter((outcome) => outcome !== "UniqueConstraintError");
+    expect(outcomes.filter((outcome) => outcome === "UniqueConstraintError").length).toBe(2);
+    expect(await stored()).toMatchObject({ open: false, name: winner, credits: 10 });
+  });
+
+  on(every.filter(isolates), "doesn't bring a record back that another one removes, with what that had", async (backend) => {
+    const { orm, others, stored } = await boot(backend);
+    for (let round = 0; round < 4; round++) {
+      await others.removeWhere(eq("uuid", "d"));
+      await others.create({ uuid: "d", name: "old", credits: 99 });
+      await Promise.all([
+        orm.transaction((tx) => mine(tx).upsert(eq("uuid", "d"), { set: { n: 1 } }), { retries: 20 }),
+        others.removeWhere(eq("uuid", "d"))
+      ]);
+      const left = await stored("d");
+      if (left) expect(left).toMatchObject({ uuid: "d", n: 1 });
+      expect(left?.credits ?? null).toBeNull();
+    }
+  });
+});
+
+describe("what a transaction's repositories show of a record", () => {
+  on(batching, "is what it has written, also after somebody else has stored another field", async (backend) => {
+    const { orm, others, stored } = await boot(backend);
+    await orm.transaction(async (tx) => {
+      const own = mine(tx);
+      const a = (await own.patch("a", { n: 5 }))!;
+      await others.patch("a", { name: "theirs" });
+      expect([a.n, a.name, await own.get("a") === a]).toEqual([5, "theirs", true]);
+      a.credits = 25;
+      await own.save(a).persist();
+      await others.patch("a", { rate: 0.5 });
+      expect([a.n, a.credits, a.rate]).toEqual([5, 25, 0.5]);
+      // An increment inside, and then a save of the instance in another field.
+      await tx.transaction((inner) => mine(inner).patch("a", { credits: inc(3) }));
+      expect([a.n, a.credits]).toEqual([5, 28]);
+      a.big = 1n;
+      own.save(a);
+    });
+    expect(await stored()).toMatchObject({ n: 5, name: "theirs", credits: 28, rate: 0.5, big: 1n });
+  });
+
+  on(batching, "is what somebody else has stored, once one inside that had written the same field is taken back", async (backend) => {
+    const { orm, others, stored } = await boot(backend);
+    await orm.transaction(async (tx) => {
+      const own = mine(tx);
+      const a = (await own.get("a"))!;
+      await own.patch("a", { credits: 11 });
+      const inner = tx.transaction(async () => {
+        await own.patch("a", { n: 5, credits: 12 });
+        await others.patch("a", { n: 7, name: "theirs" });
+        expect([a.n, a.credits, a.name]).toEqual([5, 12, "theirs"]);
+        await own.patch("a", { rate: 2 });
+        throw new TypeError("inner");
+      });
+      expect(await outcomeOf(inner)).toBe("TypeError");
+      expect([a.n, a.credits, a.name, a.rate, await own.get("a") === a]).toEqual([7, 11, "theirs", 0.1, true]);
+      a.big = 1n;
+      own.save(a);
+    });
+    expect(await stored()).toMatchObject({ n: 7, credits: 11, name: "theirs", rate: 0.1, big: 1n });
+  });
+
+  on(batching, "doesn't have an instance of the manager's, saved twice, undo what the scope's has patched in between", async (backend) => {
+    const { orm, accounts, others, stored } = await boot(backend);
+    await orm.transaction(async (tx) => {
+      const a = (await accounts.get("a"))!;
+      a.credits = 25;
+      await accounts.save(a).persist();
+      await others.patch("a", { rate: 0.5 });
+      await mine(tx).patch("a", { credits: inc(3) });
+      a.n = 20;
+      accounts.save(a);
+    });
+    expect(await stored()).toMatchObject({ credits: 28, n: 20, rate: 0.5 });
+  });
+});
+
+describe("one manager's transactions, and what else is done with it at once", () => {
+  for (const readThrough of [undefined, true, false]) {
+    on(batching, `a save of one field leaves what one that is open has patched (readThrough: ${readThrough})`, async (backend) => {
+      const { stored } = await boot(backend);
+      const { orm, accounts } = define(backend, readThrough);
+      let patched!: () => void, saved!: () => void;
+      const [isPatched, isSaved] = [new Promise<void>((resolve) => (patched = resolve)), new Promise<void>((resolve) => (saved = resolve))];
+      const transaction = orm.transaction(async () => {
+        await accounts.patch("a", { credits: inc(2), name: unset() });
+        patched();
+        await isSaved;
+      });
+      await isPatched;
+      const a = (await accounts.get("a"))!;
+      a.n = 9;
+      accounts.save(a);
+      saved();
+      await transaction;
+      await accounts.persist();
+      expect(await stored()).toMatchObject({ credits: 12, n: 9 });
+      expect((await stored())!.name ?? null).toBeNull();
+      expect([a.credits, (await accounts.get("a"))!.credits]).toEqual([12, 12]);
+    });
+  }
+
+  on(every.filter(isolates), "two that patch different fields of a record: it is served with both", async (backend) => {
+    const { orm, accounts, stored } = await boot(backend);
+    const a = (await accounts.get("a"))!;
+    for (const saves of [false, true]) {
+      const read: Array<() => void> = [];
+      const both = new Promise<void>((resolve) => read.push(resolve));
+      let count = 0;
+      const one = (write: (own: Accounts) => Promise<unknown>) => orm.transaction(async (tx) => {
+        if (saves) await mine(tx).get("a");
+        if (!isInDatabase(backend)) await write(mine(tx));
+        if (++count === 2) read[0]!();
+        await both;
+        if (isInDatabase(backend)) await write(mine(tx));
+      });
+      const save = (values: Partial<typeof a>) => async (own: Accounts) => own.save(Object.assign((await own.get("a"))!, values)).persist();
+      const change = saves ? [save({ n: 50 }), save({ credits: 50 })] : [(own: Accounts) => own.patch("a", { n: 20 }), (own: Accounts) => own.patch("a", { credits: inc(1) })];
+      await Promise.all(change.map(one));
+      const row = { n: saves ? 50 : 20, credits: saves ? 50 : 11 };
+      expect(await stored()).toMatchObject(row);
+      expect([a, await accounts.get("a")]).toMatchObject(isInDatabase(backend) ? [{}, row] : [row, row]);
+    }
+  });
+});
+
 describe("a refused transaction", () => {
   on(batching, "stores nothing, tells nobody, and leaves what others have queued to their persist()", async (backend) => {
     const { orm, accounts, others, stored } = await boot(backend);
@@ -361,6 +527,28 @@ describe("retries", () => {
     expect([await beaten(2, 3), runs]).toEqual(["stored", 3]);
     expect(await stored()).toMatchObject({ n: 701 });
     expect([await stored("run 0"), await stored("run 1"), await stored("run 2")]).toMatchObject([null, null, { name: "made" }]);
+  });
+
+  it("takes a number, from 0 on", async () => {
+    const { orm } = await boot(new InMemoryBackend());
+    let runs = 0;
+    for (const retries of [Number.NaN, -1, Number(undefined), "x" as never]) {
+      await expect(orm.transaction(async () => runs++, { retries })).rejects.toThrow(RangeError);
+    }
+    expect(runs).toBe(0);
+    await orm.transaction(async () => runs++, { retries: Infinity });
+    expect(runs).toBe(1);
+  });
+
+  on(every.filter(isolates), "a few are enough for twenty that want the same records", async (backend) => {
+    const { orm, stored } = await boot(backend);
+    const outcomes = await Promise.all(Array.from({ length: 20 }, () =>
+      outcomeOf(orm.transaction(async (tx) => {
+        await mine(tx).patch("a", { n: inc(1) });
+        await mine(tx).patch("b", { n: inc(1) });
+      }, { retries: 12 }))));
+    expect(new Set(outcomes)).toEqual(new Set(["stored"]));
+    expect([await stored("a"), await stored("b")]).toMatchObject([{ n: 20 }, { n: 20 }]);
   });
 
   on(every.filter(isolates), "not for any other error, one of the callback's own included", async (backend) => {

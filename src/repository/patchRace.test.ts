@@ -8,7 +8,7 @@ import { useEngines, onEveryEngine, withD1, withReplicaSet } from "../testing/en
 import { RepositoryManager } from "./RepositoryManager.js";
 import { inc, set } from "./patch.js";
 import { bigint, decimal, embedded, integer, relationToOne, text } from "../properties/factories.js";
-import { all, and, concat, field, includesText, isNull, lte, type Expression } from "../expressions/index.js";
+import { all, and, concat, eq, field, includesText, isNull, lte, type Expression } from "../expressions/index.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { UniqueConstraintError } from "../backends/util/unique.js";
 import { BackendAdapter } from "../transport/BackendAdapter.js";
@@ -204,6 +204,46 @@ describe("a write between a patch's read and its write", () => {
     expect(out).toEqual({ before: ["a", "b"], after: [["a", "2.00", "1", 2], ["b", "1.00", "2", 2], ["q", undefined, "undefined", null]] });
     return out;
   });
+
+  onEveryEngine(engines, "it says that it has written nothing, though the record is there by the time it is read back", async (backend) => {
+    const jobs = await seed(backend);
+    /** `backend`, with a record made right after a patch that has looked for it. */
+    const late = new Proxy(backend, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target) as unknown;
+        if (typeof value !== "function") return value;
+        if (key !== "patch" && key !== "patchMany") return value.bind(target);
+        return async (...args: unknown[]) => {
+          const told = await (value as (...args: unknown[]) => unknown).apply(target, args);
+          await jobs.create({ uuid: "late", title: "theirs", hits: 1 }, { onConflict: "ignore" });
+          return told;
+        };
+      }
+    });
+    const { jobs: mine } = define(late);
+    const out = [await mine.patch("late", { title: "mine" }), await mine.patch("gone", { title: "mine" }), (await jobs.get("late"))?.title];
+    expect(out).toEqual([null, null, "theirs"]);
+    expect((await mine.patch("late", { title: "mine" }))?.title).toBe("mine");
+    return out;
+  });
+
+  onEveryEngine(engines, "and of one that somebody else has removed since the transaction began", async (backend) => {
+    const jobs = await seed(backend);
+    const { orm, jobs: mine } = define(backend);
+    await orm.ready();
+    const told: unknown[] = [];
+    await orm.transaction(async (tx) => {
+      const own = tx.repository<typeof mine>("prc_jobs");
+      told.push((await own.patch("a", { hits: 5 }))?.hits);
+      await jobs.removeWhere(eq("uuid", "b"));
+      told.push(await own.patch("b", { hits: inc(1) }), await own.patch("b", { "stats.views": inc(1) } as never));
+      // (On MySQL a transaction goes on being shown it.) So another of that uuid can be made.
+      told.push((await own.create({ uuid: "b", title: "again" })).inserted);
+    });
+    told.push((await jobs.getMany(["a", "b"])).map(({ hits, title }) => [hits ?? null, title]));
+    expect(told).toEqual([5, null, null, true, [[5, "old"], [null, "again"]]]);
+    return told;
+  }, undefined, noRaces);
 
   it("writes nothing when one of the records would hold a value its field refuses", async () => {
     const backend = new InMemoryBackend();

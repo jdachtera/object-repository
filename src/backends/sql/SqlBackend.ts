@@ -54,6 +54,7 @@ import { notify } from "../../core/notify.ts";
 import { generateUuid } from "../../core/uuid.ts";
 import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { compareText } from "../../expressions/nodes.ts";
+import { namedPaths } from "../../expressions/names.ts";
 import { fieldsNamed, scan, scanPage } from "../util/scan.ts";
 import { asOne, asStored } from "../util/ontoStored.ts";
 import {
@@ -2492,8 +2493,8 @@ export class SqlBackend
   }
 
   /** Patch one record (see `patchMany`). A uuid that names no record patches nothing. */
-  async patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<void> {
-    await this.patchMany(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
+  patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
+    return this.patchMany(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
   }
 
   /**
@@ -2595,10 +2596,15 @@ export class SqlBackend
     }
   }
 
-  /** The patch as a compare-and-set per matching row (see `patchWithoutTransaction`). */
+  /**
+   * The patch as a compare-and-set per matching row (see `patchWithoutTransaction`): of the columns it changes, and those that it goes by,
+   * which the filter names and the expressions read.
+   */
   private async patchByCompareAndSet(model: string, plan: QueryPlan, ops: Record<string, PatchOp>, ctx: Context): Promise<JsonObject[]> {
     const candidates = await this.queryUuids({ ...plan, where: withoutValueExpressions(plan.where) }, ctx);
     const columns = this.columns(model);
+    const goneBy = new Set([...namedPaths(plan.where), ...Object.values(ops).flatMap((op) => (op.kind === "setExpr" ? namedPaths(op.value) : []))].map((path) => path.split(".")[0]!));
+    goneBy.delete("uuid");
     const written: JsonObject[] = [];
     for (const uuid of candidates) {
       for (let attempt = 1; ; attempt++) {
@@ -2617,13 +2623,19 @@ export class SqlBackend
           written.push(after);
           break;
         }
+        // (Of a field without a column, or that is there from before it had one, by what is beside the columns. Not of an integer past
+        // 2^53, which is rounded on its way from D1.)
+        const heldBy = new Set([...goneBy].flatMap((name) => ((stored[name] ?? null) === null ? [name, OVERFLOW_COLUMN] : [name])));
+        const held = columns.map((column, i) => ({ column, i, value: stored[column] ?? null }))
+          .filter(({ column, i, value }) => heldBy.has(column) && !changed.includes(i) && (!Number.isInteger(value) || Number.isSafeInteger(value)));
+        const asRead = [...changed.map((i) => ({ column: columns[i]!, value: old[i] })), ...held];
         const sql =
           `UPDATE ${this.dialect.ref(model)} SET ${changed.map((i) => `${this.dialect.column(columns[i]!)} = ?`).join(", ")} ` +
-          `WHERE ${this.dialect.column("uuid")} = ? AND ${changed.map((i) => `${this.dialect.column(columns[i]!)} IS ?`).join(" AND ")} RETURNING *`;
+          `WHERE ${this.dialect.column("uuid")} = ? AND ${asRead.map(({ column }) => `${this.dialect.column(column)} IS ?`).join(" AND ")} RETURNING *`;
         let rows: Record<string, unknown>[];
         try {
           rows = await this.exec.run(
-            ...statement(this.dialect, sql, [...changed.map((i) => next[i]), uuid, ...changed.map((i) => old[i])] as JsonValue[])
+            ...statement(this.dialect, sql, [...changed.map((i) => next[i]), uuid, ...asRead.map(({ value }) => value)] as JsonValue[])
           );
         } catch (error) {
           throw this.uniqueViolation(error) ?? error;
@@ -2683,7 +2695,9 @@ export class SqlBackend
     const kept: PersistedChange[] = [];
     for (const [model, changes] of groupByModel(inserts)) {
       const existing = new Set<string>();
-      for (const chunk of chunked(changes, this.rowsPer(1))) {
+      // (A MySQL transaction is shown the rows as they were when it began, those that have been removed since among them.)
+      const isOfItsBeginning = this.depth > 0 && this.dialect.name === "mysql";
+      for (const chunk of isOfItsBeginning ? [] : chunked(changes, this.rowsPer(1))) {
         const uuids = chunk.map((change) => String(change.record.uuid));
         const rows = await exec.run(
           this.dialect.finalize(`SELECT ${this.dialect.column("uuid")} AS uuid FROM ${this.dialect.ref(model)} WHERE ${this.dialect.column("uuid")} IN (${uuids.map(() => "?").join(", ")})`),
@@ -3027,8 +3041,15 @@ export class SqlBackend
   private async runScoped<T>(exec: SqlExecutor, fn: (tx: Backend) => Promise<T>, ctx: Context, depth: number): Promise<{ backend: SqlBackend; result: T }> {
     let failed: { error: unknown } | undefined;
     const backend = this.forTransaction(watched(exec, (error) => (failed ??= { error })), depth);
-    const result = await fn(backend);
-    for (let turn: unknown; turn !== backend.scopeTurn; ) await (turn = backend.scopeTurn); // one inside it that `fn` didn't wait for
+    /** What `fn` hasn't waited for. Sent once the transaction has ended, it would be stored whatever became of that. */
+    const settled = async () => {
+      for (let turn: unknown; turn !== backend.scopeTurn; ) await (turn = backend.scopeTurn);
+    };
+    const result = await fn(backend).catch(async (error: unknown) => {
+      await settled();
+      throw error;
+    });
+    await settled();
     if (backend.spoiled) throw backend.spoiled.error;
     // A statement was refused, and `fn` went on: the transaction may have ended with it. Postgres would answer the COMMIT
     // with a rollback, and no error; MySQL has rolled back on a deadlock.

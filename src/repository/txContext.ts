@@ -1,7 +1,9 @@
 import type { Backend } from "../core/Backend.ts";
 import type { PendingWrites } from "./pendingWrites.ts";
+import type { StoreQueue } from "./storeQueue.ts";
 import type { Repository, TransactionMode, TransactionState } from "./Repository.ts";
-import type { UnitOfWork } from "./unitOfWork.ts";
+import type { HeldRecord, UnitOfWork } from "./unitOfWork.ts";
+import type { Uuid } from "../core/types.ts";
 
 /**
  * The transaction a piece of code is running inside: `RepositoryManager.transaction` runs its callback
@@ -18,6 +20,12 @@ export interface ActiveTransaction {
   pending: PendingWrites;
   /** A write-batching transaction's: the writes it holds. */
   unit?: UnitOfWork;
+  /** Of a database's, inside another: the records that have been written in it, by model, as it has left them (`null`: removed). */
+  written?: Map<string, Map<Uuid, HeldRecord | null>>;
+  /** Whose flushes the change feed tells of that its own repositories hear (`StoreQueue.told`). */
+  store: StoreQueue;
+  /** How many change events had been heard when it began (`QueryCache.events`). */
+  began: number;
   /** Those of its scope, by model. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   repositories: ReadonlyMap<string, Repository<any>>;
@@ -31,8 +39,8 @@ export interface ActiveTransaction {
   /** The one inside it that is running: they take turns, each waiting for the `turn` of the one before. */
   child?: ActiveTransaction;
   turn?: Promise<unknown>;
-  /** Of a database's: which of its writes and of the ones inside it run at a time. */
-  turns?: Turns;
+  /** Which of its writes and of the ones inside it run at a time. */
+  turns: Turns;
   /** Why it can't be committed although its callback goes on: a part of it that failed couldn't be taken back by itself. */
   spoiled?: { reason: unknown };
   /** Set once the callback has returned or thrown: no other one begins inside it. */
@@ -48,24 +56,42 @@ export interface ActiveTransaction {
  * On a database's connection a savepoint takes back all that has run since. So the writes of a transaction and the transactions
  * inside it don't run at once: one inside it begins when the writes that run are done, and those made meanwhile wait for its end. (It
  * mustn't wait for one of these in turn.) What the outer one only reads isn't held up: it may see what isn't there in the end.
+ * Where the writes are held until the commit it is the same: two that compute from what they have read would both go by what was
+ * there before, and one of them be lost.
  */
 export class Turns {
   private open: Promise<void> | undefined;
-  private readonly writes = new Set<Promise<unknown>>();
+  /** The writes that have been called for, and those of them that run. */
+  private readonly called = new Set<Promise<unknown>>();
+  private readonly running = new Set<Promise<unknown>>();
+  private isOver = false;
 
   async write<T>(write: () => Promise<T>): Promise<T> {
-    while (this.open) await this.open;
-    const run = write();
-    this.writes.add(run);
+    if (this.isOver) {
+      throw new Error("A write was made after the transaction ended, by what its callback had left running, or with its repositories. Await there what belongs to it, or use the outer repository.");
+    }
+    const call = (async () => {
+      while (this.open) await this.open;
+      const run = write();
+      this.running.add(run);
+      return run.finally(() => this.running.delete(run));
+    })();
+    this.called.add(call);
     try {
-      return await run;
+      return await call;
     } finally {
-      this.writes.delete(run);
+      this.called.delete(call);
     }
   }
 
+  /** The callback has returned or thrown: no other write begins, and once this resolves none runs any more. */
+  async end(): Promise<void> {
+    this.isOver = true;
+    while (this.called.size) await Promise.allSettled(this.called);
+  }
+
   async inside<T>(inner: () => Promise<T>): Promise<T> {
-    while (this.writes.size) await Promise.allSettled(this.writes);
+    while (this.running.size) await Promise.allSettled(this.running);
     let done!: () => void;
     this.open = new Promise((resolve) => (done = resolve));
     try {
@@ -148,13 +174,9 @@ export const txContext = {
   },
   /**
    * The transaction that a call through the scope of `active` is part of: that one, or the one inside it that the calling code
-   * runs in. Without an async context, the one that runs inside it now: the calls made meanwhile are taken to be its.
+   * runs in. Without an async context that can't be told, and only the scope says it (`refuseBeside`).
    */
   innermost(active: ActiveTransaction): ActiveTransaction {
-    if (!storage) {
-      while (active.child && !active.child.closed) active = active.child;
-      return active;
-    }
     let current = txContext.around;
     while (current && (current.closed || !isWithin(current, active))) current = current.around;
     return current ?? active;
@@ -180,6 +202,26 @@ export function closedAfter(backend: Backend, active: ActiveTransaction): Backen
       };
     }
   });
+}
+
+/** The transaction inside `active`, or inside one of those and so on, that runs now, if any does. */
+export function runningInside(active: ActiveTransaction): ActiveTransaction | undefined {
+  let running: ActiveTransaction | undefined;
+  for (let child = active.child; child && !child.closed; child = child.child) running = child;
+  return running;
+}
+
+/**
+ * Without an async context, refuse to write (`what`) with the scope of `active` while a transaction inside that runs. Nothing tells whether the
+ * call is made in there or beside it. Beside it, it would have to wait for its end, and in there for itself; and taken to be a
+ * part of it, what is written beside it would be lost if it fails.
+ */
+export function refuseBeside(active: ActiveTransaction | undefined, what: string): void {
+  if (txContext.available || !active || !runningInside(active)) return;
+  throw new Error(
+    `${what} through the scope of a transaction while one inside it runs: without AsyncLocalStorage it can't be told whether that is meant to be ` +
+      "a part of the inner one. In there, use the scope that its callback was given; beside it, await it first."
+  );
 }
 
 /** Refuse the use of what a transaction gave its callback once it has ended. */

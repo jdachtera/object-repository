@@ -12,6 +12,7 @@ import { text, integer, date, array, relationToOne } from "../properties/factori
 import { and, eq, gt, inList, isNull } from "../expressions/builders.js";
 import { ValidationError } from "../properties/schema.js";
 import { onEveryEngine, useEngines, type Engine } from "../testing/engines.testutil.js";
+import { UniqueConstraintError } from "../backends/util/unique.js";
 import type { Backend } from "../core/Backend.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 
@@ -221,5 +222,17 @@ describe("a write of some fields of a record that is held with edits not saved y
     expect([back === removed, back?.title]).toEqual([true, "Draft"]);
     expect(await stored()).toEqual(["First", 1, "ann", null, null]);
     return stored();
+  });
+
+  onEveryEngine(engines, "it resolves the record it has written, also where that doesn't match any more", async (backend) => {
+    const { orm, books, stored } = await held(backend);
+    const claim = and(eq("uuid", "b"), eq("stock", 1));
+    const plain = (await books.upsert(claim, { set: { stock: 2 } })).stock;
+    const again = await orm.transaction((tx) => tx.repository<typeof books>("ups_books").upsert(and(eq("uuid", "b"), eq("stock", 2)), { set: { stock: 3 } }));
+    const made = await books.upsert(and(eq("uuid", "c"), eq("stock", 1)), { set: { stock: 5 }, setOnInsert: { title: "New" } });
+    await expect(books.upsert(claim, { set: { stock: 9 } })).rejects.toThrow(UniqueConstraintError);
+    const out = [plain, again.stock, made.stock, await stored()];
+    expect(out).toEqual([2, 3, 5, ["First", 3, "ann", null, null]]);
+    return out;
   });
 });

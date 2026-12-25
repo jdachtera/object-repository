@@ -86,11 +86,14 @@ function logged(store: Backend, pick: Random, failures: Failures, log: Entry[]):
         back(batch);
         const flushing = store.persist(context);
         back(since);
-        const saved = new Set((await flushing).saved.map(({ record }) => String(record.uuid)));
+        const saved = new Map((await flushing).saved.map((change) => [String(change.record.uuid), change]));
         flushes++;
-        for (const { model, record, dirty, insert } of batch.saves) {
-          const uuid = String(record.uuid);
-          if (insert === "ignore" && !saved.has(uuid)) continue;
+        for (const change of batch.saves) {
+          const uuid = String(change.record.uuid);
+          // (What a rewrite writes is only known by then.)
+          const isRewrite = "rewrite" in change;
+          if ((change.insert === "ignore" || isRewrite) && !saved.has(uuid)) continue;
+          const { model, record, dirty, insert } = isRewrite ? saved.get(uuid)! : change;
           const fields = dirty && !insert ? dirty : Object.keys(record);
           log.push({ flush: flushes, model, uuid, values: Object.fromEntries(fields.map((field) => [field, record[field]!])) });
         }

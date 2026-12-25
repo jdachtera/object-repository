@@ -23,10 +23,10 @@ import { InMemoryBackend } from "../backends/memory/InMemoryBackend.ts";
 import { declareModel } from "../backends/util/declaredModels.ts";
 import { Repository, TIMESTAMP_FIELDS, type SoftDeleteConfig, type TimestampFields, type TransactionMode, type TransactionState } from "./Repository.ts";
 import { PendingWrites } from "./pendingWrites.ts";
-import { backOff } from "./returning.ts";
+import { QueryCache } from "./QueryCache.ts";
 import { canSetApart, flushAlone, rejected } from "./storeQueue.ts";
 import { HELD, UnitOfWork, type Check } from "./unitOfWork.ts";
-import { beginInside, closedAfter, refuseEnded, Turns, txContext, type ActiveTransaction } from "./txContext.ts";
+import { beginInside, closedAfter, refuseBeside, refuseEnded, Turns, txContext, type ActiveTransaction } from "./txContext.ts";
 import { TransactionConflictError } from "../core/errors.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import { foldMistypedFilter } from "./storedForm.ts";
@@ -159,7 +159,9 @@ export interface TransactionOptions {
    * How often `fn` may be run again (default 0), in a new transaction after a short random pause, when the transaction was lost to
    * a concurrent one: a `TransactionConflictError` at the commit, or a deadlock or serialization failure that Postgres or MySQL
    * reports. Any other error is thrown at once. `fn` runs again as a whole, so what it does besides writing to this store, an email
-   * it sends say, is done again too: do that after the transaction.
+   * it sends say, is done again too: do that after the transaction. Read the records in it, for the same reason: an instance from
+   * outside that it changes keeps what the lost run has changed on it. The pause is longer each time (10 ms, 20 ms, and so on, on average),
+   * so 5 are enough for some twenty that want one record at once. A number from 0 on; anything else is refused.
    */
   retries?: number;
 }
@@ -204,6 +206,13 @@ export interface IndexDecl {
    */
   where?: Expression;
 }
+
+/**
+ * How long a transaction that was lost to a concurrent one waits before it runs again, at most (ms): twice as long each time. Where many
+ * want the same record one of them gets it at a time, so they have to spread out, over more than the commit of one takes.
+ */
+const FIRST_PAUSE = 10;
+const LONGEST_PAUSE = 1_000;
 
 /** How many records are read again at once before a commit that the store can't hold to them itself (`compare`). */
 const COMPARED_AT_ONCE = 500;
@@ -401,7 +410,8 @@ export class RepositoryManager {
    * A sequence: numbers handed out once each, across every process on this store — the portable
    * AUTO_INCREMENT. `await orm.sequence("posts").next()` takes the next one; `reserve(n)` a block.
    * Not transactional, like a database sequence: a number taken inside a transaction that rolls back is
-   * not given back (see `Sequence`).
+   * not given back (see `Sequence`). Only on a single Postgres or MySQL connection, instead of a pool, is it part of the
+   * transaction that is open there, and handed out again.
    */
   sequence(name: string, options?: SequenceOptions): Sequence {
     return new Sequence(this.backend, this.ctx, name, options);
@@ -434,7 +444,7 @@ export class RepositoryManager {
    * (On Mongo that flush is a multi-document transaction on a replica set, and its writes are undone on
    * failure elsewhere — see `MongoBackend.persist`.)
    *
-   * What a write-batching transaction's `patch`/`patchWhere`/`upsert` went by is **held** to the commit: that the record is there, the
+   * What a write-batching transaction's `patch`/`patchWhere`/`removeWhere`/`upsert` went by is **held** to the commit: that the record is there, the
    * fields a guard or filter names and those an operation or expression computes from, and the whole record with `returning`. Where
    * another writer has changed any of it since, nothing is stored and `transaction()` rejects with a `TransactionConflictError`: run it
    * again, or have `retries` do it (`TransactionOptions`). So a guard decides, and no increment is lost, as in a database's transaction,
@@ -444,7 +454,8 @@ export class RepositoryManager {
    * leaves a gap of moments.
    *
    * If `fn` throws, nothing it wrote is stored: the DB transaction rolls back, or the unit of work is
-   * dropped. Instances you mutated in memory are not reverted (re-fetch after a failure). Once it
+   * dropped. An instance you hold goes back to what it was before the library's own writes in there (`patch()` and the like), but
+   * keeps what you have changed on it, and one that was first read in there shows what that saw: re-fetch after a failure. Once it
    * commits, the outer repositories' cached instances take the committed values (except fields edited
    * and not yet saved here).
    *
@@ -458,20 +469,25 @@ export class RepositoryManager {
    *
    * Called in the callback of a transaction of the same manager, it is a **part of that one**: it sees what that has written, and what
    * it writes is stored when the outermost commits. If its `fn` throws, only that is taken back, and the outer one may catch the error
-   * and go on (on Postgres and MySQL it is a savepoint). Several begun at once run one after the other, and there the outer one's own
-   * writes wait for them meanwhile: an inner one that waits for such a write in turn never ends. Another manager's is independent.
+   * and go on (on Postgres and MySQL it is a savepoint). Several begun at once run one after the other, and the outer one's own
+   * writes wait for them meanwhile: an inner one that waits for such a write in turn never ends. Another manager's is independent, but
+   * on a single Postgres or MySQL connection, which has one transaction at a time: there all that is written meanwhile, whoever does,
+   * is part of the one that is open.
    *
    * Where the runtime has no `AsyncLocalStorage` (a browser), the transaction can't tell its own code
    * from a concurrent caller's, and falls back to covering the whole manager while it is open: outer
    * writes go to the backend's shared queue and commit with the transaction, a throw discards that
    * queue, and every outer `patch()`/`upsert()`/`create()` is refused meanwhile. Nor can it tell that a
-   * transaction begins inside another: `orm.transaction` is one of its own there, and `tx.transaction` a part of `tx`.
+   * transaction begins inside another: `orm.transaction` is one of its own there, and `tx.transaction` a part of `tx`. While that runs,
+   * writing with the scope of `tx` is refused, for it can't be told either whether that is done in the inner one or beside it.
    *
    * A batching backend must be able to drop its queue (`Backend.discardPending`), or the rolled-back
    * writes would be committed by the next `persist()`; a backend without it is refused.
    */
   async transaction<T>(fn: (tx: TransactionScope) => Promise<T>, options: TransactionOptions = {}): Promise<T> {
     if (this.txState.migrating) throw new Error(`transaction() while ${this.txState.migrating} is running on the same store. Wait for it to finish.`);
+    const { retries = 0 } = options;
+    if (!(retries >= 0)) throw new RangeError(`transaction(…, { retries }) takes how often to try again, a number from 0 on: got ${String(retries)}.`);
     let outer = txContext.current(this.txState);
     while (outer?.ending) outer = outer.parent; // (called by what its callback has left running)
     if (outer) return this.inside(outer, fn); // (what `retries` run again is the outermost)
@@ -480,8 +496,8 @@ export class RepositoryManager {
         return await this.outermost(fn);
       } catch (error) {
         const lost = this.refused.has(error as object) || isLostToAnother(error);
-        if (!lost || attempt > (options.retries ?? 0)) throw error;
-        await backOff(attempt);
+        if (!lost || attempt > retries) throw error;
+        await new Promise((resolve) => setTimeout(resolve, Math.random() * Math.min(FIRST_PAUSE * 2 ** attempt, LONGEST_PAUSE)));
       }
     }
   }
@@ -536,8 +552,7 @@ export class RepositoryManager {
     const { backend } = this;
     const taken = pending.take();
     for (const [{ model }, queued] of taken.writes) {
-      const rows = unit.heldRows(model);
-      for (const [uuid, write] of queued) if (write) queued.set(uuid, { ...write, within: rows.get(uuid) ?? undefined });
+      for (const [uuid, write] of queued) if (write) queued.set(uuid, { ...write, within: unit.row(model, uuid) ?? undefined });
     }
     const { flying } = this.pending.store;
     flying.add(taken); // for those who hear of its writes (`StoreQueue.told`)
@@ -559,7 +574,7 @@ export class RepositoryManager {
     } catch (thrown) {
       const error = await this.conflictIn(unit, thrown);
       if (error instanceof TransactionConflictError) this.refused.add(error);
-      pending.drop(taken, error);
+      pending.drop(taken, error, true);
       throw error;
     } finally {
       flying.delete(taken);
@@ -596,25 +611,32 @@ export class RepositoryManager {
   private inside<T>(outer: ActiveTransaction, fn: (tx: TransactionScope) => Promise<T>): Promise<T> {
     const turn = (outer.turn ?? Promise.resolve()).then(async () => {
       if (outer.ending) throw new Error("The transaction that this one is a part of has failed before its turn came.");
-      // What the outer one has queued comes before what the inner one writes, as it was made.
+      // What the outer one has queued comes before what the inner one writes, as it was made. If it is refused, that is for the
+      // outer one's own `persist()` to tell, or its end: whoever catches what the inner one fails with needn't know of it.
       const [repository] = outer.repositories.values();
-      if (repository && outer.pending.isQueued) await txContext.run(outer, () => repository.persist());
-      try {
-        if (outer.unit) {
-          const { result, active } = await this.inUnit(outer.pending, fn, outer);
-          const followers = [...outer.repositories.values(), ...(outer.guests ?? [])];
-          const written = followers.map((repository) => active.unit!.rowsInside(outer.unit!, repository.modelName));
-          active.unit!.finish();
-          outer.pending.adopt(active.pending);
-          followers.forEach((repository, i) => repository.takeOver(written[i]!, outer));
-          return result;
-        }
-        const { result, pending } = await outer.turns!.inside(() => this.inDatabase(outer.backend, outer.pending, fn, outer));
-        outer.pending.adopt(pending);
-        return result;
-      } finally {
-        outer.child = undefined;
+      if (repository && outer.pending.isQueued) {
+        await txContext.run(outer, () => repository.persist()).catch((error: unknown) => outer.pending.refuse(error));
       }
+      return outer.turns.inside(async () => {
+        try {
+          if (outer.unit) {
+            const { result, active } = await this.inUnit(outer.pending, fn, outer);
+            const unit = active.unit!;
+            const followers = [...outer.repositories.values(), ...(outer.guests ?? [])];
+            const written = followers.map((repository) => [...unit.rowsInside(outer.unit, repository.modelName).keys()]);
+            unit.finish();
+            outer.pending.adopt(active.pending);
+            // (As it is with what the outer one has written meanwhile.)
+            followers.forEach((repository, i) => repository.takeOver(new Map(written[i]!.map((uuid) => [uuid, outer.unit!.row(repository.modelName, uuid)!])), outer));
+            return result;
+          }
+          const { result, pending } = await this.inDatabase(outer.backend, outer.pending, fn, outer);
+          outer.pending.adopt(pending);
+          return result;
+        } finally {
+          outer.child = undefined;
+        }
+      });
     });
     outer.turn = turn.catch(() => {});
     return turn;
@@ -629,7 +651,7 @@ export class RepositoryManager {
   ): Promise<{ result: T; pending: PendingWrites }> {
     const pending = tracker.begin();
     const run = (txBackend: Backend) =>
-      this.run({ owner: this.txState, mode: "interactive", backend: txBackend, pending, turns: new Turns(), repositories: new Map() }, fn, outer);
+      this.run({ owner: this.txState, mode: "interactive", backend: txBackend, pending, store: pending.store, began: QueryCache.events, turns: new Turns(), repositories: new Map(), written: outer && new Map() }, fn, outer);
     // (One of somebody's own whose transactions know of none inside them: what fails takes the whole of it back.)
     const isNestable = !outer || (isTransactional(backend) && backend.capabilities.transactions);
     try {
@@ -639,7 +661,7 @@ export class RepositoryManager {
       if (!isNestable) outer.spoiled ??= { reason: error };
       // Rolled back: the instances its writes carried were never stored. Writes queued outside it are
       // left alone.
-      pending.drop(pending.take(), error);
+      pending.drop(pending.take(), error, true);
       tracker.end(pending);
       throw error;
     }
@@ -658,6 +680,9 @@ export class RepositoryManager {
       backend: unit.view,
       pending: tracker.begin(),
       unit,
+      store: this.pending.store,
+      began: QueryCache.events,
+      turns: new Turns(),
       repositories: new Map()
     };
     try {
@@ -665,7 +690,8 @@ export class RepositoryManager {
     } catch (error) {
       // The unit's writes, the outer repositories' made inside `fn` among them, are just dropped, with
       // the instances they carried.
-      active.pending.drop(active.pending.take(), error);
+      unit.leave();
+      active.pending.drop(active.pending.take(), error, true);
       tracker.end(active.pending);
       throw error;
     }
@@ -685,12 +711,16 @@ export class RepositoryManager {
       await inner();
       active.ending = true;
       await active.pending.finished(); // a persist() `fn` didn't wait for
+      await active.turns.end(); // nor for these: sent once the transaction has ended, they would be stored by themselves
+      const refused = active.pending.takeRefused();
+      if (refused) throw refused.reason;
       await this.settleRemovals(active);
       if (active.spoiled) throw active.spoiled.reason;
       return answer;
     } catch (error) {
       active.ending = true;
       await inner();
+      await active.turns.end();
       throw error;
     } finally {
       this.close(active);
@@ -754,6 +784,7 @@ export class RepositoryManager {
       transaction: async (fn) => {
         const outer = txContext.innermost(active);
         refuseEnded(outer.ending ? { ...outer, closed: true } : outer, "A transaction's scope (tx.transaction(…))");
+        refuseBeside(active, "transaction()");
         return this.inside(outer, fn);
       }
     };

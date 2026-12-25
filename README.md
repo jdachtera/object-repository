@@ -53,19 +53,21 @@ requests' writes never join it. On Postgres and MySQL the callback can read its 
 natively in a database transaction, and elsewhere as read-then-write into the unit of work — each sees the transaction's earlier
 writes, and all of them commit or roll back together.
 
-What a `patch`, `patchWhere` or `upsert` in a transaction went by still holds when that commits: a guard
+What a `patch`, `patchWhere`, `removeWhere` or `upsert` in a transaction went by still holds when that commits: a guard
 (`patchWhere(gte("credits", 10), { credits: inc(-10) })`) lets no more through than it says, and no `inc` is lost. Postgres and
 MySQL lock the rows, and a second transaction waits. **On the other stores a transaction is refused** where another writer, a
 second request of the same process too, has changed such a value or removed the record since it was read: nothing is stored, and
 `orm.transaction()` rejects with a `TransactionConflictError`. `orm.transaction(fn, { retries: 5 })` runs `fn` again then, in a
-new transaction, and after a deadlock on Postgres or MySQL as well. `fn` runs again as a whole, so do what isn't a write to the
-store, sending an email say, after the transaction. What `get()` and queries read isn't held on any store: put what has to be so
+new transaction, and after a deadlock on Postgres or MySQL as well. `fn` runs again as a whole, so read the records in it (an
+instance from outside keeps what the lost run has changed on it), and do what isn't a write to the store, sending an email say,
+after the transaction. What `get()` and queries read isn't held on any store: put what has to be so
 into the guard, and use a unique key to catch a racing insert.
 
 An `orm.transaction()` inside another is a part of it: it sees what that has written, and is stored when the outermost one
 commits. If its callback throws, only its own writes are taken back, and the outer one can catch that and go on. (A
-savepoint on Postgres and MySQL.) `tx.transaction(fn)` does the same, also in a browser, where `orm.transaction()` can't tell
-that it was called inside another one and is a transaction of its own.
+savepoint on Postgres and MySQL.) What the outer one writes while an inner one runs waits for its end. `tx.transaction(fn)` does
+the same, also in a browser, where `orm.transaction()` can't tell that it was called inside another one and is a transaction of its
+own. There, use the scope that each callback is given: writing with the outer one's while an inner one runs is refused.
 
 The instance type is inferred from the property map, so `createInstance`, filters and results are
 type-checked without codegen. `type User = Model<typeof users>` names it.
@@ -171,7 +173,7 @@ is refused, and `set(value)` stores any value as it is.
 write (detached snapshots), so of two concurrent `inc(1)`s each gets its own value. `orm.sequence(name,
 { start, step })` builds on it: `next()` and `reserve(n)` never hand out a number twice, across processes.
 Like a database sequence it is not transactional — a number taken in a transaction that rolls back is not
-given back. `removeWhere` removes only what still matches when it is removed: a session another request has just
+given back (but for a single Postgres or MySQL connection, whose open transaction takes it along). `removeWhere` removes only what still matches when it is removed: a session another request has just
 extended stays, and isn't counted.
 
 Filters, sorts, paging, counts and aggregates compile to native SQL or Mongo queries where the

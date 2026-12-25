@@ -204,8 +204,9 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
   // extend `Backend`, so it can't narrow the array — the `as` casts below are sound under that check.
   if (targets.every(isPatching)) {
     wrapped.patch = async (model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context) => {
-      await (primary as unknown as PatchingBackend).patch(model, uuid, ops, ctx);
+      const patched = await (primary as unknown as PatchingBackend).patch(model, uuid, ops, ctx);
       await fanSecondary((backend) => (backend as unknown as PatchingBackend).patch(model, uuid, ops, ctx));
+      return patched;
     };
   }
   if (targets.every(isMultiPatching)) {
@@ -217,8 +218,9 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
   }
   if (targets.every(isUpserting)) {
     wrapped.upsert = async (model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, ctx: Context) => {
-      await (primary as unknown as UpsertingBackend).upsert(model, where, set, setOnInsert, ctx);
+      const uuid = await (primary as unknown as UpsertingBackend).upsert(model, where, set, setOnInsert, ctx);
       await fanSecondary((backend) => (backend as unknown as UpsertingBackend).upsert(model, where, set, setOnInsert, ctx));
+      return uuid;
     };
   }
 

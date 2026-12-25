@@ -1839,17 +1839,20 @@ export class MongoBackend
    * backend drops its cached results and refreshes its write baseline. Like `persist`, each waits for the
    * model's indexes first (`ensure`), and keeps the TTL fields' date copies in step (`compileMongoUpdate`).
    */
-  async patch(model: string, uuid: string, ops: Record<string, PatchOp>, _ctx: Context): Promise<void> {
+  async patch(model: string, uuid: string, ops: Record<string, PatchOp>, _ctx: Context): Promise<number> {
     await this.ensure(model);
     this.refuseArrayOps(model, ops);
     const collection = this.db.collection(model);
     const key = keyFilter(uuid, this.identityFor(model));
     const { update, after } = compileMongoUpdate(this.storedOps(model, ops), this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
-    await this.turns.atomic(this.named(model, [uuid]), () => collection.updateOne(key, update)).catch((error: unknown) => {
+    const result = await this.turns.atomic(this.named(model, [uuid]), () => collection.updateOne(key, update)).catch((error: unknown) => {
       throw this.uniqueViolation(error) ?? error;
     });
+    const matched = result ? matchedCount(result) : 1; // (an acknowledged one always tells)
+    if (!matched) return 0;
     if (after) await collection.updateOne(key, after);
     await this.emitWritten(model, key);
+    return matched;
   }
 
   /**
@@ -1992,7 +1995,7 @@ export class MongoBackend
    * `uuid` (stored under the identity field) and the match's equality fields included; Mongo seeds an
    * upserted document from the filter's equality fields too, and `$setOnInsert` writes over them.
    */
-  async upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context): Promise<void> {
+  async upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context): Promise<Uuid | undefined> {
     await this.ensure(model);
     this.refuseArrayKeys(model, set, true);
     this.refuseArrayKeys(model, setOnInsert, true);
@@ -2052,17 +2055,19 @@ export class MongoBackend
       throw this.uniqueViolation(error) ?? error;
     }
     // An insert reports the new document's `_id` (the driver's `upsertedId`).
-    if (result?.upsertedId != null) await this.emitWritten(model, { _id: result.upsertedId });
-    else if (found) await this.emitWritten(model, { [field]: found[field] });
+    if (result?.upsertedId != null) return (await this.emitWritten(model, { _id: result.upsertedId }))[0];
+    return found && (await this.emitWritten(model, { [field]: found[field] }))[0];
   }
 
-  /** Read back the documents `filter` selects and announce each as `saved`, in its stored state. */
-  private async emitWritten(model: string, filter: MongoFilter): Promise<void> {
+  /** Read back the documents `filter` selects and announce each as `saved`, in its stored state. Resolves to their uuids. */
+  private async emitWritten(model: string, filter: MongoFilter): Promise<Uuid[]> {
     const docs = await this.db.collection(model).find(filter).toArray();
-    for (const doc of docs) {
+    return docs.map((doc) => {
       const record = fromStored(doc, model, this.identityFor(model), this.natives(model));
-      this.emit({ model, uuid: String(record.uuid), kind: "saved", record: asStored(record) });
-    }
+      const uuid = String(record.uuid);
+      this.emit({ model, uuid, kind: "saved", record: asStored(record) });
+      return uuid;
+    });
   }
 
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[], insert?: InsertMode): void {

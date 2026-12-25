@@ -166,6 +166,15 @@ export function together(first: QueuedWrite | undefined, then: QueuedWrite | und
 /** What `write` says of `instance`: another instance of the record needn't know what is saved of this one. */
 export function saveOf(instance: object, write: QueuedWrite): QueuedWrite | undefined {
   if (write.instance === instance) return write;
-  const own = (write.saves ?? [write]).filter((save) => !save.instance || save.instance === instance);
+  const own = (write.saves ?? [write]).filter((save) => isOf(instance, save));
   return own.reduce<QueuedWrite | undefined>(together, undefined);
 }
+
+/** The last of the saves that `write` is made of which says something of `instance`, and that `matches`. */
+export function lastSaveOf(instance: object, write: QueuedWrite, matches: (save: QueuedWrite) => boolean = () => true): QueuedWrite | undefined {
+  const saves = write.saves ?? [write];
+  for (let i = saves.length - 1; i >= 0; i--) if (isOf(instance, saves[i]!) && matches(saves[i]!)) return saves[i];
+  return undefined;
+}
+
+const isOf = (instance: object, save: QueuedWrite): boolean => !save.instance || save.instance === instance;

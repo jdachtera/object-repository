@@ -353,7 +353,10 @@ describe("what the comparison with the record last read must not miss", () => {
     });
     await expect(failing).rejects.toThrow("rolled back");
     expect(await row(backend, "doc", "b")).toMatchObject({ n: 2 });
-    await docs.save(patched!).persist(); // kept, and saved on its own
+    expect(patched).toBe(b);
+    expect(b.n).toBe(2); // as it is stored, and nothing of the application's to save
+    b.n = 3;
+    await docs.save(b).persist();
     expect(await row(backend, "doc", "b")).toMatchObject({ n: 3 });
   });
 

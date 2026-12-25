@@ -16,7 +16,7 @@ A transaction covers the code running inside the `orm.transaction(fn)` callback,
   commit, so call `persist()` first.
 
 A transaction on a store that writes it in one flush at the end (every one but Postgres and MySQL) is refused where what
-its patches went by has changed: `TransactionConflictError`. For each record that is: that it is there, the fields that the
+its patches and `removeWhere()` went by has changed: `TransactionConflictError`. For each record that is: that it is there, the fields that the
 guard or filter names, those that `inc`, `push` or an expression computes from, all of them with `{ returning: true }`, and for
 an `upsert()` that inserts under a uuid it was given, that there is none. The store compares them in the flush, as nobody else can write
 (`queueCheck`).
@@ -36,8 +36,11 @@ unit of work in front of the outer one's.
   outer one had written.
 - For users: it is stored, and its events are told, when the outermost commits, which is also the only one that can conflict
   and to which `retries` belongs. If it throws, its writes alone are taken back. Several begun at once run one after the
-  other. On Postgres and MySQL the outer one's own writes wait meanwhile, so one inside mustn't wait for such a write. Another
-  manager's transaction stays independent. Without `AsyncLocalStorage`, `tx.transaction(fn)` is how to begin one inside `tx`.
+  other, and the outer one's own writes wait meanwhile, so one inside mustn't wait for such a write. Another manager's transaction
+  stays independent, but for a single Postgres or MySQL connection: that has one transaction at a time, and all that is written on it
+  meanwhile is part of that. Without `AsyncLocalStorage`, `tx.transaction(fn)` is how to begin one inside `tx`. While that runs, a
+  write with the scope of `tx` is refused there: nothing tells whether it is made in the inner one or beside it, and in the one case
+  it would wait for itself, in the other be lost if that fails.
 
 ## 2. `patch()` and the identity map
 
