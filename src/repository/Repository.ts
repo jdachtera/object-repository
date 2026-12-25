@@ -457,7 +457,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         }
         QueryCache.events++;
         this.cache.hearBaseline(event.uuid, next);
-        if (isAsStored(told!) && next === told) this.exact.add(this.cache.getBaseline(event.uuid)!);
+        const heard = this.cache.getBaseline(event.uuid);
+        if (heard && isAsStored(told!) && next === told) this.exact.add(heard);
         // A soft-delete lands as a `saved` with the marker set — evict it from the identity map so the
         // next `get()`/relation load re-queries and the default live filter excludes it.
         if (this.softDelete && next[this.softDelete.field] != null) this.evictSoftly(event.uuid);
