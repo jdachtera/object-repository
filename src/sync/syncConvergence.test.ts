@@ -76,7 +76,7 @@ function expected(mode: Mode, log: readonly SyncChange[]): Record<string, JsonOb
   return out;
 }
 
-async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget: boolean; refuse: boolean }) {
+async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget: boolean; refuse: boolean; atomic: boolean }) {
   let state = seed * 2_654_435_761;
   const random = (n: number): number => {
     state = (Math.imul(state ^ (state >>> 15), 2_246_822_519) + 0x9e3779b9) | 0;
@@ -97,7 +97,7 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
   let calm = false;
   const users = new WhatUsersDid(mode === "based");
   const store = new InMemoryBackend();
-  const target = new BackendSyncTarget(store, { compareAndSet: mode === "based", ...(mode === "based" && seed % 2 ? { merge } : {}) });
+  const target = new BackendSyncTarget(store, { compareAndSet: mode === "based", atomic: () => options.atomic && mode !== "based", ...(mode === "based" && seed % 2 ? { merge } : {}) });
   // Under a read rule, here one that lets everything through, a pull answers the records as they stand.
   const wire = new RemoteSyncTarget(new InProcessTransport(new SyncTargetAdapter({ target, models: null, maxChanges: 1 + random(6), policy: { ...(seed % 2 ? { read: () => null } : {}), write: (_model, record) => record.tag !== "refused" } })));
   /** Every change the server ever stored. */
@@ -115,9 +115,9 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
       if (!calm && chance(5)) throw new Error("answer lost");
       return answer;
     },
-    push: async (changes, c) => {
+    push: async (changes, c, how) => {
       await lag();
-      const answer = await users.push(changes, () => wire.push(changes, c));
+      const answer = await users.push(changes, () => wire.push(changes, c, how));
       await lag();
       if (!calm && chance(lossy)) {
         users.lost(changes);
@@ -310,6 +310,11 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
   for (const d of devices) (d.local as Partial<{ close(): void }>).close?.();
 }
 
+/**
+ * Every so many histories: devices on SQLite, a log that forgets removals, a server that refuses some edits, and one that
+ * takes a push whole or not at all then (not in based mode: `unanswered-push-after-restart` in docs/OPEN_BUGS.md).
+ */
+const variant = (seed: number) => ({ sqlite: seed % 6 === 0, forget: seed % 3 === 0, refuse: seed % 4 === 0, atomic: seed % 8 === 0 });
 const SEEDS = Number(process.env.SYNC_CONVERGENCE_SEEDS ?? 150);
 const FROM = Number(process.env.SYNC_CONVERGENCE_FROM ?? 1);
 
@@ -318,6 +323,6 @@ describe.each(MODES)("replicas converge [%s]", (mode) => {
   afterEach(() => void vi.useRealTimers());
 
   it("under random histories", async () => {
-    for (let seed = FROM; seed < FROM + SEEDS; seed++) await run(mode, seed, { sqlite: seed % 6 === 0, forget: seed % 3 === 0, refuse: seed % 4 === 0 });
+    for (let seed = FROM; seed < FROM + SEEDS; seed++) await run(mode, seed, variant(seed));
   }, 600_000);
 });

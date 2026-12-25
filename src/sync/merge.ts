@@ -41,6 +41,17 @@ export function received(change: SyncChange): JsonObject {
 }
 
 /**
+ * What a removal is stored as: a versioned soft-delete rather than a hard one, so a later remove-vs-edit conflict can be
+ * arbitrated by comparing versions.
+ */
+export const tombstone = ({ uuid, version }: Pick<SyncChange, "uuid" | "version">): JsonObject =>
+  ({ uuid, [VERSION_FIELD]: version, [TOMBSTONE_FIELD]: true });
+
+/** A change as it is stored and handed on: a removal may come without its tombstone (from a server's own code, say). */
+export const withTombstone = (change: SyncChange): SyncChange =>
+  change.kind === "removed" && !change.record && change.version ? { ...change, record: tombstone(change) } : change;
+
+/**
  * What `incoming` makes of the record that stands as `local`: the record as it is then stored (a removal's is a
  * tombstone), `null` where it goes without a trace, or `undefined` where `local` stays as it is.
  *
@@ -55,9 +66,10 @@ export function applyChange(local: JsonObject | undefined, incoming: SyncChange,
     const localChange: SyncChange = { model: incoming.model, uuid: incoming.uuid, kind: "saved", record: local, version: versionOf(local) ?? "" };
     if (conflict(localChange, incoming) !== incoming) return undefined; // local wins
   }
-  // A versionless removal of an older peer carries no record: a hard delete. All others are stored with their
-  // version, so future conflicts compare correctly.
-  if (incoming.record) return received(incoming);
+  // A versionless removal of an older peer is a hard delete. All others are stored with their version, so future
+  // conflicts compare correctly.
+  const stored = withTombstone(incoming);
+  if (stored.record) return received(stored);
   return incoming.kind === "removed" ? null : undefined;
 }
 
@@ -136,10 +148,8 @@ export class LoggedRecord implements SyncLogged {
 
   add(change: SyncChange): void {
     if (change.kind === "removed" || isTombstone(change.record)) {
-      // One that came without its tombstone still has its version.
-      const { uuid, version } = change;
-      if (this.removed && version <= this.removed.version) return;
-      this.removed = change.record ? change : changeOf(change, { uuid, [VERSION_FIELD]: version, [TOMBSTONE_FIELD]: true });
+      if (this.removed && change.version <= this.removed.version) return;
+      this.removed = change.record ? change : changeOf(change, tombstone(change));
     } else {
       this.attempt(change);
       this.tried = null;

@@ -267,12 +267,13 @@ describe.each(MODES)("a log that forgets old removals [%s]", (mode) => {
 
   it("but not one its device has seen in the log since its answer was lost", async () => {
     if (mode === "based") return; // it goes again, and is refused as stale
-    for (const restarted of [false, true]) {
-      const { remote, target } = serve(mode);
+    for (const { restarted, maxChanges } of [{ restarted: false }, { restarted: true }, { restarted: true, maxChanges: 1 }]) {
+      const { remote, target } = serve(mode, { adapter: { maxChanges } });
       const { how, target: slow } = breaking(remote);
       const a = open(remote, "A", mode);
       let c = open(slow, "C", mode);
-      await a.notes.create({ uuid: "n2", title: "t0" });
+      for (const uuid of ["n2", "n3"]) await a.notes.create({ uuid, title: "t0" });
+      await a.sync(); // before its own in the log, which it so finds on the last of its pages
       await c.notes.create({ uuid: "n1", title: "C's" });
       how.lose = 1;
       await expect(c.sync()).rejects.toThrow("connection lost");
@@ -290,22 +291,79 @@ describe.each(MODES)("a log that forgets old removals [%s]", (mode) => {
       await target.compact({ keepRemovalsMs: 30 * DAY });
       how.lose = 0;
       await settle([c, a], 2);
-      for (const replica of [a, c]) expect([restarted, replica.nodeId, await uuids(replica), replica.heard]).toEqual([restarted, replica.nodeId, ["n2"], []]);
+      const where = { restarted, maxChanges };
+      for (const replica of [a, c]) expect([where, replica.nodeId, await uuids(replica), replica.heard]).toEqual([where, replica.nodeId, ["n2", "n3"], []]);
     }
   });
 
   it("a record made on a device that the server never had stays without what another of its uuid held", async () => {
     if (mode === "based") return; // it is a conflict once the other is pulled
-    const { remote, target } = serve(mode, { adapter: { maxChanges: 1 } });
-    const { how, target: slow } = watched(remote);
-    const [a, b, c] = [open(remote, "A", mode), open(remote, "B", mode), open(slow, "C", mode)];
-    await a.notes.create({ uuid: "n1", title: "A's", body: "A's" });
-    await a.sync();
-    await a.notes.create({ uuid: "n2", title: "t0" });
+    for (const edited of [false, true]) {
+      if (mode === "plain" && edited) continue; // it is the other one then, edited
+      const { remote, target } = serve(mode, { adapter: { maxChanges: 1 } });
+      const { how, target: slow } = watched(remote);
+      const [a, b, c] = [open(remote, "A", mode), open(remote, "B", mode), open(slow, "C", mode)];
+      await a.notes.create({ uuid: "n1", title: "A's", body: "A's" });
+      await a.sync();
+      await a.notes.create({ uuid: "n2", title: "t0" });
+      await settle([a, b], 1);
+      await c.notes.create({ uuid: "n1", title: "C's", tag: "C's" });
+      how.failAt = 2;
+      await expect(c.sync()).rejects.toThrow("connection lost"); // it has A's by then, and pushed nothing
+      if (edited) await c.edit("n1", { title: "C's, edited" });
+      later(1);
+      await a.remove("n1");
+      await a.sync();
+      later(100);
+      await a.edit("n2", { title: "t1" });
+      await a.sync();
+      await target.compact({ keepRemovalsMs: 30 * DAY });
+      await settle([c, a, b], 2);
+      const fresh = open(remote, "F", mode);
+      await fresh.sync();
+      const own = { uuid: "n1", title: edited ? "C's, edited" : "C's", tag: "C's" };
+      for (const replica of [a, b, c, fresh]) expect([edited, replica.nodeId, (await replica.rows())[0]]).toEqual([edited, replica.nodeId, own]);
+    }
+  });
+
+  it("what a first pull brought before it broke off goes too, where nothing is left in the log", async () => {
+    for (const restarted of [false, true]) {
+      const { remote, target } = serve(mode, { adapter: { maxChanges: 1 } });
+      const { how, target: slow } = watched(remote);
+      const a = open(remote, "A", mode);
+      let b = open(slow, "B", mode);
+      for (const uuid of ["n1", "n2"]) await a.notes.create({ uuid, title: "t0" });
+      await a.sync();
+      how.failAt = 2;
+      await expect(b.sync()).rejects.toThrow("connection lost");
+      expect(await uuids(b)).toEqual(["n1"]);
+      if (restarted) b = open(slow, "B", mode, { local: b.local });
+      later(1);
+      for (const uuid of ["n1", "n2"]) await a.remove(uuid);
+      await a.sync();
+      later(100);
+      await target.compact({ keepRemovalsMs: 30 * DAY });
+      await settle([b], 2);
+      expect([restarted, await uuids(b)]).toEqual([restarted, []]);
+      // It is told apart from here on as any other model's: of its bookkeeping, nothing else is left.
+      expect((await b.local.query(everything("_sync_state"), ctx)).map(({ uuid }) => String(uuid)).sort()).toEqual(["model:Note", "pulled"]);
+    }
+  });
+
+  it("nor does a removal of its device's keep a record there that another had made anew, and that is gone as well", async () => {
+    if (mode === "based") return; // refused: made from a version the server no longer has
+    const { remote, target } = serve(mode);
+    const { how, target: slow } = breaking(remote);
+    const [a, b, c] = [open(remote, "A", mode), open(slow, "B", mode), open(remote, "C", mode)];
+    for (const uuid of ["n1", "n2"]) await a.notes.create({ uuid, title: "t0" });
     await settle([a, b], 1);
-    await c.notes.create({ uuid: "n1", title: "C's" });
-    how.failAt = 2;
-    await expect(c.sync()).rejects.toThrow("connection lost"); // it has A's by then, and pushed nothing
+    await b.remove("n1");
+    later(1);
+    await a.remove("n1");
+    await a.notes.create({ uuid: "n1", body: "A's again" });
+    await a.sync();
+    how.cut = 1;
+    await expect(b.sync()).rejects.toThrow("connection lost"); // it has pulled that, and yet to push its removal
     later(1);
     await a.remove("n1");
     await a.sync();
@@ -313,28 +371,11 @@ describe.each(MODES)("a log that forgets old removals [%s]", (mode) => {
     await a.edit("n2", { title: "t1" });
     await a.sync();
     await target.compact({ keepRemovalsMs: 30 * DAY });
-    await settle([c, a, b], 2);
-    const fresh = open(remote, "F", mode);
-    await fresh.sync();
-    for (const replica of [a, b, c, fresh]) expect([replica.nodeId, (await replica.rows())[0]]).toEqual([replica.nodeId, { uuid: "n1", title: "C's" }]);
-  });
-
-  it("what a first pull brought before it broke off goes too, where nothing is left in the log", async () => {
-    const { remote, target } = serve(mode, { adapter: { maxChanges: 1 } });
-    const { how, target: slow } = watched(remote);
-    const [a, b] = [open(remote, "A", mode), open(slow, "B", mode)];
-    for (const uuid of ["n1", "n2"]) await a.notes.create({ uuid, title: "t0" });
-    await a.sync();
-    how.failAt = 2;
-    await expect(b.sync()).rejects.toThrow("connection lost");
-    expect(await uuids(b)).toEqual(["n1"]);
-    later(1);
-    for (const uuid of ["n1", "n2"]) await a.remove(uuid);
-    await a.sync();
-    later(100);
-    await target.compact({ keepRemovalsMs: 30 * DAY });
     await b.sync();
-    expect(await uuids(b)).toEqual([]);
+    expect(await uuids(b)).toEqual(["n2"]);
+    await c.notes.create({ uuid: "n1", title: "C's" });
+    await settle([c, b, a], 2);
+    for (const replica of [a, b, c]) expect([replica.nodeId, (await replica.rows())[0]]).toEqual([replica.nodeId, { uuid: "n1", title: "C's" }]);
   });
 
   it("a late removal of a record it forgot, or one that comes again, takes nothing from an edit brought in after it, on any device", async () => {

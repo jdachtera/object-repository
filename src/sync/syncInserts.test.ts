@@ -17,7 +17,7 @@ import { InProcessTransport } from "../transport/InProcessTransport.js";
 import { RemoteBackend } from "../transport/RemoteBackend.js";
 import { InMemorySyncTarget } from "./InMemorySyncTarget.js";
 import { SyncBackend } from "./SyncBackend.js";
-import { MODES, open, serve, settle, withClock, type Replica } from "./replicas.testutil.js";
+import { MODES, breaksOff, interrupted, open, serve, settle, withClock, type Replica } from "./replicas.testutil.js";
 
 const DEFAULTS = { uuid: "settings", title: "default", body: "default" };
 const seed = (replica: Replica) => replica.notes.create({ ...DEFAULTS }, { onConflict: "ignore" });
@@ -227,6 +227,96 @@ describe.each(MODES)("create() over a SyncBackend [%s]", (mode) => {
       expect([...b.heard, ...c.heard, ...d.heard]).toEqual([]);
     });
   }
+
+  it("nor does it matter how often one of its uuid was removed before", async () => {
+    // Node ids as long as a uuid: a suffix for each removal would make a version no server takes.
+    const id = (letter: string) => `${letter.repeat(8)}-${letter.repeat(4)}-4${letter.repeat(3)}-8${letter.repeat(3)}-${letter.repeat(12)}`;
+    for (const maxChanges of [undefined, 1]) {
+      const { remote, target } = serve(mode, { adapter: { maxChanges } });
+      const [b, c] = [open(remote, id("b"), mode), open(remote, id("c"), mode)];
+      for (let i = 0; i < 16; i++) {
+        await b.notes.create({ uuid: "day", body: `b${i}` });
+        await b.sync();
+        await b.remove("day");
+        await b.sync();
+      }
+      await c.notes.create({ uuid: "day", title: "new", tag: "c" });
+      await withClock(1_000, () => c.edit("day", { title: "newer" })); // later than all of them
+      await settle([c, b]);
+      for (const replica of [c, b]) expect([maxChanges, await replica.rows()]).toEqual([maxChanges, [{ uuid: "day", title: "newer", tag: "c" }]]);
+      expect([await c.outbox(), c.heard]).toEqual([[], []]);
+      expect((await target.latest("Note", "day", { identity: null }))!.version.length).toBeLessThan(100);
+    }
+  });
+
+  it("nor whether its device had pulled the other one, whose record goes with its removal", async () => {
+    if (mode === "based") return; // it is a conflict once the other is pulled
+    for (const { known, edited, restarted, late } of [
+      { known: false, edited: true, restarted: false, late: false },
+      { known: false, edited: true, restarted: true, late: true },
+      { known: true, edited: false, restarted: true, late: false }, // the log's first removal comes by again
+      { known: true, edited: true, restarted: true, late: true }
+    ]) {
+      const { remote } = serve(mode, { adapter: { maxChanges: 2 } });
+      const { meanwhile, target } = interrupted(remote);
+      const b = open(remote, "B", mode);
+      let c = open(target, "C", mode);
+      /** C pulls so many pages, is cut off, and so pushes nothing. */
+      const pulls = (pages: number): void => {
+        meanwhile.pulled = pages ? () => pulls(pages - 1) : breaksOff;
+      };
+      if (known) {
+        await b.notes.create({ uuid: "day", tag: "first" });
+        await settle([b, c], 1);
+        await b.remove("day");
+        await settle([b, c], 1);
+      }
+      for (const uuid of ["day", "n1", "n2", "n3"]) await b.notes.create({ uuid, body: "B's" });
+      await b.sync();
+      await withClock(1_000, () => c.notes.create({ uuid: "day", title: "C's" }));
+      pulls(1);
+      await expect(c.sync()).rejects.toThrow("connection lost");
+      if (restarted) {
+        c = open(target, "C", mode, { local: c.local });
+        pulls(known ? 2 : 1);
+        await expect(c.sync()).rejects.toThrow("connection lost");
+      }
+      expect((await c.rows()).find(({ uuid }) => uuid === "day")).toMatchObject(mode === "field" ? { title: "C's", body: "B's" } : {});
+      if (edited) await withClock(2_000, () => c.edit("day", { title: "C's, edited" }));
+      const removal = async () => {
+        await withClock(3_000, () => b.remove("day"));
+        await b.sync();
+      };
+      if (late) meanwhile.pulled = removal;
+      else await removal();
+      await settle([c, b]);
+      // Whole records don't tell what of them is whose: one edited with the other's on the screen is that, edited.
+      const mine = (await c.rows()).find(({ uuid }) => uuid === "day");
+      if (mode === "field") expect([known, edited, mine]).toEqual([known, edited, { uuid: "day", title: edited ? "C's, edited" : "C's" }]);
+      expect(await b.rows()).toEqual(await c.rows());
+      expect(await c.outbox()).toEqual([]);
+    }
+  });
+
+  it("nor whether its stamp was refused first, by a clock that ran ahead", async () => {
+    for (const { after, pulled } of [{ after: -1_000, pulled: false }, { after: 3_000, pulled: false }, { after: 3_000, pulled: true }]) {
+      if (mode === "based" && pulled) continue; // it is a conflict then
+      const { remote } = serve(mode);
+      const [b, c] = [open(remote, "B", mode), open(remote, "C", mode)];
+      await c.notes.create({ uuid: "day", title: "C's", tag: "c" });
+      await withClock(3_600_000, () => c.edit("day", { title: "C's, edited" }));
+      await b.notes.create({ uuid: "day", body: "B's" });
+      if (pulled) await b.sync();
+      await c.sync();
+      expect(c.heard).toEqual(["rejected VERSION_AHEAD day"]);
+      await b.sync();
+      await withClock(after, () => b.remove("day"));
+      await b.sync();
+      await settle([open(remote, "C", mode, { local: c.local }), b]);
+      const where = { after, pulled };
+      for (const replica of [c, b]) expect([where, await replica.rows()]).toEqual([where, [{ uuid: "day", title: "C's, edited", tag: "c" }]]);
+    }
+  });
 
   it("what its user does to it while it is pushed counts, though that removal beats the push", async () => {
     for (const then of ["edit", "remove"] as const) {

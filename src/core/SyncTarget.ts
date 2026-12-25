@@ -150,6 +150,7 @@ export interface SyncChange {
   model: string;
   uuid: Uuid;
   kind: "saved" | "removed";
+  /** The record as it was saved; a removal's is its tombstone, which a target makes itself where it is left out. */
   record?: JsonObject;
   /** Hybrid logical clock / version stamp for ordering and conflict resolution. */
   version: string;
@@ -202,6 +203,7 @@ export interface SyncPushResult {
    * removal a record stands at where the server took a field-level change of it that was made without knowing of that
    * (`_deleted` among its `fieldVersions` is older, or missing), whichever of the two is later. Only the client can tell an
    * edit, which brings the record back, from a record it has made anew under the uuid, which it then pushes as that.
+   * And in place of a removal that isn't the client's to make, or not any more, the one the record stands at.
    */
   conflicts: SyncChange[];
   /**

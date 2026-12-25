@@ -176,7 +176,7 @@ describe("durable sync stack (SyncBackend ⇄ transport ⇄ BackendSyncTarget)",
     // The log is append-only, so pull replays every version in seq order; the last for x is the tombstone.
     const forX = (await target.pull(null, ctx)).changes.filter((c) => c.uuid === "x");
     expect(forX.at(-1)!.kind).toBe("removed");
-    expect(forX.at(-1)!.record).toBeUndefined();
+    expect(forX.at(-1)!.record).toEqual({ uuid: "x", _version: v(3), _deleted: true }); // pushed without it, from in process
   });
 
   it("SyncTargetAdapter rejects non-sync methods and surfaces target errors", async () => {

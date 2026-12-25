@@ -1,5 +1,5 @@
 import type { Context } from "../core/types.ts";
-import { LoggedRecord, isUnaware, recordKey } from "./merge.ts";
+import { LoggedRecord, isUnaware, recordKey, withTombstone } from "./merge.ts";
 import { notifyAll } from "./notify.ts";
 import type {
   SyncChange,
@@ -56,7 +56,7 @@ export class InMemorySyncTarget implements SyncTarget {
     const before = this.log.length;
 
     try {
-      for (const sent of changes) {
+      for (const sent of changes.map(withTombstone)) {
         const key = recordKey(sent);
         const record = this.records.get(key) ?? new LoggedRecord();
         const change = options?.judge ? options.judge(sent, record) : sent;

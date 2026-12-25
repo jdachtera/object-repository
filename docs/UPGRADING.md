@@ -294,6 +294,9 @@ What an application on 3.0.0-rc.9 meets:
   an atomic server. One that stores field-level changes answers in `conflicts` the removal a record stands at, too, where
   the change it took was made without knowing of that (`SyncPushResult.conflicts`); without it, a record made anew under
   a removed one's uuid can come out mixed with that.
+- **A removal your server's code pushes** into a `BackendSyncTarget` or `InMemorySyncTarget` without a `record` comes
+  back with one, its tombstone (`{ uuid, _version, _deleted: true }`), in pulls, `history()`, `beforeCommit` and
+  `subscribe`.
 - **A device updated from rc.9** keeps for good what it has of a model of which the server's log names no
   record: it can't tell a model the server doesn't serve from one whose every record was removed and
   forgotten.

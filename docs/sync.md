@@ -107,10 +107,11 @@ which gives way.
 didn't know of brings the record back, on every device, with all the fields it had. A record created on a device
 that no push has carried to the server yet isn't what another device removed: that was an earlier record of the
 same uuid, and the new one stays, without anything the other held (field by field too, whichever of the two is
-later, and also where the removal reaches the server just before the new record does). Once a push has carried it
-there, or may have (its answer was lost), a later removal counts. Two devices' records of one uuid that the server
-has both had are one record: with `fieldLevel`, an edit of either that is later than a removal brings back what both
-held.
+later, and also where the removal reaches the server just before the new record does). Without `fieldLevel` nothing
+tells what of a record is whose: one edited here after the other was pulled stays as it is here. Once a push has
+carried it there, or may have (its answer was lost), a later removal counts. Two devices' records of one uuid that the
+server has both had are one record: with `fieldLevel`, an edit of either that is later than a removal brings back what
+both held.
 
 ## No overwritten edits (based mode)
 
@@ -341,8 +342,10 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
   through. `SyncBackend` drops the refused change from its outbox, takes the server's version (or drops
   its copy if the server has none it may see), and calls `onRejected`, whose `local` is the refused record as the
   user had it: the place to keep it for them. Earlier edits of the record still queued stay on the device and go on
-  their own (not in based mode, which pushes one change per record, nor where pushes are `atomic`). A change refused
-  only for its stamp (`VERSION_AHEAD`) keeps the edit and is pushed again under a new stamp.
+  their own (not in based mode, which pushes one change per record, nor where pushes are `atomic`: the device is then
+  back at what the server has). A change refused only for its stamp (`VERSION_AHEAD`) keeps the edit and is pushed again
+  under a new stamp, with those made meanwhile. A removal of a record that is removed already and isn't the user's to
+  remove comes to nothing, without a word.
 - **Versions are bounded.** The server refuses (`VERSION_AHEAD`) a version that isn't a well-formed HLC
   timestamp or is more than `maxClockSkewMs` (default 5 minutes) ahead of its clock, field versions
   included. A counter of more than six digits counts for the time it would carry over to.

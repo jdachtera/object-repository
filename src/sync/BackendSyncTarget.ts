@@ -25,7 +25,7 @@ import { sameValue } from "../repository/patch.ts";
 import type { SyncJudge, SyncRejection } from "../core/SyncTarget.ts";
 import { FIELD_VERSIONS_FIELD, SYSTEM_CONTEXT, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
 import { HybridLogicalClock, hlcInPlace, hlcIsEdit, hlcMadeAt, hlcNode, hlcPast } from "./hlc.ts";
-import { fieldOf, isData, isUnaware, LoggedRecord, recordKey, restamped, versionsOf } from "./merge.ts";
+import { fieldOf, isData, isUnaware, LoggedRecord, recordKey, restamped, versionsOf, withTombstone } from "./merge.ts";
 import { refusing } from "./refusedPush.ts";
 
 /** What a `merge` hook is given: the record at the change's base, the pushed change, and the stored one it missed. */
@@ -594,7 +594,7 @@ export class BackendSyncTarget implements SyncTarget {
 
   async push(changes: SyncChange[], ctx: Context, options?: SyncPushOptions): Promise<SyncPushResult> {
     // Serialize pushes: seq assignment + the read-then-append conflict check must not interleave.
-    return this.alone(() => this.applyPushFitting(changes, ctx, options?.judge));
+    return this.alone(() => this.applyPushFitting(changes.map(withTombstone), ctx, options?.judge));
   }
 
   /** (Not where a subclass, or a wrapper, has a `push` of its own: that may not hand the judge on.) */
@@ -712,7 +712,8 @@ export class BackendSyncTarget implements SyncTarget {
     const stored = await this.latestRows(changes);
     const logged = judge || this.stamp ? await this.readLogged(changes, stored) : undefined;
     // Read after those: a removal another process dropped before they were read is told of here.
-    let { version: forgotten } = await this.forgotten();
+    const { version: isGoneBy } = await this.forgotten();
+    let forgotten = isGoneBy;
     // Field-level changes made without knowing of a stored removal, which some of them beat.
     const unaware: SyncChange[] = [];
     // Changes without a base that are stored as something else than they were sent.
@@ -799,8 +800,10 @@ export class BackendSyncTarget implements SyncTarget {
       const version = latest.get(key) ?? current?.version;
       if (unknown && change.kind === "removed") {
         // Nothing of the record is left to remove. Stored past what the log has forgotten, it would beat every edit until then.
+        // (Its device may have the record as another made it anew meanwhile: that was removed by then, too.)
         acknowledged.push(change.uuid);
         known.push(change);
+        altered.push(withTombstone({ model: sent.model, uuid: sent.uuid, kind: "removed", version: isGoneBy }));
       } else if (change.fieldVersions && change.kind === "saved" && record.covers(change)) {
         // Nothing of it is new here: it was pushed before, and the answer was lost.
         acknowledged.push(change.uuid);
@@ -1384,14 +1387,15 @@ const guard = ({ fieldVersions, version }: SyncChange, seq: number): string =>
   fieldVersions || !version || version.startsWith("#") ? `#${seq}` : version;
 
 function toChange(row: ChangeRow): SyncChange {
-  return {
+  // (A log up to 3.0.0-rc.12 may have removals without one.)
+  return withTombstone({
     model: row.srcModel,
     uuid: row.srcUuid,
     kind: row.kind,
     record: row.record ?? undefined,
     version: row.version,
     fieldVersions: row.fieldVersions ?? undefined
-  };
+  });
 }
 
 /**
