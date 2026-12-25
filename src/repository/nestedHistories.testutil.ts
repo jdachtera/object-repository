@@ -2,45 +2,78 @@
  * One random program of transactions, and of transactions inside those, against a plain model of what each leaves behind
  * (`transactionModel.testutil.ts`). Transactions fail at every depth, and whoever is around them catches that or fails as well. They write
  * through the scope of the one that runs, of any around it, or the manager's own repository, one step after the other or several at once,
- * while others (the same manager outside of it, and another one) read and commit between the steps. Instances are held on to from
- * anywhere, changed, and saved later through any of these repositories, in the transaction they are from, one inside it, a later one, or none.
+ * while others (the same manager outside of it, another one, or one that has just been started) read and commit between the steps, and
+ * while the outermost is being stored or refused, after which it may run again. Instances are held on to from anywhere, changed, and saved
+ * later through any of these repositories, in the transaction they are from, one inside it, a later one, or none. The records reference
+ * others (people), embed one, and have a computed field.
  *
- * What each call answers, what is read inside and outside after each step, what instances show at the end of each transaction, and what is
- * stored in the end have to be what the model says.
+ * What each call answers, what is read inside and outside after each step, what instances show at the end of each transaction, what live
+ * queries tell, and what is stored in the end have to be what the model says.
  */
 import { inspect, isDeepStrictEqual } from "node:util";
 import { RepositoryManager, type TransactionScope } from "./RepositoryManager.js";
 import type { Repository } from "./Repository.js";
-import { integer } from "../properties/factories.js";
-import { eq, gte } from "../expressions/index.js";
+import { computed, integer, relationToMany, relationToOne } from "../properties/factories.js";
+import { eq, gte, lt } from "../expressions/index.js";
 import { inc } from "./patch.js";
 import { TransactionConflictError } from "../core/errors.js";
 import { isTransactional, type Backend } from "../core/Backend.js";
 import { seededRandom } from "../testing/random.testutil.js";
-import { FIELDS, World, type Field, type Held, type Row } from "./transactionModel.testutil.js";
+import { FIELDS, NUMBERS, rowOf, World, type Field, type Held, type Row, type Shown } from "./transactionModel.testutil.js";
 
 const { AsyncLocalStorage } = process.getBuiltinModule("node:async_hooks") as typeof import("node:async_hooks");
 
 const UUIDS = ["a", "b", "c", "d", "e"];
+const PEOPLE = ["p", "q", "r", "s", "t", "u", "v", "w"];
 const MAX_DEPTH = 4;
+/** A live query is of the records whose `n` is more, another one of the others. */
+const HIGH = 1_000_000;
+
+interface Person {
+  uuid: string;
+  n: number;
+}
+interface House {
+  uuid?: string;
+  number: number;
+}
+const PROPERTIES = {
+  n: integer(),
+  m: integer(),
+  j: integer(),
+  double: computed((row: { n: number }) => row.n * 2),
+  owner: relationToOne<Person>({ model: "nhi_people" }),
+  friends: relationToMany<Person>({ model: "nhi_people" }),
+  house: relationToOne<House>({ model: "nhi_houses", storage: "embed" })
+};
+type Items = Repository<typeof PROPERTIES>;
+type Item = NonNullable<Awaited<ReturnType<Items["get"]>>>;
 
 const define = (backend: Backend, isSoft: boolean, timestamps: boolean, readThrough?: boolean) => {
   const orm = new RepositoryManager({ backend, readThrough });
-  const properties = { n: integer(), m: integer(), j: integer() };
-  const items = orm.define({ name: `nhi_${isSoft ? "notes" : "items"}${timestamps ? "_t" : ""}`, softDelete: isSoft, timestamps, properties });
-  return { orm, items: items as unknown as Items };
+  const people = orm.define({ name: "nhi_people", properties: { n: integer() } });
+  const houses = orm.define({ name: "nhi_houses", properties: { number: integer() } });
+  const name = `nhi_${isSoft ? "notes" : "items"}${timestamps ? "_t" : ""}`;
+  const items = orm.define({ name, softDelete: isSoft, timestamps, properties: PROPERTIES }) as unknown as Items;
+  return { orm, items, people, houses };
 };
-type Property = ReturnType<typeof integer>;
-type Items = Repository<{ n: Property; m: Property; j: Property }>;
-type Item = NonNullable<Awaited<ReturnType<Items["get"]>>>;
+type People = ReturnType<typeof define>["people"];
 
-const NEW: Row = { n: 1, m: 1, j: 1, gone: false };
-const fieldsOf = (row: Partial<Record<Field, number>> | null | undefined) => (row ? { n: row.n, m: row.m, j: row.j } : null);
+const NEW: Row = rowOf({ n: 1, m: 1, j: 1 });
+const fieldsOf = (item: Item | null | undefined): Shown | null =>
+  item
+    ? {
+        n: item.n, m: item.m, j: item.j, owner: item.owner?.uuid ?? null, friends: (item.friends ?? []).map(({ uuid }) => uuid),
+        house: item.house?.number ?? null
+      }
+    : null;
+const numbersOf = (row: { n: number; m: number; j: number }) => ({ n: row.n, m: row.m, j: row.j });
 class Failed extends Error {}
 
-/** A repository that a step may use, and how the log names it. */
+/** The repositories that a step may use, and how the log names them. */
 interface Via {
   items: Items;
+  people: People;
   name: string;
 }
 
@@ -49,22 +82,34 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
   const random = seededRandom(seed);
   const pick = <T>(list: readonly T[]): T => list[Math.floor(random() * list.length)]!;
   const isBatching = !(isTransactional(backend) && backend.capabilities.transactions);
+  const isAtomic = backend.capabilities.transactions;
   /** A MySQL transaction goes on reading what was there at its first read. */
   const isSnapshot = !isBatching && (backend as { dialect?: { name?: string } }).dialect?.name === "mysql";
   const [isSoft, timestamps] = [random() < 0.3, random() < 0.3];
-  const { orm, items } = define(backend, isSoft, timestamps, pick([undefined, isBatching ? pick([true, false]) : undefined]));
+  const readThrough = pick([undefined, isBatching ? pick([true, false]) : undefined]);
+  const { orm, items, people, houses } = define(backend, isSoft, timestamps, readThrough);
   const other = define(backend, isSoft, timestamps);
   await orm.ready();
   await other.orm.ready();
-  await items.removeWhere(gte("n", -1000), { hard: true });
+  await other.items.removeWhere(gte("n", -1000), { hard: true });
   const world = new World<Item>(isSoft, timestamps);
-  for (const uuid of UUIDS.slice(0, 3)) {
-    await items.create({ uuid, n: 5, m: 5, j: 5 });
-    world.create(uuid, { n: 5, m: 5, j: 5, gone: false });
+  await other.people.patchWhere(gte("n", 2), { n: 1 }); // (what the program before has left)
+  for (const uuid of PEOPLE) {
+    if (!(await other.people.get(uuid))) await other.people.create({ uuid, n: 1 });
+    world.people.set(uuid, 1);
+  }
+  for (const [i, uuid] of UUIDS.slice(0, 3).entries()) {
+    const [owner, friends] = [PEOPLE[i]!, [PEOPLE[i + 1]!]];
+    const house = other.houses.createInstance({ number: 5 });
+    const related = { owner: await other.people.get(owner), friends: await other.people.getMany(friends), house };
+    await other.items.create({ uuid, n: 5, m: 5, j: 5, ...related } as Partial<Item>);
+    world.create(uuid, rowOf({ n: 5, m: 5, j: 5, owner, friends, house: 5 }));
   }
   /** Another value each time: what is written again as it is known to be stored isn't written. */
-  let edits = 0;
-  const manager: Via = { items, name: "the manager's" };
+  let values = 0;
+  const value = () => (values += 1000) + (random() < 0.5 ? HIGH : 0);
+  const manager: Via = { items, people, name: "the manager's" };
+  const others: Via = { ...other, name: "another manager's" };
   /** Run what isn't part of the transaction that is open. */
   const outside = AsyncLocalStorage.snapshot() as <T>(run: () => T) => T;
   /** On a database: the records that the open transaction may have locked, or an instance of it may be of. */
@@ -74,16 +119,82 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
     if (!isDeepStrictEqual(told, expected)) throw new Error(`${what}: got ${inspect(told)}, not ${inspect(expected)}`);
   };
 
+  /** Whether it is the manager's repository that reads past a database's transaction, to what is committed. */
+  const isPast = (via: Via) => via.items === items && !isBatching;
   /** Whose identity map what `via` hands out now is in: that of the transaction it is used in, whosever it is itself. */
-  const homeOf = (via: Via): object | undefined => (via.items === items && !isBatching ? items : (world.layers.at(-1) ?? via.items));
-  const hold = (item: Item | null | undefined, uuid: string, via: Via, made?: Row) => {
-    if (!item || world.held.has(item) || via.items === other.items) return;
-    world.held.set(item, { item, uuid, home: homeOf(via), edits: {}, saved: [], made });
+  const homeOf = (via: Via): object | undefined => (isPast(via) ? items : (world.layers.at(-1) ?? via.items));
+  /** The ones made by one of several calls at once: which of them it was isn't told. */
+  const unclear = new WeakSet<Item>();
+  const hold = (item: Item | null | undefined, uuid: string, via: Via, made?: Row): Held<Item> | undefined => {
+    if (!item || via.items === other.items || unclear.has(item)) return undefined;
+    const known = world.held.get(item);
+    if (known) return known;
+    const within = isPast(via) ? undefined : world.layers.at(-1);
+    const held: Held<Item> = { item, uuid, home: homeOf(via), within, edits: {}, saved: [], made };
+    world.held.set(item, held);
+    return held;
   };
-  /** Change one or two fields of an instance, as an application does. */
-  const edit = (held: Held<Item>) => {
-    for (const field of random() < 0.3 ? [pick(FIELDS), pick(FIELDS)] : [pick(FIELDS)]) held.item[field] = held.edits[field] = edits += 1000;
-    return JSON.stringify(held.edits);
+
+  /** The instances of people that have been changed: if that is taken back it isn't saved any more, but still on them. */
+  const edited = new WeakSet<Person>();
+  /**
+   * That `item` shows the record as `row` has it, but for what has been changed on it; `isOutside`: to one whom the transaction isn't done.
+   * `related`: whether all of the people it references are loaded; one that nobody serves shows those that are (and hears of nobody's
+   * numbers but what was taken back of them), and one that hasn't been read since they changed may show those from before.
+   */
+  const shows = (
+    item: Item, row: Row, isOutside: boolean, what: string, related: "all" | "before" | { loaded: ReadonlyMap<string, number> } = "all"
+  ): void => {
+    const changes = world.changesOf(item, isOutside);
+    past.set(item, [...(past.get(item) ?? []), fieldsOf(item)!]);
+    const [told, expected] = [fieldsOf(item)!, world.shown(item, row, isOutside)];
+    if (related === "before") {
+      for (const field of ["owner", "friends"] as const) if (!(field in changes)) Object.assign(expected, { [field]: told[field] });
+    } else if (related !== "all") {
+      if (!("owner" in changes)) expected.owner &&= told.owner && expected.owner;
+      if (!("friends" in changes)) expected.friends = expected.friends.filter((friend) => told.friends.includes(friend));
+    }
+    note(told, expected, what);
+    if (related === "before") return;
+    if (!("n" in changes)) note(item.double, row.n * 2, `the computed field of ${what}`);
+    const people = [...(item.owner && !("owner" in changes) ? [item.owner] : []), ...("friends" in changes ? [] : (item.friends ?? []))];
+    const isKnown = (person: Person) => !edited.has(person) && (related === "all" || related.loaded.has(person.uuid));
+    for (const { uuid, n } of people.filter(isKnown)) note(n, world.numberOf(uuid, isOutside), `the number of a person in ${what}`);
+  };
+
+  const somebody = async (vias: readonly Via[], besides: ReadonlyArray<string | null | undefined> = []): Promise<Person | null> => {
+    const uuid = pick(PEOPLE.filter((person) => !besides.includes(person)));
+    return uuid ? pick(vias).people.get(uuid) : null;
+  };
+  /** What each instance has shown: put back to that, it isn't changed for all that is known of it. */
+  const past = new WeakMap<Item, Shown[]>();
+  /** What the instances of the record show: another one that is changed to the same, or stored with it for a moment, isn't told apart. */
+  const heldOf = (uuid: string) => [...world.held.values()].filter((held) => held.uuid === uuid).map(({ item }) => fieldsOf(item)!);
+  /** Change one or two fields of an instance, as an application does: to what isn't known of the record anywhere. */
+  const edit = async (held: Held<Item>, vias: readonly Via[]): Promise<string> => {
+    const { item, edits, uuid } = held;
+    const known = [world.view().get(uuid), world.committed.get(uuid), fieldsOf(item)!, ...heldOf(uuid), ...(past.get(item) ?? [])];
+    past.set(item, [...(past.get(item) ?? []), fieldsOf(item)!]);
+    for (const field of random() < 0.3 ? [pick(FIELDS), pick(FIELDS)] : [pick(FIELDS)]) {
+      if (field === "owner") {
+        const owner = random() < 0.2 && known.every((row) => row?.owner) ? null : await somebody(vias, known.map((row) => row?.owner));
+        if (!owner && known.some((row) => row && !row.owner)) continue;
+        item.owner = owner;
+        edits.owner = item.owner?.uuid ?? null;
+      } else if (field === "friends") {
+        const friend = await somebody(vias, known.flatMap((row) => row?.friends ?? []));
+        if (!friend) continue;
+        if (random() < 0.5) item.friends.push(friend);
+        else item.friends = [friend];
+        edits.friends = item.friends.map(({ uuid }) => uuid);
+      } else if (field === "house") {
+        const number = random() < 0.2 && known.every((row) => row?.house) ? null : value();
+        if (number && item.house && random() < 0.5) item.house.number = number;
+        else item.house = number === null ? null : (houses.createInstance({ number }) as House);
+        edits.house = number;
+      } else item[field] = edits[field] = value();
+    }
+    return JSON.stringify(edits);
   };
   /** The instances that are of a record: `isKept`, of one that is there. */
   const usable = () => {
@@ -94,32 +205,41 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
 
   /** What a reader through `via` is to be shown of each record, `null` where there is none. */
   const seen = (via: Via, uuid: string, isOutside: boolean): Row | null =>
-    isOutside || (via.items === items && !isBatching) ? world.live(uuid, world.committed) : world.live(uuid);
+    isOutside || isPast(via) ? world.live(uuid, world.committed) : world.live(uuid);
+  const isRight = (item: Item | null, via: Via, uuid: string, isOutside: boolean, what: string): void => {
+    const row = seen(via, uuid, isOutside);
+    if (!item || !row) return note(fieldsOf(item), row, what);
+    shows(item, row, isOutside || isPast(via), what);
+  };
   const read = async (via: Via, depth: number, isOutside: boolean, uuid = pick(UUIDS)): Promise<Item | null> => {
-    const isInside = !isOutside && !(via.items === items && !isBatching);
-    if (isInside) touched.add(uuid);
+    if (!isOutside && !isPast(via)) touched.add(uuid);
     const what = `get ${uuid} through ${via.name}${isOutside ? ", outside" : ""}`;
     if (depth) say(depth, `(${what})`);
     const item = await via.items.get(uuid);
-    const row = seen(via, uuid, isOutside);
-    note(fieldsOf(item), row && item ? world.shown(item, row, !isInside) : row && fieldsOf(row), what);
+    isRight(item, via, uuid, isOutside, what);
     return item;
   };
-  const list = async (via: Via, isOutside: boolean): Promise<void> => {
-    const isInside = !isOutside && !(via.items === items && !isBatching);
-    if (isInside) say(world.layers.length, `(list through ${via.name})`);
-    if (isInside) for (const uuid of UUIDS) touched.add(uuid);
-    const found = await via.items.all().list();
+  const isListed = (found: Item[], via: Via, isOutside: boolean): void => {
     // (One that is written at the end finds the records as they are stored, and shows them as it has left them.)
     const expected = UUIDS.filter((uuid) => seen(via, uuid, isOutside) && (!isBatching || world.live(uuid, world.committed)));
-    note(found.map(({ uuid }) => uuid).sort(), expected, `list() through ${via.name}${isOutside ? ", outside" : ""}`);
-    for (const item of found) {
-      note(fieldsOf(item), world.shown(item, seen(via, item.uuid, isOutside)!, !isInside), `${item.uuid} in a list() through ${via.name}`);
-    }
+    const what = `list() through ${via.name}${isOutside ? ", outside" : ""}`;
+    note(found.map(({ uuid }) => uuid).sort(), expected, what);
+    for (const item of found) isRight(item, via, item.uuid, isOutside, `${item.uuid} in a ${what}`);
+  };
+  const list = async (via: Via, isOutside: boolean): Promise<void> => {
+    const isInside = !isOutside && !isPast(via);
+    if (isInside) say(world.layers.length, `(list through ${via.name})`);
+    if (isInside) for (const uuid of UUIDS) touched.add(uuid);
+    isListed(await via.items.all().list(), via, isOutside);
   };
 
+  /** The instance that a call has made the record from. */
+  const madeBy = (item: Item, uuid: string, via: Via, row: Row): void => {
+    const held = hold(item, uuid, via);
+    if (held) world.madeIn(held, row, undefined, true);
+  };
   /** Each makes a write, and the model the same: what is told is compared with what it says. */
-  const steps: Record<string, (via: Via, uuid: string) => Promise<unknown>> = {
+  const steps: Record<string, (via: Via, uuid: string, vias: readonly Via[]) => Promise<unknown>> = {
     patch: async ({ items }, uuid) => {
       const item = await items.patch(uuid, { n: inc(1) });
       const done = world.patch(uuid, ["n"], ({ n }) => ({ n: n + 1 }));
@@ -134,7 +254,21 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
       if (timestamps) return []; // (of the same moment or not)
       const both = await items.patch(uuid, { m: inc(1) }, { returning: true });
       const done = world.patch(uuid, [], ({ m }) => ({ m: m + 1 }), () => true, true);
-      return [both && [fieldsOf(both.before), fieldsOf(both.after)], done && [fieldsOf(done.before), fieldsOf(done.after)]];
+      return [both && [numbersOf(both.before), numbersOf(both.after)], done && [numbersOf(done.before), numbersOf(done.after)]];
+    },
+    "patch a relation": async ({ items }, uuid, vias) => {
+      const person = await somebody(vias, heldOf(uuid).flatMap(({ owner, friends }) => [owner, ...friends]));
+      if (!person) return [];
+      const [spec, set] = pick([
+        [{ owner: person }, { owner: person.uuid }],
+        [{ owner: null }, { owner: null }],
+        [{ friends: [person] }, { friends: [person.uuid] }],
+        [{ house: null }, { house: null }]
+      ] as const);
+      const done = world.patch(uuid, [], () => ({ ...set }) as Partial<Row>);
+      if (random() < 0.5) return [await items.patchWhere(eq("uuid", uuid), spec as object), done ? 1 : 0];
+      const item = await items.patch(uuid, spec as object);
+      return [fieldsOf(item), done && world.shown(item!, world.live(uuid)!)];
     },
     patchWhere: async ({ items }) => {
       for (const uuid of UUIDS) touched.add(uuid);
@@ -143,38 +277,88 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
     },
     create: async (via, uuid) => {
       const { inserted, instance } = await via.items.create({ uuid, n: 1, m: 1, j: 1 }, { onConflict: "ignore" });
-      const expected = world.create(uuid, { ...NEW });
-      if (expected && random() < 0.5) hold(instance, uuid, via);
+      const expected = world.create(uuid, NEW);
+      if (expected) madeBy(instance, uuid, via, NEW);
       return [inserted, expected];
     },
+    "creates at once": async (via, uuid) => {
+      const create = (n: number) => via.items.create({ uuid, n, m: 1, j: 1 }, { onConflict: "ignore" });
+      const both = await Promise.all([create(1), create(2)]);
+      const made = both.find(({ inserted }) => inserted);
+      const expected = world.create(uuid, { ...NEW, n: made?.instance.n ?? 0 });
+      if (made) madeBy(made.instance, uuid, via, { ...NEW, n: made.instance.n! });
+      return [both.filter(({ inserted }) => inserted).length, expected ? 1 : 0];
+    },
     upsert: async (via, uuid) => {
-      const item = await via.items.upsert(eq("uuid", uuid), { set: { n: 9 }, setOnInsert: { m: 2, j: 2 } });
-      world.upsert(uuid, { n: 9 }, { n: 9, m: 2, j: 2, gone: false });
-      if (random() < 0.3) hold(item, uuid, via);
+      const n = value();
+      const item = await via.items.upsert(eq("uuid", uuid), { set: { n }, setOnInsert: { m: 2, j: 2 } });
+      const row = rowOf({ n, m: 2, j: 2 });
+      const isMade = world.upsert(uuid, { n }, row, item);
+      if (isMade) madeBy(item, uuid, via, row);
+      else if (random() < 0.3) hold(item, uuid, via);
       return [fieldsOf(item), world.shown(item, world.live(uuid)!)];
     },
+    "upserts at once": async (via, uuid) => {
+      const [n, m] = [value(), value()];
+      const upsert = (set: { n: number } | { m: number }) =>
+        via.items.upsert(eq("uuid", uuid), { set, setOnInsert: { n: 2, m: 2, j: 2, ...set } });
+      const [item, same] = await Promise.all([upsert({ n }), upsert({ m })]);
+      if (world.upsert(uuid, { n, m }, rowOf({ n, m, j: 2 }), item)) unclear.add(item);
+      return [[fieldsOf(item), item === same], [world.shown(item, world.live(uuid)!), true]];
+    },
     removeWhere: async ({ items }, uuid) => [await items.removeWhere(eq("uuid", uuid)), world.removeWhere(uuid) ? 1 : 0],
+    "removals at once": async ({ items }, uuid) => {
+      const both = await Promise.all([items.removeWhere(eq("uuid", uuid)), items.removeWhere(eq("uuid", uuid))]);
+      return [both[0] + both[1], world.removeWhere(uuid) ? 1 : 0];
+    },
     remove: async (via, uuid) => {
       const item = await read(via, 0, false, uuid);
       if (item) await persisted(via.items.remove(item));
       if (item) world.remove(uuid, item);
       return [];
     },
-    "make one": async (via, uuid) => {
-      const row: Row = { n: 5, m: 5, j: (edits += 1000), gone: false };
+    "make one": async (via, uuid, vias) => {
+      const owner = random() < 0.5 ? await somebody(vias) : null;
+      const row = rowOf({ n: 5, m: 5, j: value(), owner: owner?.uuid ?? null });
       // (Of several that are made under one uuid the last is the one that is served, once it is stored.)
       for (const held of world.held.values()) if (held.made && held.uuid === uuid && held.home === homeOf(via)) held.home = undefined;
-      hold(via.items.createInstance({ uuid, n: row.n, m: row.m, j: row.j }), uuid, via, row);
+      hold(via.items.createInstance({ uuid, ...numbersOf(row), owner } as Partial<Item>), uuid, via, row);
       return [];
     },
     hold: async (via, uuid) => {
       hold(await read(via, 0, false, uuid), uuid, via);
       return [];
+    },
+    "read at once": async (via, uuid) => {
+      const lists = random() < 0.4;
+      if (lists && !isPast(via)) for (const uuid of UUIDS) touched.add(uuid);
+      const listing = () => (lists ? via.items.all().list() : undefined);
+      const [first, second, all] = await Promise.all([via.items.get(uuid), via.items.get(uuid), listing()]);
+      for (const item of [first, second]) isRight(item, via, uuid, false, `one of two get(${uuid}) at once through ${via.name}`);
+      if (all) isListed(all, via, false);
+      return [first === second, true];
+    },
+    "patch a person": async ({ people }) => {
+      const [uuid, n] = [pick(PEOPLE), value()];
+      const person = await people.patch(uuid, { n });
+      world.setNumber(uuid, n);
+      return [person?.n, n];
+    },
+    "save a person": async ({ people }) => {
+      const [uuid, n] = [pick(PEOPLE), value()];
+      const person = (await people.get(uuid))!;
+      person.n = n;
+      edited.add(person as Person);
+      await persisted(people.save(person));
+      world.setNumber(uuid, n);
+      return [];
     }
   };
-  /** In a transaction all of them are stored in the end, whether the application asks for that or not. On a database they go in its order. */
-  const persisted = async (items: Items): Promise<void> => {
-    if (!isBatching || !world.layers.length || random() < 0.5) await items.persist();
+  /**
+   * In a transaction all of them are stored in the end, whether the application asks for that or not. On a database they go in its order.
+   */
+  const persisted = async (repository: { persist(): Promise<unknown> }): Promise<void> => {
+    if (!isBatching || !world.layers.length || random() < 0.5) await repository.persist();
   };
   const restore = async ({ items }: Via, uuid: string) => {
     const item = await items.restore(uuid);
@@ -182,42 +366,51 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
     return [fieldsOf(item), world.shown(item!, world.live(uuid)!)];
   };
   /** What is done instead with a record that is removed softly: the other calls find it too, but for these. */
-  const PAST_GONE = new Set(["patchWhere", "create", "removeWhere", "remove", "hold", "make one"]);
-  const saveHeld = async (via: Via, depth: number) => {
+  const PAST_GONE = new Set([
+    "patchWhere", "create", "creates at once", "removeWhere", "removals at once", "remove", "hold", "make one", "read at once",
+    "patch a person", "save a person"
+  ]);
+  const saveHeld = async (via: Via, vias: readonly Via[], depth: number) => {
     const all = usable();
     if (!all.length) return;
     const held = pick(all);
     touched.add(held.uuid);
-    const what = random() < 0.8 ? edit(held) : "as it is";
-    const from = held.home === items ? "the manager's" : held.home === world.layers.at(-1) ? "this one's" : "another one's";
+    const what = random() < 0.8 ? await edit(held, vias) : "as it is";
+    const others = held.home ? "another one's" : "nobody's";
+    const from = held.home === items ? "the manager's" : held.home === world.layers.at(-1) ? "this one's" : others;
     say(depth, `change an instance of ${held.uuid} (${from}${held.made ? ", new" : ""}): ${what}`);
     if (random() < 0.15) return;
     say(depth, `save it through ${via.name}`);
     await persisted(via.items.save(held.item));
-    world.save(held);
+    world.save(held, world.layers.at(-1) ?? items);
   };
 
-  /** Whether a record that the transaction has patched is gone: it goes on by what it has read of it, and will be refused. So it ends then. */
+  /**
+   * Whether a record that the transaction has patched is gone: it goes on by what it has read of it, and will be refused. So it ends then.
+   */
   let isDoomed = false;
-  /** Somebody else, who isn't in the transaction: another manager, or this one. */
+  /** Somebody else, who isn't in the transaction: another manager, one that has just been started, or this one. */
   const stranger = async (depth: number): Promise<void> => {
     const isOpen = world.layers.length > 0;
     if (isOpen && isSnapshot) return;
     const free = UUIDS.filter((uuid) => !isOpen || isBatching || !touched.has(uuid));
     if (!free.length) return;
     const uuid = pick(free);
-    const via = random() < 0.4 ? manager : { items: other.items, name: "another manager's" };
+    const via = random() < 0.4 ? manager : others;
     const layers = world.layers.splice(0); // (it knows nothing of them)
     const row = world.committed.get(uuid);
     const isWritten = layers.some(({ changes }) => changes.some((change) => change.uuid === uuid));
     /** Whether the outermost transaction went by there being the record, or none: it is refused where that isn't so any more. */
     const isRelied = isBatching && !!layers[0]?.relied.some((one) => one.uuid === uuid && !one.was === !row);
-    const kind = pick(["read", "read", "list", "patch", "set", "set", "save", "remove", "create", "transaction"]);
+    const kind = pick([
+      "read", "read", "list", "patch", "set", "set", "save", "remove", "create", "transaction", "person", "start", "start"
+    ]);
     const log = (what: string) => say(depth, `(outside, ${via.name}: ${what})`);
     try {
       if (kind === "read") return void (log(`get ${uuid}`), await read(via, 0, true, uuid));
       if (kind === "list") return void (log("list"), await list(via, true));
-      if (kind === "create" && !row && (!isWritten || isRelied)) return void (log(`create ${uuid}`), await steps.create!(via, uuid));
+      if (kind === "create" && !row && (!isWritten || isRelied)) return void (log(`create ${uuid}`), await steps.create!(via, uuid, []));
+      if (kind === "person" && (isBatching || !isOpen)) return void (log("patch a person"), await steps["patch a person"]!(via, uuid, []));
       if (!row || row.gone) return;
       if (kind === "patch" || kind === "transaction") {
         const isTaken = kind === "transaction" && random() < 0.4;
@@ -231,15 +424,15 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
         }).catch(unlessFailed);
         if (!isTaken) world.patch(uuid, [], ({ m }) => ({ m: m + 1 }));
       } else if (kind === "set") {
-        const [field, value] = [pick(FIELDS), (edits += 1000)];
-        log(`set ${field} of ${uuid} to ${value}`);
-        await via.items.patch(uuid, { [field]: value });
-        world.patch(uuid, [], () => ({ [field]: value }));
+        const [field, number] = [pick(NUMBERS), value()];
+        log(`set ${field} of ${uuid} to ${number}`);
+        await via.items.patch(uuid, { [field]: number });
+        world.patch(uuid, [], () => ({ [field]: number }));
       } else if (kind === "save") {
         const item = (await read(via, 0, true, uuid))!;
         const held = world.held.get(item) ?? { item, uuid, home: via.items, edits: {}, saved: [] };
         if (held.saved.length || Object.keys(held.edits).length) return; // (an instance that the transaction has changed)
-        log(`change ${uuid}: ${edit(held)}, and save it`);
+        log(`change ${uuid}: ${await edit(held, [via])}, and save it`);
         await via.items.save(item).persist();
         world.save(held);
       } else if (kind === "remove" && (!isWritten || (isRelied && !isSoft))) {
@@ -247,6 +440,25 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
         log(`remove ${uuid}`);
         await via.items.removeWhere(eq("uuid", uuid));
         world.removeWhere(uuid);
+      } else if (kind === "start") {
+        // One that knows nothing of the record yet: several requests ask for it at once, one of which may be told that it is there.
+        const isCreating = random() < 0.4;
+        const what = `two get ${uuid} at once${isCreating ? ", one creates it" : ""}, and one of them saves it`;
+        say(depth, `(outside, a manager that has just started: ${what})`);
+        const fresh = define(backend, isSoft, timestamps);
+        const create = async () => {
+          for (let i = Math.floor(random() * 3); i > 0; i--) await null;
+          return fresh.items.create({ uuid, n: 1, m: 1, j: 1 }, { onConflict: "ignore" });
+        };
+        const creating = isCreating ? () => create() : () => undefined;
+        const [item, second, created] = await Promise.all([fresh.items.get(uuid), fresh.items.get(uuid), creating()]);
+        for (const one of [item, second]) shows(one!, row, true, `what a manager that has just started has of ${uuid}`);
+        note(created?.inserted ?? false, false, "whether a create() of one that is there has made it");
+        const j = value();
+        item!.j = j;
+        await fresh.items.save(item!).persist();
+        fresh.orm.dispose();
+        world.patch(uuid, [], () => ({ j }));
       }
     } finally {
       world.layers.push(...layers);
@@ -293,13 +505,19 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
   };
 
   /** The instances of `home` show their records as they are now, but for what is changed on them; and stay the ones that are served. */
-  const showing = async (home: object, via: Via, isServed: boolean): Promise<void> => {
+  const showing = async (home: object, via: Via, isServed: boolean, besides?: string): Promise<void> => {
     const view = world.view();
     for (const [item, held] of world.held) {
       const row = view.get(held.uuid);
       if (held.home !== home || held.made || held.droppedIn || !row || row.gone) continue;
-      note(fieldsOf(item), world.shown(item, row), `what an instance of ${held.uuid} shows, ${via.name}`);
-      if (isServed) note((await via.items.get(held.uuid)) === item, true, `whether ${held.uuid} is served by its instance, ${via.name}`);
+      // (On D1 a write may be answered after a later one, so what is told of two at once needn't be the last of it: the next read tells.)
+      if (held.uuid !== besides) shows(item, row, false, `what an instance of ${held.uuid} shows, ${via.name}`, "before");
+      if (!isServed) continue;
+      note((await via.items.get(held.uuid)) === item, true, `whether ${held.uuid} is served by its instance, ${via.name}`);
+      shows(item, row, false, `what the instance of ${held.uuid} shows that is served, ${via.name}`);
+      if (!item.owner || "owner" in world.changesOf(item)) continue;
+      const isTheirs = (await via.people.get(item.owner.uuid)) === item.owner;
+      note(isTheirs, true, `whether ${held.uuid} references the person that is served, ${via.name}`);
     }
   };
 
@@ -307,30 +525,34 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
   const program = async (scopes: TransactionScope[], outer: Via[]): Promise<void> => {
     const depth = scopes.length;
     const scope = scopes.at(-1)!;
-    const own: Via = { items: scope.repository<Items>(items.modelName), name: `scope ${depth}` };
+    const [its, their] = [scope.repository<Items>(items.modelName), scope.repository<People>("nhi_people")];
+    const own: Via = { items: its, people: their, name: `scope ${depth}` };
     const vias = [...outer, own];
+    const everybodys = [manager, ...vias];
     /** The manager's own repositories patch in a transaction only where that is written in one flush, and read past it. */
-    const repository = () => (random() < 0.5 ? own : pick(isBatching ? [manager, ...vias] : vias));
+    const repository = () => (random() < 0.5 ? own : pick(isBatching ? everybodys : vias));
+    const often = ["hold", "hold", "save", "save", "save", "save", "save", "inside", "inside", "inside", "inside"];
+    const kinds = [...Object.keys(steps), "at once", ...often];
     for (let i = 1 + Math.floor(random() * 5); i > 0; i--) {
-      const kind = pick([...Object.keys(steps), "hold", "save", "save", "save", "save", "at once", "inside", "inside", "inside"]);
+      const kind = pick(kinds);
       if (kind === "inside") {
         if (depth >= MAX_DEPTH) continue;
         say(depth, "a transaction inside");
         await transaction((run) => (random() < 0.5 ? orm.transaction(run) : pick(scopes).transaction(run)), scopes, vias);
         if (!isDoomed) await showing(world.layers.at(-1)!, own, random() < 0.5);
-      } else if (kind === "at once") await atOnce(isBatching ? [manager, ...vias] : vias, scopes, depth);
-      else if (kind === "save") await saveHeld(random() < 0.4 ? manager : pick(vias), depth);
+      } else if (kind === "at once") await atOnce(isBatching ? everybodys : vias, scopes, depth);
+      else if (kind === "save") await saveHeld(random() < 0.4 ? manager : pick(vias), everybodys, depth);
       else {
         const [via, uuid] = [repository(), pick(UUIDS)];
         touched.add(uuid);
         const isRestored = world.view().get(uuid)?.gone && !PAST_GONE.has(kind);
         say(depth, `${isRestored ? "restore" : kind} ${kind === "patchWhere" ? "" : `${uuid}, `}${via.name}`);
-        const [told, expected] = (await (isRestored ? restore : steps[kind]!)(via, uuid)) as [unknown, unknown];
+        const [told, expected] = (await (isRestored ? restore : steps[kind]!)(via, uuid, everybodys)) as [unknown, unknown];
         note(told, expected, "what it answers");
       }
       while (!isDoomed && random() < 0.3) await outside(() => stranger(depth));
       if (isDoomed) return;
-      while (random() < 0.25) await (random() < 0.7 ? read(pick([manager, ...vias]), depth, false) : list(pick([manager, ...vias]), false));
+      while (random() < 0.25) await (random() < 0.7 ? read(pick(everybodys), depth, false) : list(pick(everybodys), false));
       if (random() < 0.2) await outside(() => read(manager, depth, true));
     }
     if (random() < 0.3) {
@@ -339,68 +561,206 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
     }
   };
 
+  /** What others do while the outermost transaction is being stored, or taken back. */
+  interface Beside {
+    done: Promise<void>;
+    /** What that leaves, once the transaction is one or the other; and the record that it is about. */
+    then?: () => void;
+    uuid?: string;
+  }
+  let beside: Beside | undefined;
+  let lastBeside: string | undefined;
+  const pause = async () => {
+    for (let i = Math.floor(random() * 10); i > 0; i--) await (random() < 0.6 ? null : new Promise((resolve) => setImmediate(resolve)));
+  };
+  /** (Nothing of it depends on which comes first. `isStored`: whether the transaction is going to be.) */
+  const begunBeside = (isStored: boolean): Beside | undefined => {
+    const [before, after] = [world.committed, isStored ? world.view() : world.committed];
+    const own = (uuid: string) => world.own(uuid);
+    const isThere = (uuid: string) => world.live(uuid, before) && world.live(uuid, world.view());
+    const free = UUIDS.filter((uuid) => isThere(uuid) && !world.isRelied(uuid) && own(uuid) !== "all");
+    // (Where the store writes one record after the other, a standalone Mongo, others can read what isn't all there yet.)
+    const kind = pick(["patch", "save", "save", ...(isAtomic ? ["read", "read", "read"] : [])]);
+    if (kind === "patch") {
+      const uuid = pick(free);
+      if (!uuid || (own(uuid) as Set<string>).has("j")) return undefined;
+      const [via, j] = [pick([manager, others]), value()];
+      say(1, `(beside its end, ${via.name}: set j of ${uuid} to ${j})`);
+      const patch = async () => {
+        await pause();
+        await via.items.patch(uuid, { j });
+      };
+      return { done: patch(), uuid, then: () => void world.patch(uuid, [], () => ({ j })) };
+    }
+    if (kind === "save") {
+      // An instance of the manager's, which the transaction may have saved: what that has of it goes along.
+      const isUsable = ({ home, uuid, made, droppedIn }: Held<Item>) => home === items && free.includes(uuid) && !made && !droppedIn;
+      const held = pick([...world.held.values()].filter(isUsable));
+      if (!held) return undefined;
+      const changes = world.changesOf(held.item, true);
+      const written = own(held.uuid) as Set<string>;
+      const row = world.live(held.uuid)!;
+      if ("owner" in changes || "friends" in changes) return undefined; // (people of the transaction's own, which is over then)
+      const isOther = ([field, is]: [string, unknown]) => written.has(field) && !isDeepStrictEqual(row[field as Field], is);
+      if ("m" in changes || written.has("m") || Object.entries(changes).some(isOther)) return undefined;
+      const m = value();
+      say(1, `(beside its end, the manager's: set m of its instance of ${held.uuid} to ${m}, and save that)`);
+      const save = async () => {
+        await pause();
+        held.item.m = held.edits.m = m;
+        await items.save(held.item).persist();
+      };
+      return { done: save(), uuid: held.uuid, then: () => world.save(held) };
+    }
+    say(1, "(beside its end: others read)");
+    const people = new Map(PEOPLE.map((uuid) => [uuid, [world.numberOf(uuid, true), world.numberOf(uuid, !isStored)]]));
+    const fits = (item: Item | null, uuid: string, how: string) => {
+      const rows = [world.live(uuid, before), world.live(uuid, after)];
+      if (item && rows[0] && !rows[1]) return; // (removed since: it is the instance of nothing)
+      const expected = rows.map((row, i) => row && (item ? world.shown(item, row, i === 0) : row));
+      // (What it references is as one of them has it, too: one that is told of a change after it was read may show that later.)
+      const told = fieldsOf(item);
+      const isAs = (row: Shown | null, fields: readonly Field[]) =>
+        !!row === !!told && fields.every((field) => isDeepStrictEqual(row?.[field], told?.[field]));
+      const parts = [["n", "m", "j", "house"], ["owner"], ["friends"]] as const;
+      const isFitting = parts.every((fields) => expected.some((row) => isAs(row, fields)));
+      if (!isFitting) note(told, expected, `${how} of ${uuid} beside the end of a transaction`);
+      const owner = item && !("owner" in world.changesOf(item, true)) ? item.owner : null;
+      const numbers = owner ? people.get(owner.uuid)! : [];
+      if (owner && !numbers.includes(owner.n)) note(owner.n, numbers, `the number of a person in ${how} beside the end`);
+    };
+    const reads = async () => {
+      for (let i = 1 + Math.floor(random() * 3); i > 0; i--) {
+        await pause();
+        const uuid = pick(UUIDS);
+        const how = pick(["a get()", "a get()", "a list()", "a transaction's get()"]);
+        if (how === "a get()") fits(await items.get(uuid), uuid, how);
+        else if (how === "a list()") for (const item of await items.all().list()) fits(item, item.uuid, how);
+        else {
+          const own = (tx: TransactionScope) => (random() < 0.5 && isBatching ? items : tx.repository<Items>(items.modelName));
+          fits(await orm.transaction((tx) => own(tx).get(uuid)), uuid, how);
+        }
+      }
+    };
+    return { done: reads() };
+  };
+
   /** Run a transaction that `begin` begins, inside those of `scopes`, and tell the model what has become of it. */
   const transaction = async (
     begin: (run: (tx: TransactionScope) => Promise<void>) => Promise<unknown>, scopes: TransactionScope[] = [], vias: Via[] = []
   ): Promise<void> => {
     const outermost = !scopes.length;
+    let isRunAgain = false;
+    const ended = async (isStored: boolean) => {
+      const others = beside;
+      beside = undefined;
+      lastBeside = others?.uuid;
+      await others?.done;
+      if (isStored) world.commit();
+      const { back, people } = isStored ? { back: [], people: new Map() } : world.rollback();
+      const view = world.view();
+      for (const { item, uuid, made, droppedIn } of back) {
+        const row = view.get(uuid);
+        const what = `what an instance of ${uuid} shows, taken back`;
+        if (made) note(fieldsOf(item), world.shown(item, made), what);
+        else if (row && !row.gone && !droppedIn && uuid !== others?.uuid) shows(item, row, false, what, { loaded: people });
+      }
+      others?.then?.();
+    };
     try {
       await begin(async (tx) => {
+        if (isRunAgain) {
+          note(world.isLost, true, "whether the run before was lost");
+          await ended(false);
+          say(0, "is lost, and runs again");
+        }
+        isRunAgain = true;
         world.begin();
         if (outermost) isDoomed = false;
-        await program([...scopes, tx], vias);
+        const run = program([...scopes, tx], vias);
+        if (!outermost) return run;
+        const isStored = await run.then(() => !world.isLost, () => false);
+        if (random() < 0.4) beside = outside(() => begunBeside(isStored));
+        beside?.done.catch(() => {});
+        await run;
       });
     } catch (error) {
       const isLost = outermost && isBatching && error instanceof TransactionConflictError && world.isLost;
       if (!isLost && !(error instanceof Failed)) throw error;
       if (isLost) say(0, "is refused");
-      world.rollback();
+      await ended(false);
       if (!outermost && random() < 0.25) throw error; // whoever is around it doesn't catch it
       return;
     }
     if (outermost && isBatching) note(false, world.isLost, "whether it is refused");
-    world.commit();
+    await ended(true);
+  };
+
+  /** What live queries of the manager have told last, where this program has any. */
+  const live: { high?: string[]; low?: string[] } = {};
+  const uuidsOf = (found: Item[]) => found.map(({ uuid }) => uuid).sort();
+  const subscribed = random() < 0.25 ? [
+    items.all().filter(gte("n", HIGH)).subscribe((found) => void (live.high = uuidsOf(found))),
+    items.all().filter(lt("n", HIGH)).subscribe((found) => void (live.low = uuidsOf(found)))
+  ] : [];
+  const told = async () => {
+    const uuids = UUIDS.filter((uuid) => world.live(uuid));
+    const [high, low] = [true, false].map((isHigh) => uuids.filter((uuid) => world.live(uuid)!.n >= HIGH === isHigh));
+    for (let i = 0; i < 60 && !isDeepStrictEqual(live, { high, low }); i++) {
+      await new Promise((resolve) => setTimeout(resolve, i < 5 ? 0 : 20));
+    }
+    note(live, { high, low }, "what the live queries have told");
   };
 
   /** What is stored, what the manager serves, and what the instances of it show. */
   const settled = async () => {
-    const live = UUIDS.flatMap((uuid) => (world.live(uuid) ? [[uuid, fieldsOf(world.live(uuid))]] : []));
+    const live = UUIDS.flatMap((uuid) => (world.live(uuid) ? [[uuid, world.shown({} as Item, world.live(uuid)!)]] : []));
     const fresh = define(backend, isSoft, timestamps);
     const stored = await fresh.items.getMany(UUIDS);
     fresh.orm.dispose();
     note(stored.map((item) => [item.uuid, fieldsOf(item)]), live, "what is stored");
-    await showing(items, manager, random() < 0.7);
+    await showing(items, manager, random() < 0.7, lastBeside);
     for (const item of random() < 0.5 ? await items.getMany(UUIDS) : await items.all().list()) {
-      note(fieldsOf(item), world.shown(item, world.live(item.uuid)!), `what the manager's repository serves of ${item.uuid}`);
+      shows(item, world.live(item.uuid)!, false, `what the manager's repository serves of ${item.uuid}`);
     }
-    if (!timestamps) return;
-    for (const item of stored) {
-      const own = await items.get(item.uuid);
-      const at = (record: Item | null) => Number((record as { updatedAt?: Date } | null)?.updatedAt);
-      note(at(own), at(item), `updatedAt of ${item.uuid}`);
-    }
-  };
-
-  for (let i = 0; i < 4; i++) {
-    // Outside of any, too.
-    while (random() < 0.4) {
-      const kind = pick(["hold", "hold", "make one", "save", "stranger", "stranger", "patch", "create"]);
-      const uuid = pick(UUIDS);
-      if (kind === "save") await saveHeld(manager, 0);
-      else if (kind === "stranger") await stranger(0);
-      else if (world.view().get(uuid)?.gone && !PAST_GONE.has(kind)) continue;
-      else {
-        say(0, `${kind} ${uuid}`);
-        const [told, expected] = (await steps[kind]!(manager, uuid)) as [unknown, unknown];
-        note(told, expected, "what it answers");
+    if (timestamps) {
+      for (const item of stored) {
+        const own = await items.get(item.uuid);
+        const at = (record: Item | null) => Number((record as { updatedAt?: Date } | null)?.updatedAt);
+        note(at(own), at(item), `updatedAt of ${item.uuid}`);
       }
     }
-    await items.persist();
-    say(0, "a transaction");
-    touched.clear();
-    await transaction((run) => orm.transaction(run));
-    await settled();
+    if (subscribed.length) await told();
+  };
+
+  try {
+    if (subscribed.length) await told();
+    for (let i = 0; i < 4; i++) {
+      // Outside of any, too.
+      while (random() < 0.4) {
+        const kind = pick([
+          "hold", "hold", "make one", "save", "stranger", "stranger", "patch", "create", "upsert", "patch a relation", "read at once"
+        ]);
+        const uuid = pick(UUIDS);
+        if (kind === "save") await saveHeld(manager, [manager], 0);
+        else if (kind === "stranger") await stranger(0);
+        else if (world.view().get(uuid)?.gone && !PAST_GONE.has(kind)) continue;
+        else {
+          say(0, `${kind} ${uuid}`);
+          const [told, expected] = (await steps[kind]!(manager, uuid, [manager])) as [unknown, unknown];
+          note(told, expected, "what it answers");
+        }
+      }
+      await items.persist();
+      const retries = isBatching && random() < 0.4 ? 2 : 0;
+      say(0, `a transaction${retries ? ", with retries" : ""}`);
+      touched.clear();
+      await transaction((run) => orm.transaction(run, { retries }));
+      await settled();
+    }
+  } finally {
+    for (const unsubscribe of subscribed) unsubscribe();
+    orm.dispose();
+    other.orm.dispose();
   }
-  orm.dispose();
-  other.orm.dispose();
 }

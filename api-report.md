@@ -456,13 +456,15 @@ class QueryCache<T>
   getBaseline(uuid: string) => JsonObject | undefined
   setBaseline(uuid: string, record: JsonObject) => void
   hearBaseline(uuid: string, record: JsonObject) => void
+  hearRemoval(uuid: string) => void
+  wasRemovedSince(uuid: string, since: number) => boolean
   mayHaveForgotten(uuid: string) => boolean
-  putBackBaseline(uuid: string, baseline: JsonObject) => void
   editBaselines(edit: (record: JsonObject) => void) => void
   baselineUuids() => string[]
   clearBaselines() => void
   deleteBaseline(uuid: string) => void
   static events: number
+  static underWay: number
   static knownSince: (baseline: JsonObject) => number
 class QueryCollection<T>
   new<T>(source: Queryable<T>, expression?: Expression, order?: readonly SortKey[], paging?: Paging, includeDeletedFlag?: boolean) => QueryCollection<T>
@@ -649,10 +651,10 @@ class Repository<P extends PropertyMap>
   reloadBaselines() => Promise<void>
   windowsChanged() => void
   follow(uuid: string) => void
-  expect(outer: Repository<P>) => () => void
-  handOver(outer: Repository<P>) => void
-  giveBack(read: (uuids: string[]) => Promise<JsonObject[]>) => Promise<void>
-  refresh(uuids: Iterable<string>) => Promise<void>
+  arrive(outer: Repository<P>) => void
+  handOver(outer: Repository<P>, written: Iterable<string>) => void
+  giveBack(outer: Repository<P>) => void
+  readAgain(uuids: Iterable<string>) => Promise<void>
   rememberSaves(outer: Repository<P>) => void
   known(uuid: string) => JsonObject | undefined
   noteCommitted(flush: Batch, uuid: string, { record, dirty }: HeldRecord) => void
@@ -2991,13 +2993,15 @@ class QueryCache<T>
   getBaseline(uuid: string) => JsonObject | undefined
   setBaseline(uuid: string, record: JsonObject) => void
   hearBaseline(uuid: string, record: JsonObject) => void
+  hearRemoval(uuid: string) => void
+  wasRemovedSince(uuid: string, since: number) => boolean
   mayHaveForgotten(uuid: string) => boolean
-  putBackBaseline(uuid: string, baseline: JsonObject) => void
   editBaselines(edit: (record: JsonObject) => void) => void
   baselineUuids() => string[]
   clearBaselines() => void
   deleteBaseline(uuid: string) => void
   static events: number
+  static underWay: number
   static knownSince: (baseline: JsonObject) => number
 class QueryCollection<T>
   new<T>(source: Queryable<T>, expression?: Expression, order?: readonly SortKey[], paging?: Paging, includeDeletedFlag?: boolean) => QueryCollection<T>
@@ -3184,10 +3188,10 @@ class Repository<P extends PropertyMap>
   reloadBaselines() => Promise<void>
   windowsChanged() => void
   follow(uuid: string) => void
-  expect(outer: Repository<P>) => () => void
-  handOver(outer: Repository<P>) => void
-  giveBack(read: (uuids: string[]) => Promise<JsonObject[]>) => Promise<void>
-  refresh(uuids: Iterable<string>) => Promise<void>
+  arrive(outer: Repository<P>) => void
+  handOver(outer: Repository<P>, written: Iterable<string>) => void
+  giveBack(outer: Repository<P>) => void
+  readAgain(uuids: Iterable<string>) => Promise<void>
   rememberSaves(outer: Repository<P>) => void
   known(uuid: string) => JsonObject | undefined
   noteCommitted(flush: Batch, uuid: string, { record, dirty }: HeldRecord) => void

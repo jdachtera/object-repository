@@ -214,7 +214,7 @@ describe("a write committed elsewhere: relation shapes and in-progress edits (re
     await theirs.people.persist();
     expect(held.name).toBe("Anna"); // the scalars still came across
     const reloaded = (await mine.people.get("p"))!;
-    expect(reloaded).not.toBe(held);
+    expect(reloaded).toBe(held); // it stays the record's instance
     expect(reloaded.home?.city).toMatchObject({ name: "Oslo" });
   });
 

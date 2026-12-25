@@ -6,7 +6,10 @@ import type { HeldRecord, UnitOfWork } from "./unitOfWork.ts";
 import type { Uuid } from "../core/types.ts";
 
 /** What the application had changed on an instance when it saved it in a transaction: the fields `dirty` (or all), as `record` has them. */
-export type SavedEdits = HeldRecord;
+export type SavedEdits = HeldRecord & {
+  /** Of a record that a call was given (`create`, `upsert`), and made as a new one: what the application has changed on its instance since. */
+  since?: readonly string[];
+};
 
 /**
  * The transaction a piece of code is running inside: `RepositoryManager.transaction` runs its callback
@@ -27,7 +30,10 @@ export interface ActiveTransaction {
   pending: PendingWrites;
   /** A write-batching transaction's: the writes it holds. */
   unit?: UnitOfWork;
-  /** Of a database's: the records that have been written in it, or read by the one around it beside that, by model. */
+  /**
+   * The records that have been written in it, by model: of a database's as it is told, with those that the one around it has read beside
+   * that; of a write-batching one's once it is done.
+   */
   written: Map<string, Set<Uuid>>;
   /** Whose flushes the change feed tells of that its own repositories hear (`StoreQueue.told`). */
   store: StoreQueue;
@@ -247,9 +253,9 @@ export function runningInside(active: ActiveTransaction): ActiveTransaction | un
 }
 
 /**
- * Without an async context, refuse to write (`what`) with the scope of `active` while a transaction inside that runs. Nothing tells whether the
- * call is made in there or beside it. Beside it, it would have to wait for its end, and in there for itself; and taken to be a
- * part of it, what is written beside it would be lost if it fails.
+ * Without an async context, refuse to write (`what`) with the scope of `active` while a transaction inside that runs. Nothing tells whether
+ * the call is made in there or beside it. Beside it, it would have to wait for its end, and in there for itself; and taken to be a part of
+ * it, what is written beside it would be lost if it fails.
  */
 export function refuseBeside(active: ActiveTransaction | undefined, what: string): void {
   if (txContext.available || !active || !runningInside(active)) return;

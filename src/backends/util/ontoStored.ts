@@ -51,6 +51,25 @@ export function asStored(record: JsonObject): JsonObject {
 
 export const isAsStored = (record: JsonObject): boolean => exact.has(record);
 
+/**
+ * What the event of a write in a database's transaction says besides, by its record, for the transaction's repositories and, once it is
+ * stored, the manager's. `before`: the record as it was before that, where the write has read it (`null`: there was none).
+ * `written`: the fields a save has written, where the others are as its caller knew them; none where it is written whole.
+ */
+interface InTransaction {
+  before?: JsonObject | null;
+  written?: readonly string[];
+}
+const inTransaction = new WeakMap<JsonObject, InTransaction>();
+
+/** Have the event of `record` say that. */
+export function sayOf(record: JsonObject, what: InTransaction): void {
+  inTransaction.set(record, what);
+}
+
+/** What the event of `record` says, if anything. */
+export const saidOf = (record: JsonObject | undefined): InTransaction | undefined => record && inTransaction.get(record);
+
 /** Whether a save is of some fields only. */
 export const namesFields = (change: PersistedChange): boolean => change.dirty !== undefined && !change.insert;
 

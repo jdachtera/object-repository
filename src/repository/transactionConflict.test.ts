@@ -26,6 +26,8 @@ import { isTransactional, type Backend, type ChangeEvent } from "../core/Backend
 import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
 import { seededRandom } from "../testing/random.testutil.js";
 
+const { AsyncLocalStorage } = process.getBuiltinModule("node:async_hooks") as typeof import("node:async_hooks");
+
 const engines = useEngines("txc_");
 withD1(engines);
 withReplicaSet(engines);
@@ -530,6 +532,80 @@ describe("a refused transaction", () => {
     await accounts.persist();
     await second.accounts.persist();
     expect([await stored("queued"), await stored("queued too")]).toMatchObject([{ name: "queued" }, { name: "queued" }]);
+  });
+});
+
+describe("while a commit is under way that is refused", () => {
+  const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+  /**
+   * A transaction that saves the change on the manager's instance of a, and is refused in its first run for what somebody else has made of
+   * b by then. `beside` runs from its first commit on, outside of it; `isDone` tells it when all is over.
+   */
+  async function refused(
+    backend: Backend, retries: number, beside: (its: { orm: RepositoryManager; accounts: Accounts }, isDone: () => boolean) => Promise<void>
+  ) {
+    const { orm, accounts, others, stored } = await boot(backend);
+    const a = (await accounts.get("a"))!;
+    a.n = 7;
+    const outside = AsyncLocalStorage.snapshot() as <T>(run: () => T) => T;
+    let [runs, isDone] = [0, false];
+    let running: Promise<void> | undefined;
+    const outcome = await outcomeOf(orm.transaction(async (tx) => {
+      accounts.save(a);
+      await mine(tx).patch("b", { n: inc(1) });
+      if (runs++) return;
+      await outside(() => others.patch("b", { n: 50 }));
+      running = outside(() => beside({ orm, accounts }, () => isDone));
+    }, { retries }));
+    isDone = true;
+    await running;
+    expect([outcome, runs]).toEqual(retries ? ["stored", 2] : [CONFLICT, 1]);
+    return { a, accounts, stored };
+  }
+
+  for (const retries of [0, 3]) {
+    on(batching, `what it was to save is still changed for who reads the record meanwhile (retries: ${retries})`, async (backend) => {
+      const { a, accounts, stored } = await refused(backend, retries, async ({ accounts }, isDone) => {
+        while (!isDone()) {
+          await Promise.all([accounts.get("a"), accounts.all().list()]);
+          await turn();
+        }
+      });
+      expect([a.n, await accounts.get("a") === a, (await stored())!.n]).toEqual([7, true, retries ? 7 : 0]);
+      await accounts.save(a).persist();
+      expect(await stored()).toMatchObject({ n: 7, credits: 10 });
+    });
+
+    on(batching, `and for who saves another field of it meanwhile (retries: ${retries})`, async (backend) => {
+      for (const turns of [0, 1, 3]) {
+        const { a, accounts, stored } = await refused(backend, retries, async ({ accounts }) => {
+          for (let i = 0; i < turns; i++) await turn();
+          const a = (await accounts.get("a"))!;
+          a.credits = 3;
+          await accounts.save(a).persist();
+        });
+        expect([a.n, a.credits]).toEqual([7, 3]);
+        if (!retries) await accounts.save(a).persist();
+        expect(await stored()).toMatchObject({ n: 7, credits: 3 });
+      }
+    });
+  }
+
+  on(batching, "a transaction that begins meanwhile is shown nothing of it, and can't store it", async (backend) => {
+    const seen = new Set<unknown>();
+    const { stored } = await refused(backend, 0, async ({ orm, accounts }, isDone) => {
+      const others = async () => {
+        for (let i = 1; !isDone(); i++) {
+          await orm.transaction(async (tx) => {
+            for (const its of [accounts, mine(tx)]) seen.add((await its.get("a"))!.n);
+          });
+          if (i % 4 === 0) await turn();
+        }
+      };
+      await Promise.all([others(), others(), others()]);
+    });
+    expect([...seen]).toEqual([0]);
+    expect(await stored()).toMatchObject({ n: 0 });
   });
 });
 

@@ -239,10 +239,6 @@ function isLostToAnother(error: unknown, depth = 0): boolean {
   return isLostToAnother(cause, depth + 1) || (Array.isArray(errors) && errors.some((one) => isLostToAnother(one, depth + 1)));
 }
 
-/** The records of `model` that have been written in the transaction. */
-const writtenIn = ({ unit, written }: ActiveTransaction, model: string): Iterable<string> =>
-  unit ? unit.rows(model).keys() : (written.get(model) ?? []);
-
 /** Whether `error` says that nothing is stored: a refusal, or a transaction ended for another one's sake. */
 const isKnown = (error: unknown): boolean =>
   (error instanceof ObjectRepositoryError && !(error instanceof RemoteError)) || isLostToAnother(error);
@@ -486,7 +482,8 @@ export class RepositoryManager {
    *
    * If `fn` throws, nothing it wrote is stored: the DB transaction rolls back, or the unit of work is
    * dropped. An instance you hold is then what it would be without the transaction, with what you have changed on it: also what was saved
-   * in there is a change not saved yet. One that was made in there is nobody's record, until it is saved again.
+   * in there is a change not saved yet. One that was made in there is nobody's record, until it is saved again. (One that `create()` or
+   * `upsert()` has made is that of the record with its uuid, where there is one.)
    *
    * The transaction covers the code running inside `fn`, followed through every `await` (an
    * `AsyncLocalStorage` context), and nothing else. What is done through the *outer* repositories inside
@@ -523,12 +520,15 @@ export class RepositoryManager {
     if (outer) refuseLeft(this.txState, "transaction()");
     if (outer) return this.inside(outer, fn); // (what `retries` run again is the outermost)
     for (let attempt = 1; ; attempt++) {
+      QueryCache.underWay++;
       try {
         return await this.outermost(fn);
       } catch (error) {
         const lost = this.refused.has(error as object) || isLostToAnother(error);
         if (!lost || attempt > retries) throw error;
         await new Promise((resolve) => setTimeout(resolve, Math.random() * Math.min(FIRST_PAUSE * 2 ** attempt, LONGEST_PAUSE)));
+      } finally {
+        QueryCache.underWay--;
       }
     }
   }
@@ -638,13 +638,15 @@ export class RepositoryManager {
   private async inDatabase<T>(backend: Backend, fn: (tx: TransactionScope) => Promise<T>, outer?: ActiveTransaction): Promise<T> {
     const pending = new PendingWrites();
     let active: ActiveTransaction | undefined;
-    let done: (() => void) | undefined;
+    /** Whether all that is left is to commit. */
+    let isDone = false;
     const run = async (txBackend: Backend) => {
-      if (active) await this.giveBack(active, outer, done, false); // (by an executor that runs one again which was lost to another)
-      done = undefined;
+      if (active) this.giveBack(active, false); // (by an executor that runs one again which was lost to another)
+      isDone = false;
       active = this.begin({ mode: "interactive", backend: txBackend, pending, store: pending.store }, outer);
       const result = await this.run(active, fn);
-      done = this.expect(active);
+      this.arrive(active);
+      isDone = true;
       return result;
     };
     // (One of somebody's own whose transactions know of none inside them: what fails takes the whole of it back.)
@@ -655,10 +657,12 @@ export class RepositoryManager {
     } catch (error) {
       if (!isNestable) outer.spoiled ??= { reason: error };
       // Rolled back: what its writes carried was never stored. (Where it is the commit that fails, that needn't be so.)
-      if (active) await this.giveBack(active, outer, done, !!done && !outer && !isKnown(error));
+      if (active) this.giveBack(active, isDone && !outer && !isKnown(error));
+      // (What the outer one has read beside it on its connection may have been of this one.)
+      for (const [model, uuids] of (outer && active?.written) ?? []) await outer!.repositories.get(model)?.readAgain(uuids).catch(() => {});
       throw error;
     }
-    await this.handOver(active!, outer);
+    this.handOver(active!);
     return result;
   }
 
@@ -667,16 +671,17 @@ export class RepositoryManager {
     const unit = new UnitOfWork(this.backend, outer?.unit, (model, uuid) => active.repositories.get(model)?.follow(uuid));
     const pending = new PendingWrites();
     const active = this.begin({ mode: "batching", backend: unit.view, pending, store: this.pending.store, unit }, outer);
-    let done: (() => void) | undefined;
+    let isDone = false;
     let result: T;
     try {
       result = await this.run(active, fn);
-      done = this.expect(active);
+      this.arrive(active);
+      isDone = true;
       if (!outer) await this.commit(active);
     } catch (error) {
       // The unit's writes, the outer repositories' made inside `fn` among them, are just dropped.
       unit.leave();
-      if (!done && !outer && !txContext.available) {
+      if (!isDone && !outer && !txContext.available) {
         // Without the async context, those of the outer repositories are on the backend's queue: discard it, and stop
         // serving the instances it carried.
         const outside = this.pending.take();
@@ -684,7 +689,7 @@ export class RepositoryManager {
         outside.drop(error);
         outside.outcome = rejected(error);
       }
-      await this.giveBack(active, outer, done, this.sent.has(error as object) && !isKnown(error));
+      this.giveBack(active, this.sent.has(error as object) && !isKnown(error));
       throw error;
     }
     if (outer) {
@@ -692,7 +697,7 @@ export class RepositoryManager {
       unit.finish();
       for (const [model, uuids] of written) for (const uuid of uuids) outer.repositories.get(model)?.follow(uuid);
     }
-    await this.handOver(active, outer);
+    this.handOver(active);
     return result;
   }
 
@@ -757,40 +762,25 @@ export class RepositoryManager {
     }
   }
 
-  /**
-   * `active` is about to be stored, or to go over to the one around it: see `Repository.expect`. Returns what puts that back.
-   */
-  private expect(active: ActiveTransaction): () => void {
-    const undo = [...active.repositories].map(([model, repository]) => repository.expect(active.outside(model)!));
-    return () => undo.forEach((putBack) => putBack());
+  /** `active` is about to be stored, or to go over to the one around it. */
+  private arrive(active: ActiveTransaction): void {
+    for (const [model, repository] of active.repositories) {
+      if (active.unit) active.written.set(model, new Set(active.unit.rows(model).keys()));
+      repository.arrive(active.outside(model)!);
+    }
   }
 
-  /** `active` is stored, or a part of `outer` now: what its repositories hold goes over to those around it. */
-  private async handOver(active: ActiveTransaction, outer?: ActiveTransaction): Promise<void> {
-    for (const [model, repository] of active.repositories) repository.handOver(active.outside(model)!);
-    if (outer?.unit) return;
-    // What has been written is read again where these hold instances of it: an event tells the fields a write didn't name as the writer
-    // knew them. (It is stored, whether that can be asked for or not.)
-    for (const [model] of active.repositories) await active.outside(model)!.refresh(writtenIn(active, model)).catch(() => {});
+  /** `active` is stored, or a part of the one around it now: what its repositories hold goes over to those there. */
+  private handOver(active: ActiveTransaction): void {
+    for (const [model, repository] of active.repositories) repository.handOver(active.outside(model)!, active.written.get(model) ?? []);
   }
 
-  /**
-   * `active` is taken back. `done` puts back what was expected of its commit, if it came to that; `isPerhapsStored`: that has failed,
-   * and what it stored isn't known.
-   */
-  private async giveBack(
-    active: ActiveTransaction, outer: ActiveTransaction | undefined, done: (() => void) | undefined, isPerhapsStored: boolean
-  ): Promise<void> {
+  /** `active` is taken back. `isPerhapsStored`: its commit has failed, and what that has stored isn't known. */
+  private giveBack(active: ActiveTransaction, isPerhapsStored: boolean): void {
     active.failed = true;
-    done?.();
-    const backend = outer?.backend ?? this.backend;
     for (const [model, repository] of active.repositories) {
       if (isPerhapsStored) repository.rememberSaves(active.outside(model)!);
-      await repository.giveBack((values) => {
-        return backend.query({ model, where: { type: "in", property: "uuid", values }, order: [], paging: { start: 0 } }, this.ctx);
-      });
-      // (What the outer one has read beside it on its connection may have been of this one.)
-      if (outer && !outer.unit) await outer.repositories.get(model)?.refresh(active.written.get(model) ?? []).catch(() => {});
+      repository.giveBack(active.outside(model)!);
     }
   }
 

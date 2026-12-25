@@ -1,15 +1,19 @@
 /**
- * What the instances that an application holds show, and what a save of them writes, once a transaction has used their records: after one that
- * was taken back they are what they would be if it hadn't run, with what the application itself has changed on them; after one that is
+ * What the instances that an application holds show, and what a save of them writes, once a transaction has used their records: after one
+ * that was taken back they are what they would be if it hadn't run, with what the application itself has changed on them; after one that is
  * stored they show what is stored; and nobody outside sees what isn't. (Random programs of all that: `nestedHistories.test.ts`.)
  */
 import { describe, expect, it } from "vitest";
+import pg from "pg";
+import { createPool } from "mysql2/promise";
 import { useEngines, withD1, withReplicaSet, type Engine } from "../testing/engines.testutil.js";
 import { RepositoryManager, type TransactionScope } from "./RepositoryManager.js";
-import { integer, relationToMany, relationToOne, text } from "../properties/factories.js";
-import { eq } from "../expressions/index.js";
-import { inc } from "./patch.js";
+import { computed, integer, relationToMany, relationToOne, text } from "../properties/factories.js";
+import { eq, gte } from "../expressions/index.js";
+import { inc, unset } from "./patch.js";
 import { HooksBackend } from "../backends/decorators/HooksBackend.js";
+import { PostgresBackend } from "../backends/sql/PostgresBackend.js";
+import { MySqlBackend } from "../backends/sql/MySqlBackend.js";
 import { isTransactional, type Backend } from "../core/Backend.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 
@@ -46,7 +50,7 @@ function on(title: string, run: (backend: Backend) => Promise<void>, list: reado
 
 function define(backend: Backend) {
   const orm = new RepositoryManager({ backend });
-  const properties = { n: integer(), m: integer(), note: text() };
+  const properties = { n: integer(), m: integer(), note: text(), double: computed((row: { n?: number }) => (row.n ?? 0) * 2) };
   return { orm, items: orm.define({ name: "hld_items", properties }), notes: orm.define({ name: "hld_notes", softDelete: true, properties }) };
 }
 type Items = ReturnType<typeof define>["items"];
@@ -179,6 +183,76 @@ describe("after a transaction that was taken back", () => {
     await items.save(made).persist();
     expect(await stored("new")).toEqual(row(1, 1));
   });
+
+  on("one that a call has made in it is the record's, once it is saved again", async (backend) => {
+    const { orm, items, stored } = await boot(backend);
+    const ways: Array<(own: Items, uuid: string) => Promise<NonNullable<Awaited<ReturnType<Items["get"]>>>>> = [
+      async (own, uuid) => (await own.create({ uuid, n: 1 })).instance,
+      (own, uuid) => own.upsert(eq("uuid", uuid), { set: { n: 1 } })
+    ];
+    for (const [i, make] of ways.entries()) {
+      const uuid = `made ${i}`;
+      let made!: Awaited<ReturnType<(typeof ways)[0]>>;
+      await fails(orm.transaction(async (tx) => ((made = await make(mine(tx), uuid)), back())));
+      await items.save(made).persist();
+      expect(await items.get(uuid)).toBe(made);
+      await items.patch(uuid, { n: 50 });
+      made.n! += 1;
+      await items.save(made).persist();
+      expect((await stored(uuid))!.n).toBe(51);
+      // Where there is a record of that uuid, which the transaction had removed, it is that one's.
+      await fails(orm.transaction(async (tx) => {
+        await mine(tx).removeWhere(eq("uuid", uuid));
+        made = await make(mine(tx), uuid);
+        made.note = "mine";
+        await mine(tx).save(made).persist();
+        back();
+      }));
+      expect(row(made.n!, made.m ?? 0, made.note)).toEqual(row(51, 0, "mine"));
+      made.m = 7;
+      await items.save(made).persist();
+      expect(await stored(uuid)).toEqual(row(51, 7, "mine"));
+    }
+  });
+
+  on("one got in a transaction inside shows what the outer one has written, and nothing once that has failed as well", async (backend) => {
+    const { orm, items, stored } = await boot(backend);
+    const ways: Array<(own: Items) => Promise<Awaited<ReturnType<Items["get"]>>>> = [
+      (own) => own.get("b"),
+      (own) => own.patch("b", { m: 1 }),
+      (own) => own.upsert(eq("uuid", "b"), { set: { m: 1 } }),
+      async (own) => {
+        const b = (await own.get("b"))!;
+        b.note = "mine";
+        await own.save(b).persist();
+        return b;
+      }
+    ];
+    for (const [i, get] of ways.entries()) {
+      const note = i === 3 ? "mine" : null; // (what is changed on it by the application stays, unsaved)
+      let x!: NonNullable<Awaited<ReturnType<Items["get"]>>>;
+      await orm.transaction(async (tx) => {
+        await mine(tx).patch("b", { n: 5 });
+        await fails(tx.transaction(async (inner) => ((x = (await get(mine(inner)))!), back())));
+        expect(row(x.n!, x.m!, x.note)).toEqual(row(5, 0, note));
+        x.n! += 1;
+        await mine(tx).save(x).persist();
+      });
+      expect(await stored()).toEqual(row(6, 0, note));
+
+      await fails(orm.transaction(async (tx) => {
+        await mine(tx).patch("b", { n: 50 });
+        await tx.transaction(async (inner) => void (x = (await get(mine(inner)))!));
+        expect(x.n).toBe(50);
+        back();
+      }));
+      expect(row(x.n!, x.m!, x.note)).toEqual(row(6, 0, note));
+      x.n! += 1;
+      await items.save(x).persist();
+      expect(await stored()).toEqual(row(7, 0, note));
+      await items.patch("b", { n: 0, m: 0, note: unset() });
+    }
+  });
 });
 
 type Commit = (...args: unknown[]) => Promise<unknown>;
@@ -262,6 +336,69 @@ describe("after a transaction that is stored", () => {
       expect([b === held, row(b.n!, b.m!, b.note), await stored()]).toEqual([true, now, now]);
     }
   }, batching);
+
+  on("live queries, cached lists and computed fields go by what one of the manager's was saved with", async (backend) => {
+    const { orm, items } = await boot(backend);
+    await items.patch("a", { n: 7 });
+    await items.patch("b", { n: 6 });
+    await items.create({ uuid: "c", n: 5 });
+    const high = items.all().filter(gte("n", 5));
+    /** The second of them, the highest first. */
+    const second = async () => (await high.sort("n", true).slice(1, 2).list()).map(({ uuid }) => uuid);
+    let shown: string[] = [];
+    const unsubscribe = high.subscribe((found) => void (shown = found.map(({ uuid }) => uuid).sort()));
+    try {
+      await expect.poll(() => shown).toEqual(["a", "b", "c"]);
+      const [a, b] = [(await items.get("a"))!, (await items.get("b"))!];
+      expect([await second(), a.double]).toEqual([["b"], 14]);
+      await orm.transaction(async () => {
+        a.n = 1;
+        items.save(a);
+      });
+      await expect.poll(() => shown).toEqual(["b", "c"]);
+      expect([await second(), a.double, (await items.get("a"))!.double]).toEqual([["c"], 2, 2]);
+      await orm.transaction(async (tx) => {
+        b.n = 2;
+        await tx.transaction((inner) => mine(inner).save(b).persist());
+        expect((await mine(tx).get("b"))!.double).toBe(4);
+      });
+      await expect.poll(() => shown).toEqual(["c"]);
+      expect([await second(), b.double]).toEqual([[], 4]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it.each(["Postgres", "MySQL"])("it is over once its connection is given back, whether another one is free or not [%s]", async (name) => {
+    if (!(await engines.list.find((engine) => engine.name === name)!.open())) return;
+    const { PG_URL, MYSQL_URL } = process.env;
+    const mysql = name === "MySQL" ? createPool({ uri: MYSQL_URL!, connectionLimit: 1 }) : undefined;
+    const pool = mysql ?? new pg.Pool({ connectionString: PG_URL!, max: 1 });
+    try {
+      const { orm, items, stored } = await boot(mysql ? new MySqlBackend(mysql as never) : new PostgresBackend(pool as pg.Pool));
+      const a = (await items.get("a"))!;
+      const ways: Array<[fails: boolean, run: (tx: TransactionScope) => Promise<unknown>]> = [
+        [true, (tx) => mine(tx).patch("a", { m: 5 })],
+        [true, (tx) => mine(tx).create({ uuid: "x", n: 1 })],
+        [true, (tx) => mine(tx).upsert(eq("uuid", "b"), { set: { m: 1 } })],
+        [false, async (tx) => (await mine(tx).patch("a", { m: inc(1) }), (a.note = "held"), items.save(a))]
+      ];
+      for (const [isFailing, run] of ways) {
+        const first = orm.transaction(async (tx) => (await run(tx), isFailing && back()));
+        first.catch(() => {});
+        // The only connection goes to the second one, which waits for the first.
+        await orm.transaction(async (tx) => {
+          await first.catch(() => {});
+          await mine(tx).patch("b", { n: inc(1) });
+        });
+        await (isFailing ? fails(first) : first);
+      }
+      const now = (await items.get("a"))!;
+      expect([row(now.n!, now.m!, a.note), await stored("a"), await stored()]).toEqual([row(0, 1, "held"), row(0, 1, "held"), row(4, 0)]);
+    } finally {
+      await pool.end();
+    }
+  }, 20_000);
 
   on("one of the manager's that was saved in it takes what the transaction's own repository has patched", async (backend) => {
     const { orm, items, stored } = await boot(backend);
@@ -429,5 +566,114 @@ describe("the relations of an instance that is saved in a transaction", () => {
     after.tags = [x] as never;
     await posts.save(after).persist();
     expect(await stored()).toEqual(["theirs", ["x"], "x", "changed"]);
+  });
+
+  on("are to the instances that are served, in the transaction and after it", async (backend) => {
+    const { orm, tags, posts } = await seed(backend);
+    const [p, z] = [(await posts.get("p"))!, (await tags.get("z"))!];
+    const itsTags = (tx: TransactionScope) => tx.repository<typeof tags>("hld_tags");
+    let round = 0;
+    const [first, second] = [posts.createInstance({ uuid: "q", title: "q" }), posts.createInstance({ uuid: "r", title: "r" })];
+    // z is held from outside, or got in the transaction, where the manager knows it as well.
+    const gets: Array<(tx: TransactionScope) => Promise<typeof z>> = [
+      async () => z,
+      async () => (await tags.get("z"))!,
+      async (tx) => (await itsTags(tx).get("z"))!
+    ];
+    for (const [i, get] of gets.entries()) {
+      for (const isRead of [false, true]) {
+        const label = `label ${round++}`;
+        const one = isRead ? p : [first, second, posts.createInstance({ uuid: `s${i}`, title: "s" })][i]!;
+        await orm.transaction(async (tx) => {
+          const own = isInDatabase(backend) ? itsTags(tx) : tags;
+          if (isRead) await its(tx).get("p");
+          one.main = (await get(tx)) as never;
+          one.tags = [...(one.tags ?? []).filter(({ uuid }) => uuid !== "z"), await get(tx)] as never;
+          await posts.save(one).persist();
+          await own.patch("z", { label: `${label}, inside` });
+          const inside = (await its(tx).get(one.uuid))!;
+          expect([(inside.main as Ref).label, (inside.tags!.at(-1) as Ref).label]).toEqual([`${label}, inside`, `${label}, inside`]);
+        });
+        await tags.patch("z", { label });
+        const after = (await posts.get(one.uuid))!;
+        expect([after === one, after.main === z, after.tags!.at(-1) === z]).toEqual([true, true, true]);
+        expect([(after.main as Ref).label, z.label]).toEqual([label, label]);
+      }
+    }
+  });
+
+  on("stay as they are stored where another one has moved them to a record that isn't loaded here", async (backend) => {
+    await (await seed(backend)).posts.persist();
+    const moves: Array<(its: ReturnType<typeof withRelations>) => Promise<unknown>> = [
+      ({ orm }) => orm.transaction(async (tx) => its(tx).patch("p", { main: (await tx.repository("hld_tags").get("z")) as never })),
+      ({ orm }) => orm.transaction(async (tx) => {
+        const own = (await its(tx).get("p"))!;
+        own.main = (await tx.repository("hld_tags").get("z")) as never;
+        its(tx).save(own);
+      }),
+      async () => {
+        const others = withRelations(backend);
+        await others.posts.patch("p", { main: (await others.tags.get("z")) as never });
+        others.orm.dispose();
+      }
+    ];
+    for (const [i, move] of moves.entries()) {
+      const here = withRelations(backend);
+      await here.orm.ready();
+      await here.posts.patch("p", { main: (await here.tags.get("x")) as never, title: "before" });
+      here.orm.dispose();
+      const { orm, posts, tags } = withRelations(backend); // (which hasn't read z)
+      await orm.ready();
+      const p = (await posts.get("p"))!;
+      await move({ orm, posts, tags });
+      p.title = `after ${i}`;
+      await posts.save(p).persist();
+      const after = (await posts.get("p"))!;
+      expect([after === p, after.title, (after.main as Ref).uuid]).toEqual([true, `after ${i}`, "z"]);
+      const plan = { model: "hld_posts", where: eq("uuid", "p").serialize(), order: [], paging: { start: 0 } };
+      const [stored] = await backend.query(plan, SYSTEM_CONTEXT);
+      expect([stored!.title, stored!.main]).toEqual([`after ${i}`, "z"]);
+      // In a transaction, of an instance that is its own.
+      await posts.patch("p", { main: (await tags.get("x")) as never });
+      await orm.transaction(async (tx) => {
+        const own = (await its(tx).get("p"))!;
+        const others = withRelations(backend);
+        await its(tx).patch("p", { main: (await others.tags.get("y")) as never });
+        own.title = "inside";
+        await its(tx).save(own).persist();
+        expect(((await its(tx).get("p"))!.main as Ref).uuid).toBe("y");
+      });
+      expect(((await posts.get("p"))!.main as Ref).uuid).toBe("y");
+    }
+  });
+
+  on("one that is embedded and has been cleared stays so, and one that is saved is nobody else's to change", async (backend) => {
+    const { orm, tags, posts } = await seed(backend);
+    const p = (await posts.get("p"))!;
+    for (const isInside of [false, true]) {
+      await posts.patch("p", { info: tags.createInstance({ uuid: "i", label: "i" }) as never });
+      await orm.transaction(async (tx) => {
+        const clear = (scope: TransactionScope) => its(scope).patchWhere(eq("uuid", "p"), { info: null });
+        await (isInside ? tx.transaction(clear) : clear(tx));
+        p.title = `cleared ${isInside}`;
+        await its(tx).save(p).persist();
+        const own = (await its(tx).get("p"))!;
+        expect([own.title, own.info ?? null]).toEqual([`cleared ${isInside}`, null]);
+        own.title = "again";
+        its(tx).save(own);
+      });
+      expect([p.title, p.info ?? null, (await withRelations(backend).posts.get("p"))!.info ?? null]).toEqual(["again", null, null]);
+    }
+    await fails(orm.transaction(async (tx) => {
+      p.info = tags.createInstance({ uuid: "j", label: "mine" }) as never;
+      await its(tx).save(p).persist();
+      const own = (await its(tx).get("p"))!;
+      own.info!.label = "the transaction's";
+      await its(tx).save(own).persist();
+      expect((p.info as Ref | null)!.label).toBe("mine");
+      back();
+    }));
+    await posts.save(p).persist();
+    expect((await withRelations(backend).posts.get("p"))!.info!.label).toBe("mine");
   });
 });

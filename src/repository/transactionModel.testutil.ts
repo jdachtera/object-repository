@@ -8,16 +8,30 @@
  *  - A save writes what the application has changed on the instance, and nothing else.
  *  - One that is taken back never ran: what the application has changed on an instance and saved in it is a change that isn't saved.
  */
+import { isDeepStrictEqual } from "node:util";
+
 export interface Row {
   n: number;
   m: number;
   j: number;
+  /** A record it references, and several of them: people. */
+  owner: string | null;
+  friends: string[];
+  /** The number in a street, a record that is embedded. */
+  house: number | null;
   /** Removed softly. */
   gone: boolean;
 }
-export type Field = "n" | "m" | "j";
-export const FIELDS: readonly Field[] = ["n", "m", "j"];
+export type Field = Exclude<keyof Row, "gone">;
+export const NUMBERS = ["n", "m", "j"] as const;
+export const FIELDS: readonly Field[] = [...NUMBERS, "owner", "friends", "house"];
+export type Shown = Pick<Row, Field>;
+export type Edits = Partial<Shown>;
 type Table = Map<string, Row>;
+
+export const rowOf = (values: Partial<Row>): Row => ({ n: 0, m: 0, j: 0, owner: null, friends: [], house: null, gone: false, ...values });
+const shownOf = ({ n, m, j, owner, friends, house }: Row): Shown => ({ n, m, j, owner, friends, house });
+const copyOf = (row: Row): Row => ({ ...row, friends: [...row.friends] });
 
 type Change = { uuid: string } & ({ set: Partial<Row> } | { make: Row } | { remove: true });
 /** What patches of a transaction went by: the record as it was then (`undefined`: none), and which of its fields. */
@@ -26,9 +40,11 @@ interface Relied {
   was: Row | undefined;
   fields: ReadonlyArray<keyof Row>;
 }
-interface Layer {
+export interface Layer {
   changes: Change[];
   relied: Relied[];
+  /** The number of each person that it has written. */
+  people: Map<string, number>;
 }
 
 /** An instance the application holds. */
@@ -37,10 +53,12 @@ export interface Held<Item> {
   uuid: string;
   /** Whose identity map it is in: a manager's, or that of an open transaction's layer; none where that isn't known (any more). */
   home: object | undefined;
+  /** The open transaction that it was obtained in, or in one inside it that is over. */
+  within?: Layer;
   /** What the application has changed on it and not saved. */
-  edits: Partial<Record<Field, number>>;
-  /** What it has saved of that in transactions that are open, each with the layer that has it. */
-  saved: Array<{ layer: Layer; edits: Partial<Record<Field, number>> }>;
+  edits: Edits;
+  /** What it has saved of that in transactions that are open, each with the layer that has it. `isGiven`: a call was given that, and made it. */
+  saved: Array<{ layer: Layer; edits: Edits; isGiven?: boolean }>;
   /** Made here and stored by nobody yet: what it was made with. */
   made?: Row;
   /** Of one that was made here: the layer that stores it. */
@@ -49,10 +67,12 @@ export interface Held<Item> {
   droppedIn?: Layer;
 }
 
-const copied = (table: Table): Table => new Map([...table].map(([uuid, row]) => [uuid, { ...row }]));
+const copied = (table: Table): Table => new Map([...table].map(([uuid, row]) => [uuid, copyOf(row)]));
 
 export class World<Item extends object> {
   committed: Table = new Map();
+  /** The number of each person, a record that others reference. */
+  readonly people = new Map<string, number>();
   readonly layers: Layer[] = [];
   readonly held = new Map<Item, Held<Item>>();
 
@@ -72,8 +92,18 @@ export class World<Item extends object> {
     return row && !row.gone ? row : null;
   }
 
+  /** What the person's number is: to the innermost transaction or, `isOutside`, to everybody else. */
+  numberOf(person: string, isOutside = false): number | undefined {
+    const written = isOutside ? undefined : [...this.layers].reverse().find(({ people }) => people.has(person));
+    return (written?.people ?? this.people).get(person);
+  }
+
+  setNumber(person: string, number: number): void {
+    (this.layers.at(-1)?.people ?? this.people).set(person, number);
+  }
+
   /** Which fields of the record an open transaction has written; all of them where it has made it, or removed it. */
-  private own(uuid: string): Set<keyof Row> | "all" {
+  own(uuid: string): Set<keyof Row> | "all" {
     let own: Set<keyof Row> | "all" = new Set();
     for (const { changes } of this.layers) {
       for (const change of changes) {
@@ -85,9 +115,9 @@ export class World<Item extends object> {
     return own;
   }
 
-  /** Whether an open transaction has written the record. */
-  isWritten(uuid: string): boolean {
-    return this.layers.some(({ changes }) => changes.some((change) => change.uuid === uuid));
+  /** Whether an open transaction goes by something of the record. */
+  isRelied(uuid: string): boolean {
+    return this.layers.some(({ relied }) => relied.some((one) => one.uuid === uuid));
   }
 
   /** The record as a patch reads it. */
@@ -95,7 +125,7 @@ export class World<Item extends object> {
     const known = this.layers.flatMap(({ relied }) => relied).find((one) => one.uuid === uuid && one.was)?.was;
     const table: Table = new Map();
     const stored = known ?? this.committed.get(uuid);
-    if (stored) table.set(uuid, { ...stored });
+    if (stored) table.set(uuid, copyOf(stored));
     for (const { changes } of this.layers) for (const change of changes) if (change.uuid === uuid) apply(table, change);
     return table.get(uuid);
   }
@@ -145,7 +175,7 @@ export class World<Item extends object> {
     const layer = this.layers.at(-1);
     if (!layer || own === "all") return;
     const known = this.layers.flatMap(({ relied }) => relied).find((one) => one.uuid === uuid && one.was)?.was;
-    layer.relied.push({ uuid, was: known ?? { ...this.committed.get(uuid)! }, fields: fields.filter((field) => !own.has(field)) });
+    layer.relied.push({ uuid, was: known ?? copyOf(this.committed.get(uuid)!), fields: fields.filter((field) => !own.has(field)) });
   }
 
   /** `create()`, which leaves one that is there alone. */
@@ -161,10 +191,14 @@ export class World<Item extends object> {
     if (layer && this.own(uuid) !== "all") layer.relied.push({ uuid, was: undefined, fields: [] });
   }
 
-  upsert(uuid: string, set: Partial<Row>, make: Row): void {
-    if (this.patch(uuid, [], () => set)) return;
+  /** `upsert()`: whether it has made the record. What it sets is that on the record's instance too, whatever has been changed there. */
+  upsert(uuid: string, set: Edits, make: Row, item?: Item): boolean {
+    const held = item && this.held.get(item);
+    if (held && !held.made) for (const field of Object.keys(set)) delete held.edits[field as Field];
+    if (this.patch(uuid, [], () => set)) return false;
     this.relyOnNone(uuid);
     this.write({ uuid, make });
+    return true;
   }
 
   /** `removeWhere()`: whether it was there. */
@@ -188,18 +222,27 @@ export class World<Item extends object> {
     this.write({ uuid, set: { gone: false } });
   }
 
-  /** `save()` of the instance. */
-  save(held: Held<Item>): void {
+  /** `save()` of the instance. `home`: whose instance one is from now on that was nobody's. */
+  save(held: Held<Item>, home?: object): void {
     const layer = this.layers.at(-1);
     if (held.made) {
       const row = { ...held.made, ...held.edits };
       this.write({ uuid: held.uuid, make: row });
-      if (layer) held.saved.push({ layer, edits: { n: row.n, m: row.m, j: row.j } });
-      Object.assign(held, { made: undefined, storedIn: layer, edits: {} });
+      held.home ??= home;
+      this.madeIn(held, row, layer);
       return;
     }
     if (this.timestamps || Object.keys(held.edits).length) this.write({ uuid: held.uuid, set: { ...held.edits } });
     this.saved(held);
+  }
+
+  /**
+   * The instance is what the record has been made from, in `layer`. If that is taken back, it is as it was made; or, where a call has made it
+   * (`isGiven`) of a record that was there before and is again, that one's.
+   */
+  madeIn(held: Held<Item>, row: Row, layer = this.layers.at(-1), isGiven = false): void {
+    if (layer) held.saved.push({ layer, edits: shownOf(row), isGiven });
+    Object.assign(held, { made: undefined, storedIn: layer, edits: {} });
   }
 
   private saved(held: Held<Item>): void {
@@ -213,13 +256,13 @@ export class World<Item extends object> {
     return this.layers.some(({ relied }) =>
       relied.some(({ uuid, was, fields }) => {
         const now = this.committed.get(uuid);
-        return !was || !now ? was !== now : fields.some((field) => was[field] !== now[field]);
+        return !was || !now ? was !== now : fields.some((field) => !isDeepStrictEqual(was[field], now[field]));
       })
     );
   }
 
   begin(): void {
-    this.layers.push({ changes: [], relied: [] });
+    this.layers.push({ changes: [], relied: [], people: new Map() });
   }
 
   /** The innermost transaction is done: what it has written is the outer one's, or stored. */
@@ -230,8 +273,10 @@ export class World<Item extends object> {
       outer.changes.push(...layer.changes);
       outer.relied.push(...layer.relied);
     } else for (const change of layer.changes) this.store(change);
+    for (const [person, number] of layer.people) this.setNumber(person, number);
     for (const [item, held] of this.held) {
       if (held.home === layer) held.home = undefined; // that of the one around it, if there was none of the record there
+      if (held.within === layer) held.within = outer;
       if (held.storedIn === layer) held.storedIn = outer;
       held.saved = outer ? held.saved.map((one) => (one.layer === layer ? { ...one, layer: outer } : one)) : [];
       if (held.droppedIn !== layer) continue;
@@ -240,35 +285,53 @@ export class World<Item extends object> {
     }
   }
 
-  /** It is taken back. */
-  rollback(): void {
+  /**
+   * It is taken back. Returns the instances that the application has from it, or from one inside it, whose records it had written, and the
+   * people whose numbers it had.
+   */
+  rollback(): { back: Array<Held<Item>>; people: ReadonlyMap<string, number> } {
     const layer = this.layers.pop()!;
+    const back: Array<Held<Item>> = [];
+    const view = this.view();
     for (const held of this.held.values()) {
+      const isOfIt = held.within === layer && layer.changes.some((change) => change.uuid === held.uuid && isWritten(change));
+      if (held.home === layer || isOfIt) back.push(held);
       if (held.home === layer) held.home = undefined;
+      if (held.within === layer) held.within = this.layers.at(-1);
       if (held.droppedIn === layer) held.droppedIn = undefined;
-      const saved = held.saved.filter((one) => one.layer === layer).map(({ edits }) => edits);
+      const saved = held.saved.filter((one) => one.layer === layer);
       held.saved = held.saved.filter((one) => one.layer !== layer);
-      const edits = Object.assign({}, ...saved, held.edits) as Held<Item>["edits"];
-      const made = { n: edits.n!, m: edits.m!, j: edits.j!, gone: false };
-      if (held.storedIn === layer) Object.assign(held, { storedIn: undefined, made, edits: {} });
+      const isTheirs = view.has(held.uuid) && saved.some(({ isGiven }) => isGiven);
+      const kept = isTheirs ? saved.filter(({ isGiven }) => !isGiven) : saved;
+      const edits: Edits = Object.assign({}, ...kept.map(({ edits }) => edits), held.edits);
+      if (isTheirs) Object.assign(held, { storedIn: undefined, edits });
+      else if (held.storedIn === layer) Object.assign(held, { storedIn: undefined, made: rowOf(edits), edits: {} });
       else held.edits = edits;
     }
+    return { back, people: layer.people };
   }
 
   /**
    * What an instance of `row` shows: what has been changed on it over that. `isOutside`: to whom the transaction isn't done, that has saved
    * some of it, those are changes too, which nobody has stored.
    */
-  shown(item: Item, row: Row, isOutside = false): Pick<Row, Field> {
+  shown(item: Item, row: Row, isOutside = false): Shown {
+    return Object.assign(shownOf(row), this.changesOf(item, isOutside));
+  }
+
+  /** What has been changed on the instance, but for what is stored. */
+  changesOf(item: Item, isOutside = false): Edits {
     const held = this.held.get(item);
     const saved = isOutside ? (held?.saved ?? []).map(({ edits }) => edits) : [];
-    const { n, m, j } = Object.assign({ ...row }, ...saved, held?.edits) as Row;
-    return { n, m, j };
+    return Object.assign({}, ...saved, held?.edits) as Edits;
   }
 }
 
+/** (A save of nothing writes when it was made, unless that is in the millisecond of the one before.) */
+const isWritten = (change: Change): boolean => !("set" in change) || Object.keys(change.set).length > 0;
+
 function apply(table: Table, change: Change): void {
-  if ("make" in change) table.set(change.uuid, { ...change.make });
+  if ("make" in change) table.set(change.uuid, copyOf(change.make));
   else if ("remove" in change) table.delete(change.uuid);
   else if (table.has(change.uuid)) Object.assign(table.get(change.uuid)!, change.set);
 }

@@ -56,7 +56,7 @@ import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregate
 import { compareText } from "../../expressions/nodes.ts";
 import { namedPaths } from "../../expressions/names.ts";
 import { fieldsNamed, scan, scanPage } from "../util/scan.ts";
-import { asOne, asStored } from "../util/ontoStored.ts";
+import { asOne, asStored, sayOf } from "../util/ontoStored.ts";
 import {
   queuedCheck, queuedRewrite, resolveRewrites, splitQueue, type QueuedCheck, type QueuedRewrite, type Resolved
 } from "../util/rewrites.ts";
@@ -87,6 +87,7 @@ import {
 import { checkPaired } from "../util/inlineSql.ts";
 import { DuplicateTries } from "../util/duplicateTries.ts";
 import { RemovalConditions, unmet as unmetRemoval } from "../util/removals.ts";
+import { copyStored } from "../../core/copy.ts";
 import { RemovalConditionError } from "../../core/errors.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, uniqueScope, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { compileIndexPredicate, partialIndexWhere } from "./indexPredicate.ts";
@@ -2253,6 +2254,7 @@ export class SqlBackend
     for (const { merged } of runs) for (const [change, { last }] of merged) place.set(change, last);
     written.sort((a, b) => place.get(a)! - place.get(b)!);
     for (const change of rewritten.saved) asStored(change.record);
+    if (this.depth) for (const { record, insert, dirty } of written) sayOf(record, insert ? { before: null } : { written: dirty });
     const saved = [...rewritten.saved, ...written];
     removed = [...rewritten.removed, ...removed];
 
@@ -2473,6 +2475,7 @@ export class SqlBackend
       }),
       rewrites.map(({ model, record }) => stored.get(key(model, record.uuid)))
     );
+    if (this.depth) for (const { model, record } of result.saved) sayOf(record, { before: stored.get(key(model, record.uuid)) });
     if (exec.batchOnly) {
       const written = new Set([...result.saved, ...result.removed].map((change) => key(change.model, change.record.uuid)));
       for (const [model, rows] of read) this.holdAsRead(exec, model, rows.filter((row) => written.has(key(model, row.uuid))));
@@ -2535,6 +2538,7 @@ export class SqlBackend
         for (const row of rows) locked.push(this.decodeRow(model, row));
       }
       const changes: PersistedChange[] = scan(locked, plan).map((row) => {
+        if (this.depth) sayOf(row, { before: copyStored(row) });
         applyPatch(row, ops);
         return { model, record: row, dirty: Object.keys(ops) };
       });
@@ -2665,8 +2669,9 @@ export class SqlBackend
   }
 
   /**
-   * Run `sql`, which updates the record of `row`, where that still is as it was read: for more fields than one statement binds. Each is told from
-   * what it was by a statement of its own then, in one batch with the update (`holdAsRead`). Returns the rows it answers, none where it isn't.
+   * Run `sql`, which updates the record of `row`, where that still is as it was read: for more fields than one statement binds. Each is
+   * told from what it was by a statement of its own then, in one batch with the update (`holdAsRead`). Returns the rows it answers, none
+   * where it isn't.
    */
   private async updateAsRead(model: string, row: Record<string, unknown>, sql: string, params: unknown[]): Promise<Record<string, unknown>[]> {
     try {
