@@ -47,7 +47,7 @@ import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
 import { PatchContentionError } from "../../repository/returning.ts";
 import { RemovalConditions, unmet } from "../util/removals.ts";
 import { DuplicateTries } from "../util/duplicateTries.ts";
-import { asStored } from "../util/ontoStored.ts";
+import { asStored, eventsOf } from "../util/ontoStored.ts";
 import {
   queuedCheck, queuedRewrite, resolveRewrites, splitQueue, type QueuedCheck, type QueuedRewrite, type Resolved
 } from "../util/rewrites.ts";
@@ -2293,13 +2293,8 @@ export class MongoBackend
     return { saved: [...rewritten.saved, ...saved], removed: [...rewritten.removed, ...removed] };
   }
 
-  private announce({ saved, removed }: PersistResult): void {
-    for (const change of saved) {
-      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
-    }
-    for (const change of removed) {
-      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
-    }
+  private announce(result: PersistResult): void {
+    for (const event of eventsOf(result)) this.emit(event);
   }
 
   /**

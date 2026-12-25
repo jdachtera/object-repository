@@ -1,4 +1,4 @@
-import type { PersistedChange } from "../../core/Backend.ts";
+import type { ChangeEvent, PersistedChange, PersistResult } from "../../core/Backend.ts";
 import type { JsonObject } from "../../core/types.ts";
 
 /**
@@ -69,6 +69,44 @@ export function sayOf(record: JsonObject, what: Besides): void {
 
 /** What the event of `record` says, if anything. */
 export const saidOf = (record: JsonObject | undefined): Besides | undefined => record && besides.get(record);
+
+/**
+ * The events of a flush, or of a transaction that is stored: one of each record, as that has left it. What it has had in between was
+ * nowhere to be read, and an instance that hears of it might go on to show it: a relation, where it has the record that was referenced
+ * then, and not the last one. (`written`: the fields a save has written, where it says so.)
+ */
+export function asLeft(
+  events: readonly ChangeEvent[], written: (record: JsonObject) => readonly string[] | undefined = (record) => saidOf(record)?.written
+): ChangeEvent[] {
+  const left = new Map<string, ChangeEvent[]>();
+  for (const event of events) {
+    const key = `${event.model}\0${event.uuid}`;
+    const saves = event.kind === "saved" && left.get(key)?.[0]!.kind === "saved" ? left.get(key)! : [];
+    saves.push(event);
+    left.delete(key); // (it comes where the last of them does)
+    left.set(key, saves);
+  }
+  return [...left.values()].map((saves) => {
+    const last = saves[saves.length - 1]!;
+    if (saves.length === 1 || !written(last.record!)) return last;
+    const { record, dirty } = asOne(saves.map((save) => ({ record: save.record!, dirty: written(save.record!) })));
+    if (saidOf(last.record)) sayOf(record, { written: dirty });
+    if (!dirty && saves.some((save) => isAsStored(save.record!))) asStored(record);
+    return { ...last, record };
+  });
+}
+
+/** The events of what a flush has written: as that has left it (`asLeft`), or, `isInside` a transaction, each write by itself. */
+export function eventsOf({ saved, removed }: PersistResult, isInside = false): ChangeEvent[] {
+  const event = ({ model, record }: PersistedChange) => ({ model, uuid: String(record.uuid) });
+  const events = [
+    ...saved.map((change): ChangeEvent => ({ ...event(change), kind: "saved", record: change.record })),
+    ...removed.map((change): ChangeEvent => ({ ...event(change), kind: "removed" }))
+  ];
+  if (isInside) return events;
+  const written = new Map(saved.map((change) => [change.record, namesFields(change) ? change.dirty : undefined]));
+  return asLeft(events, (record) => written.get(record));
+}
 
 /** Whether a save is of some fields only. */
 export const namesFields = (change: PersistedChange): boolean => change.dirty !== undefined && !change.insert;

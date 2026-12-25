@@ -23,7 +23,7 @@ import { applyPatch } from "../../repository/patch.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { PatchOp } from "../../core/Backend.ts";
 import { RemovalConditions } from "../util/removals.ts";
-import { asStored, ontoStored } from "../util/ontoStored.ts";
+import { asStored, eventsOf, ontoStored } from "../util/ontoStored.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, type UniqueKeySpec } from "../util/unique.ts";
 import { TextMap } from "../../expressions/textKeys.ts";
 
@@ -173,16 +173,8 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
       this.drop(model, String(record.uuid));
     }
 
-    for (const change of saved) {
-      this.emit({
-        model: change.model,
-        uuid: String(change.record.uuid),
-        kind: "saved",
-        record: asStored(clone(change.record))
-      });
-    }
-    for (const change of removed) {
-      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
+    for (const event of eventsOf({ saved, removed })) {
+      this.emit(event.record ? { ...event, record: asStored(clone(event.record)) } : event);
     }
 
     return { saved, removed };

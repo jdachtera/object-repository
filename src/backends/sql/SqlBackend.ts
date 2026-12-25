@@ -56,7 +56,7 @@ import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregate
 import { compareText } from "../../expressions/nodes.ts";
 import { namedPaths } from "../../expressions/names.ts";
 import { fieldsNamed, scan, scanPage } from "../util/scan.ts";
-import { asOne, asStored, sayOf } from "../util/ontoStored.ts";
+import { asLeft, asOne, asStored, eventsOf, sayOf } from "../util/ontoStored.ts";
 import {
   queuedCheck, queuedRewrite, resolveRewrites, splitQueue, type QueuedCheck, type QueuedRewrite, type Resolved
 } from "../util/rewrites.ts";
@@ -2278,12 +2278,7 @@ export class SqlBackend
     const saved = [...rewritten.saved, ...written];
     removed = [...rewritten.removed, ...removed];
 
-    for (const change of saved) {
-      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record }, told);
-    }
-    for (const change of removed) {
-      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" }, told);
-    }
+    for (const event of eventsOf({ saved, removed }, this.depth > 0)) this.emit(event, told);
     return { saved, removed };
   }
 
@@ -3183,7 +3178,7 @@ export class SqlBackend
     if (scoped) {
       this.adoptSchema(scoped);
       if (scoped.touched.size > 0 && (await this.exec.transactionOpen?.())) for (const model of scoped.touched) this.provisioned.delete(model);
-      for (const event of scoped.held ?? []) this.emit(event);
+      for (const event of asLeft(scoped.held ?? [])) this.emit(event);
     }
     return result;
   }

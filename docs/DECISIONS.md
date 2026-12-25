@@ -26,8 +26,9 @@ the new values of those they have.
   application has changed on it. Such a change shows on that object to whoever else holds it, before the commit too: it is the
   application's own. After a failure, an instance is what it would be without the transaction, with the application's changes as ones that
   aren't saved; it stays the one that `get()` serves, unless it was made in there. A reference that was moved to a record the manager
-  hasn't loaded shows on a held instance after the next `get()`, and is left as it is stored by a save before that. In a database's transaction the manager's own
-  repositories still read what is committed, and refuse to patch.
+  hasn't loaded shows on a held instance after the next `get()`, and is left as it is stored by a save before that. Of a record that it
+  writes several times, a transaction tells others the last state alone. In a database's transaction the manager's own repositories still
+  read what is committed, and refuse to patch.
 - What still runs of a transaction inside another that has failed is refused what it goes on to write, for it would be stored with the outer
   one. After the outermost has ended it isn't: a timer that was started in a callback may write for as long as the process runs.
 

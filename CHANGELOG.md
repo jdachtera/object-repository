@@ -586,6 +586,8 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 - A read under way while a write of the record was told of put the older record back into the repository, and a save of an
   old value then wrote nothing. So did a write on D1 that was answered after a later one of the same record. A live query wasn't
   told of a change that a read had seen first.
+- A record that one flush or transaction wrote several times was told of to `changes()` each time. An instance held elsewhere could go on
+  to show a reference that was only there in between. It is told of once now, as it is stored.
 - In a transaction on SQLite, D1, IndexedDB, Mongo and in memory, a commit of somebody else to another field of a record made the
   transaction's repositories show it without the transaction's own patches. `onDelete` didn't see references written in the same
   transaction: `restrict` let the removal through, and `cascade` left the record. A second cascade over one record was refused on D1 and

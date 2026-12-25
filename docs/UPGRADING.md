@@ -598,7 +598,8 @@ list says so.
 - A backend without an interactive `transaction()` must implement `discardPending()`, and a batching
   backend `takePending()` / `restorePending()`; decorators forward them. `changes()` must report every
   write the backend commits, and native writes (`patch`, `patchMany`, `upsert`) emit a `saved` event per
-  record.
+  record. Of a record that a flush or a transaction writes several times, tell the last state alone: a repository could go on to show
+  a reference that was only there in between.
 - `patch()` resolves to how many records it wrote (0 or 1), and `upsert()` to the uuid of the one it wrote. Both may still resolve to
   nothing: then a `patch()` of a record that is gone isn't noticed, and an `upsert()` whose `set` moves the record out of its own
   `match` resolves to nothing as well. A decorator passes on what it is given.

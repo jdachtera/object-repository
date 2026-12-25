@@ -117,7 +117,8 @@ export interface Backend<_T = JsonObject> {
    * constructor's handler). A `persist()` does not refresh them itself. So every write this backend
    * commits must be reported here: one `saved` event with the full stored record per saved record and
    * one `removed` event per removal, once the write has committed (never for one that rolls back) —
-   * an in-process store before the call that committed it resolves. A backend that doesn't is not a
+   * an in-process store before the call that committed it resolves. (One for a record that a flush or a
+   * transaction writes several times: what it was in between is nowhere stored.) A backend that doesn't is not a
    * valid `Backend`: its own writes leave every cached query stale. What may be missing is only what
    * this backend can't observe: writes other processes make to the same store (`capabilities.changeFeed`
    * says whether those are reported).
