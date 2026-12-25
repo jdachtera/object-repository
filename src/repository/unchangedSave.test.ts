@@ -353,8 +353,9 @@ describe("what the comparison with the record last read must not miss", () => {
     });
     await expect(failing).rejects.toThrow("rolled back");
     expect(await row(backend, "doc", "b")).toMatchObject({ n: 2 });
-    expect(patched).toBe(b);
-    expect(b.n).toBe(2); // as it is stored, and nothing of the application's to save
+    expect(await docs.get("b")).toBe(b);
+    // As it is stored, and nothing of the application's to save: so is the instance that the transaction had of its own.
+    expect([b.n, patched!.n]).toEqual([2, 2]);
     b.n = 3;
     await docs.save(b).persist();
     expect(await row(backend, "doc", "b")).toMatchObject({ n: 3 });

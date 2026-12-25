@@ -108,7 +108,12 @@ describe("a refused flush leaves nothing in the identity map that the store does
           })
         ).rejects.toThrow("rolled back");
         expect(await tags.get("t9")).toBeNull();
-        expect((await tags.get("t1"))!.name).toBe("rails");
+        // What the application has changed on the one it holds is a change that isn't saved, again.
+        expect(await tags.get("t1")).toBe(held);
+        expect(held.name).toBe("react");
+        expect((await define(new RepositoryManager({ backend })).tags.get("t1"))!.name).toBe("rails");
+        await tags.save(held).persist();
+        expect((await define(new RepositoryManager({ backend })).tags.get("t1"))!.name).toBe("react");
       });
     });
   }

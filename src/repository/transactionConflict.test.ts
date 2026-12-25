@@ -400,7 +400,9 @@ describe("what a transaction's repositories show of a record", () => {
       const inner = tx.transaction(async () => {
         await own.patch("a", { n: 5, credits: 12 });
         await others.patch("a", { n: 7, name: "theirs" });
-        expect([a.n, a.credits, a.name]).toEqual([5, 12, "theirs"]);
+        const ours = (await own.get("a"))!; // the one that this transaction has of its own
+        expect([ours.n, ours.credits, ours.name]).toEqual([5, 12, "theirs"]);
+        expect([a.n, a.credits, a.name]).toEqual([7, 11, "theirs"]);
         await own.patch("a", { rate: 2 });
         throw new TypeError("inner");
       });

@@ -1,14 +1,21 @@
 import type { Backend } from "../core/Backend.ts";
 import type { PendingWrites } from "./pendingWrites.ts";
 import type { StoreQueue } from "./storeQueue.ts";
-import type { Repository, TransactionMode, TransactionState } from "./Repository.ts";
+import type { RelationResolver, Repository, TransactionMode, TransactionState } from "./Repository.ts";
 import type { HeldRecord, UnitOfWork } from "./unitOfWork.ts";
 import type { Uuid } from "../core/types.ts";
+
+/** What the application had changed on an instance when it saved it in a transaction: the fields `dirty`, as `record` has them (all, without). */
+export type SavedEdits = HeldRecord;
 
 /**
  * The transaction a piece of code is running inside: `RepositoryManager.transaction` runs its callback
  * with one of these as the async context, so it follows the callback through every `await` and into
  * everything the callback starts, but never into a concurrent request's code.
+ *
+ * It has repositories of its own, one for each model, with an identity map of their own. Whatever is done in it is done with these, also
+ * where it is called on the manager's repositories, or on those of a transaction around it. So nothing of it shows anywhere else before
+ * it is done: then what they hold goes over to the repositories around it, or, where it is taken back, they are dropped.
  */
 export interface ActiveTransaction {
   /** The manager that opened it (its `TransactionState`): another manager's repositories ignore it. */
@@ -16,22 +23,20 @@ export interface ActiveTransaction {
   mode: Exclude<TransactionMode, "none">;
   /** Where the transaction's writes go: the transaction's connection, or its unit of work. */
   backend: Backend;
-  /** The tracker of the instances those writes carry, dropped from the identity maps on a rollback. */
+  /** The tracker of what is queued there. */
   pending: PendingWrites;
   /** A write-batching transaction's: the writes it holds. */
   unit?: UnitOfWork;
-  /** Of a database's, inside another: the records that have been written in it, by model, as it has left them (`null`: removed). */
-  written?: Map<string, Map<Uuid, HeldRecord | null>>;
+  /** Of a database's: the records that have been written in it, or read by the one around it beside that, by model. */
+  written: Map<string, Set<Uuid>>;
   /** Whose flushes the change feed tells of that its own repositories hear (`StoreQueue.told`). */
   store: StoreQueue;
-  /** How many change events had been heard when it began (`QueryCache.events`). */
-  began: number;
-  /** Those of its scope, by model. */
+  /** Its repositories: `resolve` makes one on its first use, `repositories` are those there are. */
+  resolve: RelationResolver;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   repositories: ReadonlyMap<string, Repository<any>>;
-  /** Those of the scopes around it that are used in it (`Repository.nested`). */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  guests?: Set<Repository<any>>;
+  /** Those around it: of the transaction it is inside, or the manager's own. */
+  outside: RelationResolver;
   /** Of one inside another of the same manager: that one, which it is a part of. */
   parent?: ActiveTransaction;
   /** What the code that began it runs inside of itself, whichever manager's that is (one that was still open). */
@@ -50,6 +55,8 @@ export interface ActiveTransaction {
    * (a timer, a fire-and-forget write): that work is no longer inside the transaction, but in the one it was part of.
    */
   closed?: boolean;
+  /** Set where it is taken back. */
+  failed?: boolean;
 }
 
 /**
@@ -166,6 +173,10 @@ export const txContext = {
     while (active && (active.closed || active.owner !== owner)) active = active.around;
     return active;
   },
+  /** The transaction the calling code was begun in, whether that is still open or not. */
+  get innermostEver(): ActiveTransaction | undefined {
+    return storage?.getStore();
+  },
   /** The transaction the calling code runs inside, whichever manager's it is. */
   get around(): ActiveTransaction | undefined {
     let active = storage?.getStore();
@@ -222,6 +233,25 @@ export function refuseBeside(active: ActiveTransaction | undefined, what: string
     `${what} through the scope of a transaction while one inside it runs: without AsyncLocalStorage it can't be told whether that is meant to be ` +
       "a part of the inner one. In there, use the scope that its callback was given; beside it, await it first."
   );
+}
+
+/**
+ * Refuse to write (`what`) for code that a transaction inside another has left running, once that has failed: it would be a part of the
+ * one around it, and stored with that though the inner one was taken back. (Once the outermost has ended there is none it could be a part of.)
+ */
+export function refuseLeft(owner: TransactionState, what: string): void {
+  let failed: ActiveTransaction | undefined;
+  for (let active = txContext.innermostEver; active; active = active.around) {
+    if (active.owner !== owner) continue;
+    if (active.closed) failed ??= active.failed ? active : undefined;
+    else if (!failed) return;
+    else {
+      throw new Error(
+        `${what} was called after the transaction it is part of had failed, by what its callback had left running: it would be stored with the ` +
+          "transaction around that one. Await there what belongs to it: with Promise.all, the others go on when one fails (Promise.allSettled waits for all)."
+      );
+    }
+  }
 }
 
 /** Refuse the use of what a transaction gave its callback once it has ended. */

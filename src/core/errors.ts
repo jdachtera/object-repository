@@ -82,8 +82,8 @@ export const REMOVAL_CONDITION = "REMOVAL_CONDITION";
 
 /**
  * A transaction refused at its commit, on a store that writes all of a transaction's changes there (every one but Postgres
- * and MySQL): what a patch in it went by of the record `uuid` of `model` (its guard, the value it added to, that the record is
- * there) has been changed by somebody else since. Nothing of the transaction was stored. Run again, it goes by what
+ * and MySQL): what a patch or a removal in it went by of the record `uuid` of `model` (a guard, the value it added to, that the record
+ * is there, or that it hung on another one that goes) has been changed by somebody else since. Nothing of the transaction was stored. Run again, it goes by what
  * is there now: `orm.transaction(fn, { retries })` does that.
  */
 export class TransactionConflictError extends ObjectRepositoryError {
@@ -92,8 +92,8 @@ export class TransactionConflictError extends ObjectRepositoryError {
     readonly uuid: string
   ) {
     super(
-      `The transaction was refused, and nothing of it is stored: the "${model}" record ${JSON.stringify(uuid)}, which it had patched by what it read, ` +
-        "was changed by another writer before the commit. Run the transaction again, or have that done: orm.transaction(fn, { retries: 5 }).",
+      `The transaction was refused, and nothing of it is stored: the "${model}" record ${JSON.stringify(uuid)}, which it had patched or removed by what ` +
+        "it read, was changed by another writer before the commit. Run the transaction again, or have that done: orm.transaction(fn, { retries: 5 }).",
       TRANSACTION_CONFLICT
     );
     this.name = "TransactionConflictError";

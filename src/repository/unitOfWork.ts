@@ -3,8 +3,9 @@ import { TransactionConflictError } from "../core/errors.ts";
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import type { Context, JsonObject, JsonValue, Uuid } from "../core/types.ts";
 import { RESERVED_RECORD_FIELDS } from "../core/types.ts";
-import { asOne } from "../backends/util/ontoStored.ts";
+import { asOne, withFields } from "../backends/util/ontoStored.ts";
 import { isDerivedName } from "./derived.ts";
+import { HELD } from "./pendingWrites.ts";
 
 interface HeldSave {
   kind: "save";
@@ -45,7 +46,11 @@ export interface Reliance {
 type Relied = Omit<Reliance, "fields"> & { fields: Set<string> };
 
 /** A look at a stored record, to be taken in the flush that commits (`CheckingBackend.queueCheck`). */
-export type Check = Pick<Reliance, "model" | "uuid" | "ctx"> & { check: (stored: JsonObject | undefined) => void };
+export type Check = Pick<Reliance, "model" | "uuid" | "ctx"> & {
+  check: (stored: JsonObject | undefined) => void;
+  /** Whether it went by there being none. */
+  isAbsent?: boolean;
+};
 
 type Rows = Map<string, HeldRecord | null>;
 
@@ -89,9 +94,6 @@ const isKeptBeneath = (name: string): boolean => RESERVED_RECORD_FIELDS.has(name
 
 const recordKey = (model: string, uuid: unknown): string => `${model}\0${String(uuid)}`;
 
-/** What a unit of work's `persist()` answers: nothing is stored yet, all of it is still held. */
-export const HELD: PersistResult = Object.freeze({ saved: [], removed: [] });
-
 /**
  * One write-batching transaction's own write queue, in front of a backend that has no interactive
  * transaction (in-memory, IndexedDB, SQLite, Mongo).
@@ -124,15 +126,22 @@ export class UnitOfWork {
   private since: Held | undefined;
   /** By record. (More than one of a record where it was read again without anything held of it, and had changed.) */
   private readonly relied = new Map<string, Relied[]>();
+  /** What to look at where the commit was refused for a uuid that is taken: whether it was by one of these (`noteInserted`). */
+  readonly inserted: Check[] = [];
   private making = false;
   readonly view: Backend;
 
+  /** `tell`: that a record has been written, for the transaction's repositories, as a database's change feed tells them of its writes. */
   constructor(
     private readonly backend: Backend,
-    private readonly outer?: UnitOfWork
+    private readonly outer?: UnitOfWork,
+    tell: (model: string, uuid: Uuid) => void = () => {}
   ) {
     if (outer) outer.since = new Held();
-    const hold = (write: HeldWrite) => this.hold(this.making ? { ...write, made: true } : write);
+    const hold = (write: HeldWrite) => {
+      this.hold(this.making ? { ...write, made: true } : write);
+      if (write.kind !== "resave") tell(write.model, String(write.record.uuid));
+    };
     const overrides: Partial<Backend> = {
       save: (model, record, ctx, dirty, insert) => hold({ kind: "save", model, record, ctx, dirty, insert }),
       resave: backend.resave && ((model, record, ctx) => hold({ kind: "resave", model, record, ctx })),
@@ -218,11 +227,6 @@ export class UnitOfWork {
     return this.rowsInside(undefined, model);
   }
 
-  /** Whether the last that was made of the record here is a removal. */
-  removes(model: string, uuid: Uuid): boolean {
-    return this.row(model, uuid) === null;
-  }
-
   /** The records of `model` as `rows` has them, of those written in this transaction or one around it that is inside `outer` (any, without). */
   rowsInside(outer: UnitOfWork | undefined, model: string): Map<string, HeldRecord | null> {
     const layers = this.since ? [this.since] : [];
@@ -258,13 +262,15 @@ export class UnitOfWork {
       const check = (now: JsonObject | undefined) => {
         if (!relied.every((one) => stands(one, now))) throw new TransactionConflictError(model, uuid);
       };
-      return { model, uuid, ctx, check };
+      return { model, uuid, ctx, check, isAbsent: relied.some(({ stored }) => !stored) };
     });
   }
 
-  /** The records the transaction inserts under a uuid it was given, because there was none. */
-  get inserted(): Array<Pick<Reliance, "model" | "uuid">> {
-    return [...this.relied.values()].flat().filter(({ stored }) => !stored);
+  /** It inserts a record under a uuid it was given, having seen that there is none. */
+  noteInserted(model: string, uuid: Uuid, ctx: Context): void {
+    this.inserted.push({ model, uuid, ctx, check: (now) => {
+      if (now) throw new TransactionConflictError(model, uuid);
+    } });
   }
 
   /**
@@ -275,6 +281,7 @@ export class UnitOfWork {
     const outer = this.outer!;
     for (const write of this.held.writes) outer.held.add({ ...write, made: true });
     for (const relied of this.relied.values()) relied.forEach((one) => outer.rely(one));
+    outer.inserted.push(...this.inserted);
     this.leave();
   }
 
@@ -295,18 +302,33 @@ export class UnitOfWork {
    * Queue the held writes on the backend, in the order they were made. Flush it in the same turn. A flush makes its
    * removals after all of its saves, though: a record that was removed in the transaction and made again after that is only
    * saved, over the one that is there: whole, and then what it was changed in since.
+   *
+   * `known`: the record as it was last known to be stored. A write of some fields goes with the others as they are there, for those who
+   * are told of it by a store that only sees the ones that are written (`asStored` in ontoStored.ts).
    */
-  replay(): void {
+  replay(known: (model: string, uuid: Uuid) => JsonObject | undefined): void {
     const { writes } = this.held;
     this.held = new Held();
     const keyOf = ({ model, record }: HeldWrite) => recordKey(model, record.uuid);
+    /** Of each record that some fields of are written, which by now. */
+    const written = new Map<string, Set<string>>();
+    const withOthers = ({ model, record }: HeldSave, key: string, dirty: readonly string[]): JsonObject => {
+      const fields = written.get(key) ?? new Set();
+      written.set(key, fields);
+      for (const name of dirty) fields.add(name);
+      const stored = known(model, String(record.uuid));
+      return stored ? withFields(stored, record, [...fields]) : record;
+    };
     const lastSave = new Map(writes.flatMap((write, i) => (write.kind === "save" ? [[keyOf(write), i] as const] : [])));
     const madeAgain = new Set<string>();
+    const wholly = new Set<string>();
     writes.forEach((write, i) => {
       const key = keyOf(write);
       if (write.kind === "save") {
         const { dirty, insert } = madeAgain.delete(key) ? ({} as Partial<typeof write>) : write;
-        this.backend.save(write.model, write.record, write.ctx, dirty, insert);
+        const isWhole = !dirty || insert !== undefined || wholly.has(key);
+        if (isWhole) wholly.add(key);
+        this.backend.save(write.model, isWhole ? write.record : withOthers(write, key, dirty), write.ctx, dirty, insert);
       } else if (write.kind === "resave") this.backend.resave!(write.model, write.record, write.ctx);
       else if (lastSave.get(key)! > i) madeAgain.add(key);
       else this.backend.remove(write.model, write.record, write.ctx, write.where, write.unmet);

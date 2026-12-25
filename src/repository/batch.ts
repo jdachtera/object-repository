@@ -16,8 +16,10 @@ export interface QueuedWrite {
   instance?: object;
   /** Of several saves as one (`together`): each of them. */
   saves?: QueuedWrite[];
-  /** Of one that a write-batching transaction commits: all that this has written of the record, with whichever repository. */
-  within?: Pick<QueuedWrite, "dirty">;
+  /** The instance that the application saved, and what it had changed on it, where the write was made of another one (`Repository.welcome`). */
+  guest?: { instance: object; edits: Pick<QueuedWrite, "record" | "dirty"> };
+  /** Of one made in a transaction: takes back what that has noted of it, where it isn't stored and the transaction goes on. */
+  undo?: () => void;
   /** Whether the store holds just that already, by the last change event of the record (`PendingWrites.confirm`). */
   isStored?: boolean;
 }
@@ -25,10 +27,8 @@ export interface QueuedWrite {
 /** An identity map the tracker keeps in step with its writes (one per repository). */
 export interface InstanceHolder {
   readonly model: string;
-  /** Whether it is of a transaction's own repositories, which read what the transaction wrote and end with it. */
-  readonly scoped: boolean;
-  /** Stop serving `uuid` from the identity map, so the next read goes to the store. */
-  forget(uuid: Uuid): void;
+  /** Stop serving `uuid` from the identity map, so the next read goes to the store: `write`, which was queued of it, isn't stored. */
+  forget(uuid: Uuid, write?: QueuedWrite): void;
   /** `write` is stored: `stored` is the record as the flush says it is now (`null`: removed), if it says. */
   settle(uuid: Uuid, write: QueuedWrite, stored: JsonObject | null | undefined): void;
   /**
@@ -48,6 +48,8 @@ export const writes = (write: Pick<QueuedWrite, "dirty">, field: string): boolea
 export interface Removal {
   model: string;
   uuid: Uuid;
+  /** The repository it was queued with. */
+  holder?: InstanceHolder;
 }
 
 /** What one flush is to carry: the writes of one manager (`tracker`), and with them what others had on the queue (`carried`). */
@@ -166,15 +168,6 @@ export function together(first: QueuedWrite | undefined, then: QueuedWrite | und
 /** What `write` says of `instance`: another instance of the record needn't know what is saved of this one. */
 export function saveOf(instance: object, write: QueuedWrite): QueuedWrite | undefined {
   if (write.instance === instance) return write;
-  const own = (write.saves ?? [write]).filter((save) => isOf(instance, save));
+  const own = (write.saves ?? [write]).filter((save) => !save.instance || save.instance === instance);
   return own.reduce<QueuedWrite | undefined>(together, undefined);
 }
-
-/** The last of the saves that `write` is made of which says something of `instance`, and that `matches`. */
-export function lastSaveOf(instance: object, write: QueuedWrite, matches: (save: QueuedWrite) => boolean = () => true): QueuedWrite | undefined {
-  const saves = write.saves ?? [write];
-  for (let i = saves.length - 1; i >= 0; i--) if (isOf(instance, saves[i]!) && matches(saves[i]!)) return saves[i];
-  return undefined;
-}
-
-const isOf = (instance: object, save: QueuedWrite): boolean => !save.instance || save.instance === instance;
