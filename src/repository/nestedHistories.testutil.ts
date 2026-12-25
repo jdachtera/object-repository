@@ -233,6 +233,15 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
     isListed(await via.items.all().list(), via, isOutside);
   };
 
+  /** What may leave a record without an owner or a house. */
+  const EMPTYING = new Set(["create", "creates at once", "upsert", "upserts at once", "make one", "patch a relation"]);
+  /**
+   * Whether an instance of the record has been given nothing there, and `kind` may store the same: what is stored couldn't be told from
+   * what the application has changed then.
+   */
+  const isAlike = (kind: string, uuid: string): boolean => EMPTYING.has(kind) && [...world.held.values()].some(
+    (held) => held.uuid === uuid && Object.values(world.changesOf(held.item, true)).includes(null)
+  );
   /** The instance that a call has made the record from. */
   const madeBy = (item: Item, uuid: string, via: Via, row: Row): void => {
     const held = hold(item, uuid, via);
@@ -318,7 +327,8 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
       return [];
     },
     "make one": async (via, uuid, vias) => {
-      const owner = random() < 0.5 ? await somebody(vias) : null;
+      // (Not one that another instance of it has been given: that couldn't be told from what is stored of this one.)
+      const owner = random() < 0.5 ? await somebody(vias, heldOf(uuid).map((held) => held.owner)) : null;
       const row = rowOf({ n: 5, m: 5, j: value(), owner: owner?.uuid ?? null });
       // (Of several that are made under one uuid the last is the one that is served, once it is stored.)
       for (const held of world.held.values()) if (held.made && held.uuid === uuid && held.home === homeOf(via)) held.home = undefined;
@@ -409,7 +419,10 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
     try {
       if (kind === "read") return void (log(`get ${uuid}`), await read(via, 0, true, uuid));
       if (kind === "list") return void (log("list"), await list(via, true));
-      if (kind === "create" && !row && (!isWritten || isRelied)) return void (log(`create ${uuid}`), await steps.create!(via, uuid, []));
+      if (kind === "create" && !row && (!isWritten || isRelied) && !isAlike(kind, uuid)) {
+        log(`create ${uuid}`);
+        return void (await steps.create!(via, uuid, []));
+      }
       if (kind === "person" && (isBatching || !isOpen)) return void (log("patch a person"), await steps["patch a person"]!(via, uuid, []));
       if (!row || row.gone) return;
       if (kind === "patch" || kind === "transaction") {
@@ -544,6 +557,7 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
       else if (kind === "save") await saveHeld(random() < 0.4 ? manager : pick(vias), everybodys, depth);
       else {
         const [via, uuid] = [repository(), pick(UUIDS)];
+        if (isAlike(kind, uuid)) continue;
         touched.add(uuid);
         const isRestored = world.view().get(uuid)?.gone && !PAST_GONE.has(kind);
         say(depth, `${isRestored ? "restore" : kind} ${kind === "patchWhere" ? "" : `${uuid}, `}${via.name}`);
@@ -618,6 +632,8 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
       const rows = [world.live(uuid, before), world.live(uuid, after)];
       if (item && rows[0] && !rows[1]) return; // (removed since: it is the instance of nothing)
       const expected = rows.map((row, i) => row && (item ? world.shown(item, row, i === 0) : row));
+      // (Between the two, where it is told of the record and the transaction isn't over, what that has saved of the instance is a change.)
+      if (item && rows[1]) expected.push(world.shown(item, rows[1], true));
       // (What it references is as one of them has it, too: one that is told of a change after it was read may show that later.)
       const told = fieldsOf(item);
       const isAs = (row: Shown | null, fields: readonly Field[]) =>
@@ -626,8 +642,9 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
       const isFitting = parts.every((fields) => expected.some((row) => isAs(row, fields)));
       if (!isFitting) note(told, expected, `${how} of ${uuid} beside the end of a transaction`);
       const owner = item && !("owner" in world.changesOf(item, true)) ? item.owner : null;
-      const numbers = owner ? people.get(owner.uuid)! : [];
-      if (owner && !numbers.includes(owner.n)) note(owner.n, numbers, `the number of a person in ${how} beside the end`);
+      if (!owner || edited.has(owner)) return;
+      const numbers = people.get(owner.uuid)!;
+      if (!numbers.includes(owner.n)) note(owner.n, numbers, `the number of a person in ${how} beside the end`);
     };
     const reads = async () => {
       for (let i = 1 + Math.floor(random() * 3); i > 0; i--) {
@@ -744,7 +761,7 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
         const uuid = pick(UUIDS);
         if (kind === "save") await saveHeld(manager, [manager], 0);
         else if (kind === "stranger") await stranger(0);
-        else if (world.view().get(uuid)?.gone && !PAST_GONE.has(kind)) continue;
+        else if (isAlike(kind, uuid) || (world.view().get(uuid)?.gone && !PAST_GONE.has(kind))) continue;
         else {
           say(0, `${kind} ${uuid}`);
           const [told, expected] = (await steps[kind]!(manager, uuid, [manager])) as [unknown, unknown];

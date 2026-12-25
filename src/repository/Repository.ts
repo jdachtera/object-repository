@@ -1130,16 +1130,18 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /**
    * Store `instance` as a new record, and resolve whether it is. Until then it isn't served: it isn't the record's if it gives way to one
-   * that is there, and whoever asks for that is to have that one's values.
+   * that is there, and whoever asks for that is to have that one's values. (One that the application has made of the record, and not saved
+   * yet, goes on to be that.)
    */
   private async insertNow(instance: Record_, insert: InsertMode): Promise<boolean> {
     const { cache } = this;
     const uuid = String(instance.uuid);
     const { result } = await this.flushOwn(() => {
-      const before = cache.getInstance(uuid);
+      const [before, made] = [cache.getInstance(uuid), this.made.get(uuid)];
       this.enqueueSave(instance, { insert, isMade: true });
       if (before) cache.setInstance(uuid, before);
       else cache.deleteInstance(uuid);
+      if (made) this.made.set(uuid, made);
     });
     const inserted = result.saved.some((change) => change.model === this.modelName && String(change.record.uuid) === uuid);
     if (!inserted) return false;
@@ -3918,8 +3920,17 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     await Promise.all(this.relations.map(load));
     for (const instance of instances) UNLOADED.delete(instance);
     // (Those that reference others by now than when the rows were read: they show the rest of that already.)
-    const known = new Map([...late].map((instance) => [instance, this.cache.getBaseline(String(instance.uuid))!]));
-    await this.loadRelationsForBatch([...known.keys()], [...known.values()], reading, from);
+    const known = [...late].flatMap((instance) => {
+      const now = this.knownOf(instance);
+      return now ? [[instance, now] as const] : [];
+    });
+    await this.loadRelationsForBatch(known.map(([instance]) => instance), known.map(([, now]) => now), reading, from);
+  }
+
+  /** The record of an instance that is served, as it is known by now. */
+  private knownOf(instance: Record_): JsonObject | undefined {
+    const uuid = instance.uuid as Uuid;
+    return this.cache.getInstance(uuid) === instance ? this.cache.getBaseline(uuid) : undefined;
   }
 
   /** Load a single named relation across the batch — one query for reference relations. */
@@ -3994,12 +4005,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /**
    * Whether a relation isn't to be what is read for `row`: it is edited here and not yet saved, as a scalar field may be; or something else
-   * is stored by now, which is `late`. (An embedded instance is that of its record as it was read.)
+   * is stored by now, which is `late`. (An embedded instance is that of its record as it was read. One that isn't served any more, for its
+   * record has been removed meanwhile, goes on to show what it did.)
    */
   private staysAsIs(instance: Record_, name: string, property: AnyProperty, row: JsonObject, late: Set<Record_>): boolean {
-    const uuid = String(instance.uuid);
-    const now = this.cache.getInstance(uuid) === instance ? this.cache.getBaseline(uuid) : undefined;
-    if (!now) return false;
+    const now = this.knownOf(instance);
+    if (!now) return !EMBEDDED.has(instance) && !UNLOADED.has(instance);
     if (UNLOADED.has(instance) && now[name] === row[name] && isNone(instance[name])) return false; // (as nearly all are, read first)
     const none: JsonValue = property.kind === "relationToMany" ? [] : null;
     if (this.editedSince(instance, now, name, property)) return true;
@@ -4611,8 +4622,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   /** `handOver` for one instance, with those of the records it references. Returns the one of `outer`'s for its record. */
   private moveTo(outer: Repository<P>, instance: Record_): Record_ {
     const uuid = instance.uuid as Uuid;
-    const theirs = outer.cache.getInstance(uuid) as Record_ | undefined;
-    if (theirs || this.cache.getInstance(uuid) !== instance) return theirs ?? instance;
+    const [theirs, own] = [outer.cache.getInstance(uuid), this.cache.getInstance(uuid)] as Array<Record_ | undefined>;
+    if (theirs || !own) return theirs ?? instance;
+    // (One that is on its way there is known to be that already (`instanceOf`), and goes before somebody else's of the record.)
+    if (own !== instance) return outer.active || this.handed.has(own) ? this.moveTo(outer, own) : instance;
     const [shown, known] = [this.cache.getBaseline(uuid), outer.cache.getBaseline(uuid)];
     outer.cache.setInstance(uuid, instance as InferModel<P>);
     if (outer.isOfCommand && !outer.active) RECORDS.set(instance, outer);

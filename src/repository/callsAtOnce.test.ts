@@ -205,22 +205,19 @@ describe("a read that takes its time", () => {
   function slow() {
     const backend = new InMemoryBackend();
     const query = backend.query.bind(backend);
-    let waiting: { asked: () => void; until: Promise<void>; model: string; nth: number } | undefined;
+    const waiting: Array<{ asked: () => void; until: Promise<void>; model: string; nth: number }> = [];
     backend.query = async (plan, ctx) => {
       const rows: JsonObject[] = await query(plan, ctx);
-      if (waiting?.model === plan.model && waiting.nth-- === 0) {
-        const { asked, until } = waiting;
-        waiting = undefined;
-        asked();
-        await until;
-      }
+      const held = waiting.filter((one) => one.model === plan.model && one.nth-- === 0);
+      for (const { asked } of held) asked();
+      await Promise.all(held.map(({ until }) => until));
       return rows;
     };
     /** Hold back the next query of `model`, or the `nth` after that. */
     const holdBack = (model: string, nth = 0) => {
       let letGo!: () => void;
       const until = new Promise<void>((resolve) => (letGo = resolve));
-      const asked = new Promise<void>((resolve) => (waiting = { asked: resolve, until, model, nth }));
+      const asked = new Promise<void>((resolve) => void waiting.push({ asked: resolve, until, model, nth }));
       return { asked, letGo };
     };
     return { backend, holdBack };
@@ -325,6 +322,49 @@ describe("a read that takes its time", () => {
     });
     held.letGo();
     expect(await note).toMatchObject({ uuid: "s", n: 1, owner: { uuid: "p" } });
+  });
+
+  it("leaves alone what the application has changed on an instance, also where its record is removed meanwhile", async () => {
+    for (const isMadeAgain of [false, true]) {
+      const { backend, holdBack } = slow();
+      const others = define(backend);
+      const [p, q, r] = await Promise.all(["p", "q", "r"].map(async (uuid) => (await others.people.create({ uuid, name: uuid })).instance));
+      await others.items.create({ uuid: "a", n: 1, others: [p!, q!] });
+      const { items, people } = define(backend);
+      const a = (await items.get("a"))!;
+      a.others = [(await people.get("p"))!];
+      await others.items.patch("a", { others: [q!, r!] });
+      const { asked, letGo } = holdBack("cao_people");
+      const listing = items.all().list();
+      await asked;
+      await others.items.removeWhere(eq("uuid", "a"));
+      if (isMadeAgain) await others.items.create({ uuid: "a", n: 2, others: [q!] });
+      letGo();
+      await listing;
+      expect(a.others.map(({ uuid }) => uuid)).toEqual(["p"]);
+      const now = await items.get("a");
+      expect(now && [now === a, now.n, now.others!.map(({ uuid }) => uuid)]).toEqual(isMadeAgain ? [false, 2, ["q"]] : null);
+    }
+  });
+
+  it("goes through where a record is written and removed while what it references is read", async () => {
+    const { backend, holdBack } = slow();
+    const others = define(backend);
+    const [s, p] = [others.people.createInstance({ uuid: "s", name: "s" }), others.people.createInstance({ uuid: "p", name: "p" })];
+    s.boss = others.people.createInstance({ uuid: "t", name: "t" });
+    await others.people.save(s.boss as typeof s).save(s).save(p).persist();
+    await others.items.create({ uuid: "a", n: 1, owner: p, second: s });
+    const { items } = define(backend);
+    const [owner, boss] = [holdBack("cao_people"), holdBack("cao_people", 2)];
+    const reading = items.get("a");
+    await Promise.all([owner.asked, boss.asked]);
+    await others.items.patch("a", { owner: null });
+    owner.letGo();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await others.items.removeWhere(eq("uuid", "a"));
+    boss.letGo();
+    expect(await reading).toMatchObject({ uuid: "a", n: 1, owner: null, second: { uuid: "s" } });
+    expect(await items.get("a")).toBe(null);
   });
 });
 

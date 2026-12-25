@@ -15,6 +15,7 @@ import { HooksBackend } from "../backends/decorators/HooksBackend.js";
 import { PostgresBackend } from "../backends/sql/PostgresBackend.js";
 import { MySqlBackend } from "../backends/sql/MySqlBackend.js";
 import { isTransactional, type Backend } from "../core/Backend.js";
+import { UniqueConstraintError } from "../backends/util/unique.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 
 const { AsyncLocalStorage } = process.getBuiltinModule("node:async_hooks") as typeof import("node:async_hooks");
@@ -51,7 +52,8 @@ function on(title: string, run: (backend: Backend) => Promise<void>, list: reado
 function define(backend: Backend) {
   const orm = new RepositoryManager({ backend });
   const properties = { n: integer(), m: integer(), note: text(), double: computed((row: { n?: number }) => (row.n ?? 0) * 2) };
-  return { orm, items: orm.define({ name: "hld_items", properties }), notes: orm.define({ name: "hld_notes", softDelete: true, properties }) };
+  const [items, notes] = [orm.define({ name: "hld_items", properties }), orm.define({ name: "hld_notes", softDelete: true, properties })];
+  return { orm, items, notes };
 }
 type Items = ReturnType<typeof define>["items"];
 type Notes = ReturnType<typeof define>["notes"];
@@ -369,6 +371,18 @@ describe("after a transaction that is stored", () => {
     }
   });
 
+  on("an instance it has stored is the one that is served, also where a create() of its uuid was refused before that", async (backend) => {
+    const { orm, items, stored } = await boot(backend);
+    for (const [i, onConflict] of (["ignore", undefined] as const).entries()) {
+      const b = items.createInstance({ uuid: "b", n: i + 5 });
+      const creating = items.create({ uuid: "b", n: 1 }, onConflict && { onConflict });
+      if (onConflict) expect((await creating).inserted).toBe(false);
+      else await expect(creating).rejects.toThrow(UniqueConstraintError);
+      await orm.transaction((tx) => mine(tx).save(b).persist());
+      expect([(await items.get("b")) === b, (await stored())!.n]).toEqual([true, i + 5]);
+    }
+  });
+
   it.each(["Postgres", "MySQL"])("it is over once its connection is given back, whether another one is free or not [%s]", async (name) => {
     if (!(await engines.list.find((engine) => engine.name === name)!.open())) return;
     const { PG_URL, MYSQL_URL } = process.env;
@@ -599,6 +613,50 @@ describe("the relations of an instance that is saved in a transaction", () => {
         expect([after === one, after.main === z, after.tags!.at(-1) === z]).toEqual([true, true, true]);
         expect([(after.main as Ref).label, z.label]).toEqual([label, label]);
       }
+    }
+  });
+
+  on("are never those that a transaction has only had in between", async (backend) => {
+    const writing = await seed(backend);
+    const reading = withRelations(backend); // (which goes on to know x and y, not z)
+    await reading.orm.ready();
+    const p = (await reading.posts.get("p"))!;
+    const seen: string[] = [];
+    const unsubscribe = backend.changes(({ model }) => void (model === "hld_posts" && seen.push((p.main as Ref).uuid)), SYSTEM_CONTEXT);
+    await writing.orm.transaction(async (tx) => {
+      const [y, z] = [await tx.repository("hld_tags").get("y"), await tx.repository("hld_tags").get("z")];
+      await its(tx).patch("p", { main: y as never });
+      await its(tx).patch("p", { main: z as never });
+    });
+    unsubscribe();
+    expect([seen.includes("y"), (p.main as Ref).uuid === "y"]).toEqual([false, false]);
+    expect([await reading.posts.get("p"), (p.main as Ref).uuid]).toEqual([p, "z"]);
+  });
+
+  on("are to those also where another instance goes over that was given somebody else's of the record", async (backend) => {
+    const others = await seed(backend);
+    const itsTags = (tx: TransactionScope) => tx.repository<typeof others.tags>("hld_tags");
+    const loose = await others.orm.transaction((tx) => itsTags(tx).get("z"));
+    await others.posts.create({ uuid: "a", title: "a" });
+    for (const isInside of [true, false]) {
+      await others.posts.patch("p", { main: (await others.tags.get("x")) as never });
+      const { orm, tags, posts } = withRelations(backend); // (which hasn't read z)
+      await orm.ready();
+      const p = (await posts.get("p"))!;
+      const move = async (tx: TransactionScope) => {
+        const [here, hers] = isInDatabase(backend) ? [its(tx), itsTags(tx)] : [posts, tags];
+        (await here.get("a"))!.main = loose as never; // (and it isn't saved)
+        await here.patch("p", { main: (await hers.get("z")) as never });
+      };
+      await orm.transaction(async (tx) => {
+        if (!isInside) return move(tx);
+        const own = (await its(tx).get("p"))!;
+        await tx.transaction(move);
+        expect([own.main === (await itsTags(tx).get("z")), (own.main as Ref).uuid]).toEqual([true, "z"]);
+      });
+      // (On a database the transaction's instances aren't the manager's, which loads z for the next `get()`.)
+      if (!isInDatabase(backend)) expect(p.main === (await tags.get("z"))).toBe(true);
+      expect([(await posts.get("p")) === p, p.main === (await tags.get("z")), (p.main as Ref).uuid]).toEqual([true, true, "z"]);
     }
   });
 
