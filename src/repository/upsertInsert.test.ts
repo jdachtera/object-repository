@@ -8,7 +8,7 @@
  */
 import { describe, it, expect, vi } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";
-import { text, integer, date, array, relationToOne } from "../properties/factories.js";
+import { text, integer, date, array, nullable, relationToOne } from "../properties/factories.js";
 import { and, eq, gt, inList, isNull } from "../expressions/builders.js";
 import { ValidationError } from "../properties/schema.js";
 import { onEveryEngine, useEngines, type Engine } from "../testing/engines.testutil.js";
@@ -235,4 +235,55 @@ describe("a write of some fields of a record that is held with edits not saved y
     expect(out).toEqual([2, 3, 5, ["First", 3, "ann", null, null]]);
     return out;
   });
+});
+
+describe("what an upsert is given and what it answers", () => {
+  onEveryEngine(engines, "a value that is undefined is refused as any other the field doesn't take, and nothing is written", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const options = orm.define({ name: "ups_options", properties: { value: text(), n: integer({ default: 0 }), nick: nullable(text()), tag: text({ default: "dflt" }) } });
+    await orm.ready();
+    await options.create({ uuid: "o", value: "one", n: 1, nick: "x", tag: "mine" });
+    const refused = async (set: object) => {
+      const plain = options.upsert(eq("uuid", "o"), { set });
+      const inside = () => orm.transaction((tx) => tx.repository<typeof options>("ups_options").upsert(eq("uuid", "o"), { set }));
+      return [await plain.catch((error: unknown) => error instanceof ValidationError), await inside().catch((error: unknown) => error instanceof ValidationError)];
+    };
+    for (const name of ["value", "n", "tag"]) expect(await refused({ n: 2, [name]: undefined }), name).toEqual([true, true]);
+    const [row] = await backend.query({ model: "ups_options", where: eq("uuid", "o").serialize(), order: [], paging: { start: 0 } }, SYSTEM_CONTEXT);
+    expect(row).toEqual({ uuid: "o", value: "one", n: 1, nick: "x", tag: "mine" });
+    return row;
+  });
+
+  /** One field each, as callers that know of different things of a record have it. */
+  const FIELDS = ["value", "tag", "key"] as const;
+  onEveryEngine(engines, "of several at once that make one record each is answered that record", async (backend) => {
+    const { options } = await boot(backend);
+    for (let round = 0; round < 6; round++) {
+      const uuid = `new${round}`;
+      const all = await Promise.all(FIELDS.map((name) => options.upsert(eq("uuid", uuid), { set: { [name]: `${name} of ${round}` } })));
+      const record = await options.get(uuid);
+      expect(all.map((one) => one === record)).toEqual([true, true, true]);
+      expect(record).toMatchObject(Object.fromEntries(FIELDS.map((name) => [name, `${name} of ${round}`])));
+      all[0]!.n = 5;
+      await options.save(all[0]!).persist();
+    }
+    const rows = (await stored(backend)).map(({ uuid, ...rest }) => (void uuid, rest));
+    expect(rows).toEqual([0, 1, 2, 3, 4, 5].map((round) => ({ key: `key of ${round}`, value: `value of ${round}`, n: 5, tag: `tag of ${round}` })));
+    return rows;
+  });
+
+  onEveryEngine(engines, "of several at once that claim any record that matches each is answered its own, and so is who hears of it", async (backend) => {
+    const { options } = await boot(backend);
+    const told: string[] = [];
+    backend.changes((event) => void (event.record && event.record.tag !== "free" && told.push(`${event.uuid} ${String(event.record.tag)}`)), SYSTEM_CONTEXT);
+    for (let round = 0; round < 5; round++) {
+      await Promise.all(["x", "y", "z"].map((name) => options.create({ uuid: `${name}${round}`, key: `${name}${round}`, tag: "free" })));
+      const claimed = await Promise.all([1, 2, 3].map((me) => options.upsert(eq("tag", "free"), { set: { tag: `taken by ${me}` } })));
+      const taken = (await stored(backend)).filter(({ uuid }) => uuid.endsWith(String(round))).map(({ uuid, tag }) => `${uuid} ${tag}`);
+      expect(claimed.map(({ uuid, tag }) => `${uuid} ${tag}`).sort()).toEqual(taken);
+      expect(taken.map((one) => one.slice(-1)).sort()).toEqual(["1", "2", "3"]);
+      expect(told.splice(0).sort()).toEqual(taken);
+    }
+    return true;
+  }, undefined, { "Postgres (pg-mem)": "it has no locks: two transactions at once write one row" });
 });

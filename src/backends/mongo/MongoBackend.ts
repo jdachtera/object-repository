@@ -129,6 +129,8 @@ export interface MongoCollection {
   bulkWrite(operations: readonly object[], options?: MongoWriteOptions): Promise<unknown>;
   updateOne(filter: MongoFilter, update: object, options?: { upsert?: boolean }): Promise<unknown>;
   updateMany(filter: MongoFilter, update: object): Promise<unknown>;
+  /** Tells an `upsert` which document it has written; the real driver's `Collection` has it. Without it, that is the one found just before. */
+  findOneAndUpdate?(filter: MongoFilter, update: object, options: object): Promise<unknown>;
   /** Needed only by a migration's `dropIndex`; the real driver's `Collection` has it. */
   dropIndex?(name: string): Promise<unknown>;
   /**
@@ -2024,8 +2026,7 @@ export class MongoBackend
     const collection = this.db.collection(model);
     // Whole, as one operation of the server's: a long text it has to look for, too.
     const filter = compileFilter(where, this.identityFor(model), model, this.natives(model));
-    // The key of the document an update would land on, read first: `set` may change the very fields
-    // `where` matches, so the written document is read back by its key, not by `where`.
+    // The key of the document an update is likely to land on, read first: a flush of this process that writes it goes before.
     const field = this.identityFor(model).field;
     const [found] = await collection.find(filter, { limit: 1, projection: { [field]: 1 } }).toArray();
     // The server seeds an inserted document from the filter's equalities — `contains(tags, "x")` as
@@ -2041,22 +2042,27 @@ export class MongoBackend
     const seeds = filterPaths(filter).some((path) => !insertWrites.some((key) => overlaps(key, path)));
     const sent = seeds ? { $or: [filter, { _id: { $type: "minKey" } }] } : filter;
     const documents = found ? this.named(model, [this.identityFor(model).decode(found[field])]) : [];
-    const upsertOnce = async () =>
-      (await this.turns.atomic(documents, () => collection.updateOne(sent, update, { upsert: true }))) as { upsertedId?: unknown } | null | undefined;
-    let result: { upsertedId?: unknown } | null | undefined;
+    /** Resolves to what names the document it has written: `set` may change the very fields `where` matches, which others may match, too. */
+    const upsertOnce = () =>
+      this.turns.atomic(documents, async (): Promise<MongoFilter | undefined> => {
+        if (collection.findOneAndUpdate) {
+          const answer = await collection.findOneAndUpdate(sent, update, { upsert: true, returnDocument: "after", projection: { [field]: 1 } });
+          const doc = answer && ("lastErrorObject" in (answer as object) ? (answer as { value?: unknown }).value : answer); // (a driver before 6)
+          return doc ? { [field]: (doc as Record<string, unknown>)[field] } : undefined;
+        }
+        const { upsertedId } = ((await collection.updateOne(sent, update, { upsert: true })) ?? {}) as { upsertedId?: unknown };
+        return upsertedId != null ? { _id: upsertedId } : found && { [field]: found[field] };
+      });
+    let its: MongoFilter | undefined;
     try {
-      try {
-        result = await upsertOnce();
-      } catch (error) {
+      its = await upsertOnce().catch((error: unknown) => {
         if ((error as { code?: unknown }).code !== 11000) throw error;
-        result = await upsertOnce();
-      }
+        return upsertOnce();
+      });
     } catch (error) {
       throw this.uniqueViolation(error) ?? error;
     }
-    // An insert reports the new document's `_id` (the driver's `upsertedId`).
-    if (result?.upsertedId != null) return (await this.emitWritten(model, { _id: result.upsertedId }))[0];
-    return found && (await this.emitWritten(model, { [field]: found[field] }))[0];
+    return its && (await this.emitWritten(model, its))[0];
   }
 
   /** Read back the documents `filter` selects and announce each as `saved`, in its stored state. Resolves to their uuids. */
@@ -2473,7 +2479,7 @@ export class MongoBackend
   /**
    * A duplicate-key error (code 11000) as the driver-agnostic `UniqueConstraintError`, with the driver's
    * error as `cause`: the model by the collection named in the message, the fields by the registered index
-   * named there (the identity field's index or `_id_` as `uuid`), else by the error's `keyPattern`.
+   * named there (the identity field's index or `_id_` as `uuid`), else by the error's `keyPattern` (that of a bulk write has none).
    */
   private uniqueViolation(error: unknown, models: readonly string[] = []): UniqueConstraintError | undefined {
     const failed = error as { code?: unknown; message?: unknown; keyPattern?: unknown; writeErrors?: unknown } | null;
@@ -2487,7 +2493,7 @@ export class MongoBackend
     const identity = this.identityFor(model).field;
     const fields = spec
       ? spec.fields.map((field) => field.path)
-      : indexName === "_id_" || keys.includes(identity)
+      : indexName === "_id_" || indexName === `${identity}_1` || keys.includes(identity)
         ? ["uuid"]
         : keys.map((key) => key.replace(/^__ci\./, ""));
     const mapped = new UniqueConstraintError(model, fields);
