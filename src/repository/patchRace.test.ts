@@ -6,9 +6,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { useEngines, onEveryEngine, withD1, withReplicaSet } from "../testing/engines.testutil.js";
 import { RepositoryManager } from "./RepositoryManager.js";
-import { inc, set } from "./patch.js";
-import { bigint, decimal, embedded, integer, relationToOne, text } from "../properties/factories.js";
-import { all, and, concat, eq, field, includesText, isNull, lte, type Expression } from "../expressions/index.js";
+import { inc, push, set } from "./patch.js";
+import { array, bigint, decimal, embedded, integer, relationToOne, text } from "../properties/factories.js";
+import { all, and, concat, eq, field, gte, includesText, isNull, lte, type Expression } from "../expressions/index.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { UniqueConstraintError } from "../backends/util/unique.js";
 import { BackendAdapter } from "../transport/BackendAdapter.js";
@@ -243,6 +243,25 @@ describe("a write between a patch's read and its write", () => {
     told.push((await jobs.getMany(["a", "b"])).map(({ hits, title }) => [hits ?? null, title]));
     expect(told).toEqual([5, null, null, true, [[5, "old"], [null, "again"]]]);
     return told;
+  }, undefined, noRaces);
+
+  onEveryEngine(engines, "of more fields, and with a guard over more, than a statement takes values on D1", async (backend) => {
+    const [counted, guarded] = [40, 45];
+    const names = Array.from({ length: counted + guarded }, (_, i) => `f${i}`);
+    const orm = new RepositoryManager({ backend });
+    const wide = orm.define({ name: "prc_wide", properties: { ...Object.fromEntries(names.map((name) => [name, integer()])), tags: array<string>() } });
+    await wide.create({ uuid: "a", ...Object.fromEntries(names.map((name) => [name, 0])), tags: [] } as never);
+    const spec = { ...Object.fromEntries(names.slice(0, counted).map((name) => [name, inc(1)])), tags: push("x") } as never;
+    const where = and(...names.slice(counted).map((name) => gte(name, 0)));
+    const patches = () => Array.from({ length: 5 }, () => wide.patch("a", spec, { where }));
+    const last = `f${counted + guarded - 1}`;
+    const all5 = (await Promise.all(patches())).filter((one) => one !== null).length;
+    // Again, and somebody who ends it: what is counted is what each has been told.
+    const more = (await Promise.all([...patches(), wide.patch("a", { [last]: -1 } as never)])).slice(0, 5).filter((one) => one !== null).length;
+    const row = (await wide.get("a")) as unknown as Record<string, unknown>;
+    expect([all5, row.f0, row[`f${counted - 1}`], (row.tags as string[]).length, row[last]]).toEqual([5, 5 + more, 5 + more, 5 + more, -1]);
+    expect(await wide.patch("a", spec, { where })).toBe(null);
+    return true;
   }, undefined, noRaces);
 
   it("writes nothing when one of the records would hold a value its field refuses", async () => {

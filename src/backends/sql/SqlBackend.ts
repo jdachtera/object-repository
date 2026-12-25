@@ -2637,14 +2637,19 @@ export class SqlBackend
         const held = columns.map((column, i) => ({ column, i, value: stored[column] ?? null }))
           .filter(({ column, i, value }) => heldBy.has(column) && !changed.includes(i) && (!Number.isInteger(value) || Number.isSafeInteger(value)));
         const asRead = [...changed.map((i) => ({ column: columns[i]!, value: old[i] })), ...held];
-        const sql =
+        const update =
           `UPDATE ${this.dialect.ref(model)} SET ${changed.map((i) => `${this.dialect.column(columns[i]!)} = ?`).join(", ")} ` +
-          `WHERE ${this.dialect.column("uuid")} = ? AND ${asRead.map(({ column }) => `${this.dialect.column(column)} IS ?`).join(" AND ")} RETURNING *`;
+          `WHERE ${this.dialect.column("uuid")} = ?`;
+        const params = [...changed.map((i) => next[i]), uuid];
         let rows: Record<string, unknown>[];
         try {
-          rows = await this.exec.run(
-            ...statement(this.dialect, sql, [...changed.map((i) => next[i]), uuid, ...asRead.map(({ value }) => value)] as JsonValue[])
-          );
+          if (params.length + asRead.length <= this.maxParams) {
+            const sql = `${update} AND ${asRead.map(({ column }) => `${this.dialect.column(column)} IS ?`).join(" AND ")} RETURNING *`;
+            rows = await this.exec.run(...statement(this.dialect, sql, [...params, ...asRead.map(({ value }) => value)] as JsonValue[]));
+          } else {
+            const row = Object.fromEntries([["uuid", uuid], ...asRead.map(({ column }) => [column, stored[column] ?? null])]);
+            rows = await this.updateAsRead(model, row, ...statement(this.dialect, `${update} RETURNING *`, params as JsonValue[]));
+          }
         } catch (error) {
           throw this.uniqueViolation(error) ?? error;
         }
@@ -2657,6 +2662,25 @@ export class SqlBackend
       }
     }
     return written;
+  }
+
+  /**
+   * Run `sql`, which updates the record of `row`, where that still is as it was read: for more fields than one statement binds. Each is told from
+   * what it was by a statement of its own then, in one batch with the update (`holdAsRead`). Returns the rows it answers, none where it isn't.
+   */
+  private async updateAsRead(model: string, row: Record<string, unknown>, sql: string, params: unknown[]): Promise<Record<string, unknown>[]> {
+    try {
+      const updating = await this.exec.transaction!(async (exec) => {
+        this.holdAsRead(exec, model, [row]);
+        const answered = exec.queue!(sql, params);
+        answered.catch(() => {}); // a failed batch fails the transaction itself
+        return { answered };
+      });
+      return await updating.answered;
+    } catch (error) {
+      if (/malformed JSON/i.test(String(error))) return [];
+      throw error;
+    }
   }
 
   /** Rows per multi-row statement that binds `perRow` parameters a row, within `maxParams`. */
