@@ -43,7 +43,9 @@ describe("random programs of transactions inside transactions", () => {
         });
       }
       if (process.env.NESTED_HISTORIES_SEEDS) console.log(`${name}: ${seed - FROM} programs, from seed ${FROM}`);
-      for (const [kind, seeds] of [...failures].sort(([, a], [, b]) => b.length - a.length)) console.log(`${seeds.length} x ${kind}: ${seeds.slice(0, 5).join(" ")}`);
+      for (const [kind, seeds] of [...failures].sort(([, a], [, b]) => b.length - a.length)) {
+        console.log(`${seeds.length} x ${kind}: ${seeds.slice(0, 5).join(" ")}`);
+      }
     } finally {
       (backend as Partial<{ close(): void }>).close?.();
     }

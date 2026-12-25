@@ -77,7 +77,8 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
   /** Whose identity map what `via` hands out now is in: that of the transaction it is used in, whosever it is itself. */
   const homeOf = (via: Via): object | undefined => (via.items === items && !isBatching ? items : (world.layers.at(-1) ?? via.items));
   const hold = (item: Item | null | undefined, uuid: string, via: Via, made?: Row) => {
-    if (item && !world.held.has(item) && via.items !== other.items) world.held.set(item, { item, uuid, home: homeOf(via), edits: {}, saved: [], made });
+    if (!item || world.held.has(item) || via.items === other.items) return;
+    world.held.set(item, { item, uuid, home: homeOf(via), edits: {}, saved: [], made });
   };
   /** Change one or two fields of an instance, as an application does. */
   const edit = (held: Held<Item>) => {
@@ -97,10 +98,11 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
   const read = async (via: Via, depth: number, isOutside: boolean, uuid = pick(UUIDS)): Promise<Item | null> => {
     const isInside = !isOutside && !(via.items === items && !isBatching);
     if (isInside) touched.add(uuid);
-    if (depth) say(depth, `(get ${uuid} through ${via.name}${isOutside ? ", outside" : ""})`);
+    const what = `get ${uuid} through ${via.name}${isOutside ? ", outside" : ""}`;
+    if (depth) say(depth, `(${what})`);
     const item = await via.items.get(uuid);
     const row = seen(via, uuid, isOutside);
-    note(fieldsOf(item), row && item ? world.shown(item, row, !isInside) : row && fieldsOf(row), `get ${uuid} through ${via.name}${isOutside ? ", outside" : ""}`);
+    note(fieldsOf(item), row && item ? world.shown(item, row, !isInside) : row && fieldsOf(row), what);
     return item;
   };
   const list = async (via: Via, isOutside: boolean): Promise<void> => {
@@ -111,7 +113,9 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
     // (One that is written at the end finds the records as they are stored, and shows them as it has left them.)
     const expected = UUIDS.filter((uuid) => seen(via, uuid, isOutside) && (!isBatching || world.live(uuid, world.committed)));
     note(found.map(({ uuid }) => uuid).sort(), expected, `list() through ${via.name}${isOutside ? ", outside" : ""}`);
-    for (const item of found) note(fieldsOf(item), world.shown(item, seen(via, item.uuid, isOutside)!, !isInside), `${item.uuid} in a list() through ${via.name}`);
+    for (const item of found) {
+      note(fieldsOf(item), world.shown(item, seen(via, item.uuid, isOutside)!, !isInside), `${item.uuid} in a list() through ${via.name}`);
+    }
   };
 
   /** Each makes a write, and the model the same: what is told is compared with what it says. */
@@ -193,7 +197,7 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
     world.save(held);
   };
 
-  /** Whether a record that the transaction has patched is gone: it goes on by what it has read of it, will be refused, and is over with that. */
+  /** Whether a record that the transaction has patched is gone: it goes on by what it has read of it, and will be refused. So it ends then. */
   let isDoomed = false;
   /** Somebody else, who isn't in the transaction: another manager, or this one. */
   const stranger = async (depth: number): Promise<void> => {

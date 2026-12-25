@@ -84,7 +84,7 @@ class Searches {
   }
 }
 
-/** What runs statements in the transaction that is open on the connection. `shared`: how one inside it is run, where that isn't its alone. */
+/** What runs statements in the transaction that is open on the connection. `shared`: how one inside it is, where others share that. */
 const inTransaction = (query: Query, searches: Searches, shared?: Pick<SqlExecutor, "savepoint" | "isAround">): SqlExecutor => ({
   run: async (sql, params) => (await query(sql, params)).rows,
   runWith: (settings, sql, params) => searches.run(async () => readInTransaction(query, await set(query, settings), sql, params)),

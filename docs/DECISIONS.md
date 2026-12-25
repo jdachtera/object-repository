@@ -30,11 +30,11 @@ the new values of those they have.
 - What still runs of a transaction inside another that has failed is refused what it goes on to write, for it would be stored with the outer
   one. After the outermost has ended it isn't: a timer that was started in a callback may write for as long as the process runs.
 
-A transaction on a store that writes it in one flush at the end (every one but Postgres and MySQL) is refused where what
-its patches and `removeWhere()` went by has changed: `TransactionConflictError`. For each record that is: that it is there, the fields that the
-guard or filter names, those that `inc`, `push` or an expression computes from, all of them with `{ returning: true }`, and for
-a `create()`, or an `upsert()` that inserts under a uuid it was given, that there is none. The store compares them in the flush, as nobody else can write
-(`queueCheck`).
+A transaction on a store that writes it in one flush at the end (every one but Postgres and MySQL) is refused where what its
+patches and `removeWhere()` went by has changed: `TransactionConflictError`. For each record that is: that it is there, the
+fields that the guard or filter names, those that `inc`, `push` or an expression computes from, all of them with `{
+returning: true }`, and for a `create()`, or an `upsert()` that inserts under a uuid it was given, that there is none. The
+store compares them in the flush, as nobody else can write (`queueCheck`).
 
 - Reason: a guard that lets too many through, or an increment that is lost, does so without a word. Waiting for a lock instead
   would need one that the store doesn't have.

@@ -21,13 +21,18 @@ import { schemaFingerprint } from "../properties/fingerprint.ts";
 import { date, softDeleteMarker } from "../properties/factories.ts";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.ts";
 import { declareModel } from "../backends/util/declaredModels.ts";
-import { Repository, TIMESTAMP_FIELDS, type RelationResolver, type SoftDeleteConfig, type TimestampFields, type TransactionMode, type TransactionState } from "./Repository.ts";
+import {
+  Repository, TIMESTAMP_FIELDS, type RelationResolver, type SoftDeleteConfig, type TimestampFields, type TransactionMode,
+  type TransactionState
+} from "./Repository.ts";
 import { PendingWrites } from "./pendingWrites.ts";
 import { QueryCache } from "./QueryCache.ts";
 import { Batch } from "./batch.ts";
 import { canSetApart, flushAlone, rejected } from "./storeQueue.ts";
 import { UnitOfWork, type Check } from "./unitOfWork.ts";
-import { beginInside, closedAfter, goesAhead, refuseBeside, refuseEnded, refuseLeft, Turns, txContext, type ActiveTransaction } from "./txContext.ts";
+import {
+  beginInside, closedAfter, goesAhead, refuseBeside, refuseEnded, refuseLeft, Turns, txContext, type ActiveTransaction
+} from "./txContext.ts";
 import { ObjectRepositoryError, REMOVAL_CONDITION, RemoteError, RemovalConditionError, TransactionConflictError } from "../core/errors.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import { foldMistypedFilter } from "./storedForm.ts";
@@ -159,10 +164,11 @@ export interface TransactionOptions {
   /**
    * How often `fn` may be run again (default 0), in a new transaction after a short random pause, when the transaction was lost to
    * a concurrent one: a `TransactionConflictError` at the commit, or a deadlock or serialization failure that Postgres or MySQL
-   * reports, or a `PatchContentionError` there. Any other error is thrown at once. `fn` runs again as a whole, so what it does besides writing to this store, an email
-   * it sends say, is done again too: do that after the transaction. Read the records in it, for the same reason: an instance from
-   * outside that it changes keeps what the lost run has changed on it. The pause is longer each time (10 ms, 20 ms, and so on, on average),
-   * so 5 are enough for some twenty that want one record at once. A number from 0 on; anything else is refused.
+   * reports, or a `PatchContentionError` there. Any other error is thrown at once. `fn` runs again as a whole, so what it does besides
+   * writing to this store, an email it sends say, is done again too: do that after the transaction. Read the records in it, for the
+   * same reason: an instance from outside that it changes keeps what the lost run has changed on it. The pause is longer each time
+   * (10 ms, 20 ms, and so on, on average), so 5 are enough for some twenty that want one record at once. A number from 0 on; anything
+   * else is refused.
    */
   retries?: number;
 }
@@ -234,10 +240,12 @@ function isLostToAnother(error: unknown, depth = 0): boolean {
 }
 
 /** The records of `model` that have been written in the transaction. */
-const writtenIn = ({ unit, written }: ActiveTransaction, model: string): Iterable<string> => (unit ? unit.rows(model).keys() : (written.get(model) ?? []));
+const writtenIn = ({ unit, written }: ActiveTransaction, model: string): Iterable<string> =>
+  unit ? unit.rows(model).keys() : (written.get(model) ?? []);
 
 /** Whether `error` says that nothing is stored: a refusal, or a transaction ended for another one's sake. */
-const isKnown = (error: unknown): boolean => (error instanceof ObjectRepositoryError && !(error instanceof RemoteError)) || isLostToAnother(error);
+const isKnown = (error: unknown): boolean =>
+  (error instanceof ObjectRepositoryError && !(error instanceof RemoteError)) || isLostToAnother(error);
 
 /** The one of two write baselines that is what the record was the last time it was read, or told of. */
 const laterOf = (a: JsonObject | undefined, b: JsonObject | undefined): JsonObject | undefined =>
@@ -257,7 +265,9 @@ export class RepositoryManager {
   private readonly schema: SchemaVersioning | undefined;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private readonly registry = new Map<string, Repository<any>>();
-  private readonly resolve: RelationResolver = Object.assign((model: string) => this.registry.get(model), { all: () => this.registry.values() });
+  private readonly resolve: RelationResolver = Object.assign((model: string) => this.registry.get(model), {
+    all: () => this.registry.values()
+  });
   /** Enough of each model's definition to rebuild it over a tx-scoped backend (interactive transactions). */
   private readonly defs = new Map<
     string,
@@ -470,8 +480,9 @@ export class RepositoryManager {
    * leaves a gap of moments.
    *
    * The instances that `fn` is given are the transaction's own, through whichever repository: what it writes shows on these. Those
-   * that the outer repositories serve take the committed values once it commits (except fields edited and not yet saved here). One of these may
-   * be saved in there as well: what the application has changed on it is stored then. (Who holds that object sees the change before.)
+   * that the outer repositories serve take the committed values once it commits (except fields edited and not yet saved here). One
+   * of these may be saved in there as well: what the application has changed on it is stored then. (Who holds that object sees the
+   * change before.)
    *
    * If `fn` throws, nothing it wrote is stored: the DB transaction rolls back, or the unit of work is
    * dropped. An instance you hold is then what it would be without the transaction, with what you have changed on it: also what was saved
@@ -487,8 +498,8 @@ export class RepositoryManager {
    *
    * Called in the callback of a transaction of the same manager, it is a **part of that one**: it sees what that has written, and what
    * it writes is stored when the outermost commits. If its `fn` throws, only that is taken back, and the outer one may catch the error
-   * and go on (on Postgres and MySQL it is a savepoint). What `fn` has left running then (the others of a `Promise.all()`) may not write any
-   * more while the outermost is open. Several begun at once run one after the other, and the outer one's own
+   * and go on (on Postgres and MySQL it is a savepoint). What `fn` has left running then (the others of a `Promise.all()`) may not
+   * write any more while the outermost is open. Several begun at once run one after the other, and the outer one's own
    * writes wait for them meanwhile: an inner one that waits for such a write in turn never ends. Another manager's is independent, but
    * on a single Postgres or MySQL connection, which has one transaction at a time: there all that is written meanwhile, whoever does,
    * is part of the one that is open.
@@ -654,7 +665,8 @@ export class RepositoryManager {
   /** Run `fn` with a unit of work, which holds what it writes: in front of the one of `outer`, inside that. */
   private async inUnit<T>(fn: (tx: TransactionScope) => Promise<T>, outer?: ActiveTransaction): Promise<T> {
     const unit = new UnitOfWork(this.backend, outer?.unit, (model, uuid) => active.repositories.get(model)?.follow(uuid));
-    const active = this.begin({ mode: "batching", backend: unit.view, pending: new PendingWrites(), store: this.pending.store, unit }, outer);
+    const pending = new PendingWrites();
+    const active = this.begin({ mode: "batching", backend: unit.view, pending, store: this.pending.store, unit }, outer);
     let done: (() => void) | undefined;
     let result: T;
     try {
@@ -688,22 +700,25 @@ export class RepositoryManager {
   private readonly sent = new WeakSet<object>();
 
   /** A transaction that begins, inside `outer` where that is given: with repositories of its own, made as they are used. */
-  private begin(parts: Pick<ActiveTransaction, "mode" | "backend" | "pending" | "store" | "unit">, outer?: ActiveTransaction): ActiveTransaction {
+  private begin(
+    parts: Pick<ActiveTransaction, "mode" | "backend" | "pending" | "store" | "unit">, outer?: ActiveTransaction
+  ): ActiveTransaction {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const repositories = new Map<string, Repository<any>>();
     const resolve = Object.assign((model: string) => repositories.get(model) ?? make(model), {
       all: () => [...this.defs.keys()].map((model) => resolve(model)!)
     });
     const outside = outer?.resolve ?? this.resolve;
-    const active: ActiveTransaction = { owner: this.txState, ...parts, written: new Map(), turns: new Turns(() => active), repositories, resolve, outside };
+    const turns = new Turns(() => active);
+    const active: ActiveTransaction = { owner: this.txState, ...parts, written: new Map(), turns, repositories, resolve, outside };
     const backend = closedAfter(active.backend, active);
     const make = (model: string) => {
       const def = this.defs.get(model);
       if (!def) return undefined;
       const own = { state: this.txState, pending: active.pending, active };
       const repository = new Repository(
-        model, def.properties, backend, this.ctx, resolve, def.timestamps, def.softDelete, this.generateId, own, this.windows, this.readThrough,
-        searchIndexes(def.properties, def.indexes)
+        model, def.properties, backend, this.ctx, resolve, def.timestamps, def.softDelete, this.generateId, own, this.windows,
+        this.readThrough, searchIndexes(def.properties, def.indexes)
       );
       repositories.set(model, repository);
       if (active.closed) repository.dispose();
@@ -760,17 +775,20 @@ export class RepositoryManager {
   }
 
   /**
-   * `active` is taken back. `done` puts back what was expected of its commit, if it came to that; `isPerhapsStored`: that has failed, and what
-   * it stored isn't known.
+   * `active` is taken back. `done` puts back what was expected of its commit, if it came to that; `isPerhapsStored`: that has failed,
+   * and what it stored isn't known.
    */
-  private async giveBack(active: ActiveTransaction, outer: ActiveTransaction | undefined, done: (() => void) | undefined, isPerhapsStored: boolean): Promise<void> {
+  private async giveBack(
+    active: ActiveTransaction, outer: ActiveTransaction | undefined, done: (() => void) | undefined, isPerhapsStored: boolean
+  ): Promise<void> {
     active.failed = true;
     done?.();
     const backend = outer?.backend ?? this.backend;
     for (const [model, repository] of active.repositories) {
       if (isPerhapsStored) repository.rememberSaves(active.outside(model)!);
-      const read = (uuids: string[]) => backend.query({ model, where: { type: "in", property: "uuid", values: uuids }, order: [], paging: { start: 0 } }, this.ctx);
-      await repository.giveBack(read);
+      await repository.giveBack((values) => {
+        return backend.query({ model, where: { type: "in", property: "uuid", values }, order: [], paging: { start: 0 } }, this.ctx);
+      });
       // (What the outer one has read beside it on its connection may have been of this one.)
       if (outer && !outer.unit) await outer.repositories.get(model)?.refresh(active.written.get(model) ?? []).catch(() => {});
     }

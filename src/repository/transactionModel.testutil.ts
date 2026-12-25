@@ -111,7 +111,9 @@ export class World<Item extends object> {
   private store(change: Change, isStrangers = false): void {
     apply(this.committed, change);
     // One that was made under this uuid isn't remembered any more by who made it, unless it is what is stored.
-    for (const held of this.held.values()) if (held.uuid === change.uuid && (held.made || (isStrangers && held.storedIn))) held.home = undefined;
+    for (const held of this.held.values()) {
+      if (held.uuid === change.uuid && (held.made || (isStrangers && held.storedIn))) held.home = undefined;
+    }
   }
 
   /** The record is removed: the instances of it are nobody's. */
@@ -127,7 +129,10 @@ export class World<Item extends object> {
    * `change` the record `uuid` where it `matches`: a patch, which goes by the fields `by` of it (by all of them, for `everything`). Returns
    * it before and after.
    */
-  patch(uuid: string, by: ReadonlyArray<keyof Row>, change: (row: Row) => Partial<Row>, matches: (row: Row) => boolean = () => true, everything = false) {
+  patch(
+    uuid: string, by: ReadonlyArray<keyof Row>, change: (row: Row) => Partial<Row>, matches: (row: Row) => boolean = () => true,
+    everything = false
+  ): { before: Row; after: Row } | null {
     const before = this.asPatched(uuid);
     if (!before || !matches(before)) return null;
     this.rely(uuid, everything ? [...FIELDS, "gone"] : by);
@@ -244,7 +249,8 @@ export class World<Item extends object> {
       const saved = held.saved.filter((one) => one.layer === layer).map(({ edits }) => edits);
       held.saved = held.saved.filter((one) => one.layer !== layer);
       const edits = Object.assign({}, ...saved, held.edits) as Held<Item>["edits"];
-      if (held.storedIn === layer) Object.assign(held, { storedIn: undefined, made: { n: edits.n!, m: edits.m!, j: edits.j!, gone: false }, edits: {} });
+      const made = { n: edits.n!, m: edits.m!, j: edits.j!, gone: false };
+      if (held.storedIn === layer) Object.assign(held, { storedIn: undefined, made, edits: {} });
       else held.edits = edits;
     }
   }

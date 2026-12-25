@@ -5,7 +5,7 @@ import type { RelationResolver, Repository, TransactionMode, TransactionState } 
 import type { HeldRecord, UnitOfWork } from "./unitOfWork.ts";
 import type { Uuid } from "../core/types.ts";
 
-/** What the application had changed on an instance when it saved it in a transaction: the fields `dirty`, as `record` has them (all, without). */
+/** What the application had changed on an instance when it saved it in a transaction: the fields `dirty` (or all), as `record` has them. */
 export type SavedEdits = HeldRecord;
 
 /**
@@ -123,8 +123,9 @@ export class Turns {
 }
 
 /**
- * Whether the calling code runs in another manager's transaction that is inside `active`, a database's. Where both are on one connection, those
- * asked for in `active` meanwhile wait there for that one, although it is their turn; so it goes ahead of them, or they would wait for each other.
+ * Whether the calling code runs in another manager's transaction that is inside `active`, a database's. Where both are on one connection,
+ * those asked for in `active` meanwhile wait there for that one, although it is their turn; so it goes ahead of them, or they would wait
+ * for each other.
  */
 export function goesAhead(active: ActiveTransaction): boolean {
   const { around } = txContext;
@@ -260,7 +261,7 @@ export function refuseBeside(active: ActiveTransaction | undefined, what: string
 
 /**
  * Refuse to write (`what`) for code that a transaction inside another has left running, once that has failed: it would be a part of the
- * one around it, and stored with that though the inner one was taken back. (Once the outermost has ended there is none it could be a part of.)
+ * one around it, and stored with that though the inner one was taken back. (Once the outermost has ended, it can be part of none.)
  */
 export function refuseLeft(owner: TransactionState, what: string): void {
   let failed: ActiveTransaction | undefined;
@@ -270,8 +271,9 @@ export function refuseLeft(owner: TransactionState, what: string): void {
     else if (!failed) return;
     else {
       throw new Error(
-        `${what} was called after the transaction it is part of had failed, by what its callback had left running: it would be stored with the ` +
-          "transaction around that one. Await there what belongs to it: with Promise.all, the others go on when one fails (Promise.allSettled waits for all)."
+        `${what} was called after the transaction it is part of had failed, by what its callback had left running: it would be stored ` +
+          "with the transaction around that one. Await there what belongs to it: with Promise.all, the others go on when one fails " +
+          "(Promise.allSettled waits for all)."
       );
     }
   }

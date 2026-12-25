@@ -7,7 +7,7 @@
  * `createdAt` is not overwritten, and `upsert(eq("k", v), { set })` is idempotent. Run on every engine.
  */
 import { describe, it, expect, vi } from "vitest";
-import { RepositoryManager } from "./RepositoryManager.js";
+import { RepositoryManager, type TransactionScope } from "./RepositoryManager.js";
 import { text, integer, date, array, nullable, relationToOne } from "../properties/factories.js";
 import { and, eq, gt, inList, isNull } from "../expressions/builders.js";
 import { ValidationError } from "../properties/schema.js";
@@ -240,16 +240,19 @@ describe("a write of some fields of a record that is held with edits not saved y
 describe("what an upsert is given and what it answers", () => {
   onEveryEngine(engines, "a value that is undefined is refused as any other the field doesn't take, and nothing is written", async (backend) => {
     const orm = new RepositoryManager({ backend });
-    const options = orm.define({ name: "ups_options", properties: { value: text(), n: integer({ default: 0 }), nick: nullable(text()), tag: text({ default: "dflt" }) } });
+    const properties = { value: text(), n: integer({ default: 0 }), nick: nullable(text()), tag: text({ default: "dflt" }) };
+    const options = orm.define({ name: "ups_options", properties });
     await orm.ready();
     await options.create({ uuid: "o", value: "one", n: 1, nick: "x", tag: "mine" });
     const refused = async (set: object) => {
-      const plain = options.upsert(eq("uuid", "o"), { set });
-      const inside = () => orm.transaction((tx) => tx.repository<typeof options>("ups_options").upsert(eq("uuid", "o"), { set }));
-      return [await plain.catch((error: unknown) => error instanceof ValidationError), await inside().catch((error: unknown) => error instanceof ValidationError)];
+      const isInvalid = (error: unknown) => error instanceof ValidationError;
+      const plain = await options.upsert(eq("uuid", "o"), { set }).catch(isInvalid);
+      const mine = (tx: TransactionScope) => tx.repository<typeof options>("ups_options");
+      return [plain, await orm.transaction((tx) => mine(tx).upsert(eq("uuid", "o"), { set })).catch(isInvalid)];
     };
     for (const name of ["value", "n", "tag"]) expect(await refused({ n: 2, [name]: undefined }), name).toEqual([true, true]);
-    const [row] = await backend.query({ model: "ups_options", where: eq("uuid", "o").serialize(), order: [], paging: { start: 0 } }, SYSTEM_CONTEXT);
+    const plan = { model: "ups_options", where: eq("uuid", "o").serialize(), order: [], paging: { start: 0 } };
+    const [row] = await backend.query(plan, SYSTEM_CONTEXT);
     expect(row).toEqual({ uuid: "o", value: "one", n: 1, nick: "x", tag: "mine" });
     return row;
   });
@@ -268,14 +271,15 @@ describe("what an upsert is given and what it answers", () => {
       await options.save(all[0]!).persist();
     }
     const rows = (await stored(backend)).map(({ uuid, ...rest }) => (void uuid, rest));
-    expect(rows).toEqual([0, 1, 2, 3, 4, 5].map((round) => ({ key: `key of ${round}`, value: `value of ${round}`, n: 5, tag: `tag of ${round}` })));
+    const expected = (round: number) => ({ key: `key of ${round}`, value: `value of ${round}`, n: 5, tag: `tag of ${round}` });
+    expect(rows).toEqual([0, 1, 2, 3, 4, 5].map(expected));
     return rows;
   });
 
-  onEveryEngine(engines, "of several at once that claim any record that matches each is answered its own, and so is who hears of it", async (backend) => {
+  onEveryEngine(engines, "of several at once that claim any record that matches each is answered its own", async (backend) => {
     const { options } = await boot(backend);
     const told: string[] = [];
-    backend.changes((event) => void (event.record && event.record.tag !== "free" && told.push(`${event.uuid} ${String(event.record.tag)}`)), SYSTEM_CONTEXT);
+    backend.changes(({ uuid, record }) => void (record && record.tag !== "free" && told.push(`${uuid} ${String(record.tag)}`)), SYSTEM_CONTEXT);
     for (let round = 0; round < 5; round++) {
       await Promise.all(["x", "y", "z"].map((name) => options.create({ uuid: `${name}${round}`, key: `${name}${round}`, tag: "free" })));
       const claimed = await Promise.all([1, 2, 3].map((me) => options.upsert(eq("tag", "free"), { set: { tag: `taken by ${me}` } })));

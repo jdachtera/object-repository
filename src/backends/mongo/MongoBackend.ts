@@ -129,7 +129,7 @@ export interface MongoCollection {
   bulkWrite(operations: readonly object[], options?: MongoWriteOptions): Promise<unknown>;
   updateOne(filter: MongoFilter, update: object, options?: { upsert?: boolean }): Promise<unknown>;
   updateMany(filter: MongoFilter, update: object): Promise<unknown>;
-  /** Tells an `upsert` which document it has written; the real driver's `Collection` has it. Without it, that is the one found just before. */
+  /** Tells an `upsert` which document it has written; the real driver's `Collection` has it. Without it, that is the one found before. */
   findOneAndUpdate?(filter: MongoFilter, update: object, options: object): Promise<unknown>;
   /** Needed only by a migration's `dropIndex`; the real driver's `Collection` has it. */
   dropIndex?(name: string): Promise<unknown>;
@@ -2042,13 +2042,15 @@ export class MongoBackend
     const seeds = filterPaths(filter).some((path) => !insertWrites.some((key) => overlaps(key, path)));
     const sent = seeds ? { $or: [filter, { _id: { $type: "minKey" } }] } : filter;
     const documents = found ? this.named(model, [this.identityFor(model).decode(found[field])]) : [];
-    /** Resolves to what names the document it has written: `set` may change the very fields `where` matches, which others may match, too. */
+    /** Resolves to what names the document it has written: `set` may change the fields that `where` matches, and others may match, too. */
     const upsertOnce = () =>
       this.turns.atomic(documents, async (): Promise<MongoFilter | undefined> => {
         if (collection.findOneAndUpdate) {
-          const answer = await collection.findOneAndUpdate(sent, update, { upsert: true, returnDocument: "after", projection: { [field]: 1 } });
-          const doc = answer && ("lastErrorObject" in (answer as object) ? (answer as { value?: unknown }).value : answer); // (a driver before 6)
-          return doc ? { [field]: (doc as Record<string, unknown>)[field] } : undefined;
+          const options = { upsert: true, returnDocument: "after", projection: { [field]: 1 } };
+          const answer = (await collection.findOneAndUpdate(sent, update, options)) as Record<string, unknown> | null;
+          // (A driver before 6 answers with more than the document.)
+          const doc = (answer && "lastErrorObject" in answer ? answer.value : answer) as Record<string, unknown> | null;
+          return doc ? { [field]: doc[field] } : undefined;
         }
         const { upsertedId } = ((await collection.updateOne(sent, update, { upsert: true })) ?? {}) as { upsertedId?: unknown };
         return upsertedId != null ? { _id: upsertedId } : found && { [field]: found[field] };

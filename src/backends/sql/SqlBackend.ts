@@ -134,7 +134,7 @@ export interface SqlExecutor {
    * throws. `name`: for its savepoint, which no other one around it has. Without it, the backend sets the savepoint with `run`.
    */
   savepoint?<T>(fn: (tx: SqlExecutor) => Promise<T>, name: string): Promise<T>;
-  /** On that executor, where others share its connection: `savepoint` for the statements of one write, which nobody else's savepoint comes between. */
+  /** On that executor, where others share its connection: `savepoint` for one write's statements, with no other set or released meanwhile. */
   inOneGo?<T>(write: () => Promise<T>, name: string): Promise<T>;
   /**
    * On that executor too, where others share its connection: whether the calling code runs in a transaction inside its own. The connection

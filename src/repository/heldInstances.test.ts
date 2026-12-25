@@ -21,7 +21,13 @@ withReplicaSet(engines);
 const every: Engine[] = [
   { name: "reference", open: async () => engines.reference() },
   ...engines.list.filter(({ name }) => name !== "Postgres (pg-mem)"), // (it keeps the rows of a ROLLBACK)
-  { name: "hooks over Postgres", open: async () => engines.list.find(({ name }) => name === "Postgres")!.open().then((store) => store && new HooksBackend(store, { beforeSave() {} })) }
+  {
+    name: "hooks over Postgres",
+    open: async () => {
+      const store = await engines.list.find(({ name }) => name === "Postgres")!.open();
+      return store && new HooksBackend(store, { beforeSave() {} });
+    }
+  }
 ];
 /** The stores that a transaction's writes wait for its end on: others can write a record that it has written. */
 const batching = every.filter(({ name }) => name !== "Postgres" && name !== "MySQL");
@@ -252,7 +258,8 @@ describe("after a transaction that is stored", () => {
         await way(tx, (its) => its.patch("b", { note: `way ${i}` }));
       });
       const b = (await items.get("b"))!;
-      expect([b === held, row(b.n!, b.m!, b.note), await stored()]).toEqual([true, row(i + 1, 7 * i + 7, `way ${i}`), row(i + 1, 7 * i + 7, `way ${i}`)]);
+      const now = row(i + 1, 7 * i + 7, `way ${i}`);
+      expect([b === held, row(b.n!, b.m!, b.note), await stored()]).toEqual([true, now, now]);
     }
   }, batching);
 
@@ -417,7 +424,8 @@ describe("the relations of an instance that is saved in a transaction", () => {
     });
     expect(await stored()).toEqual(["theirs", ["z", "y"], "x", "changed"]);
     const after = (await posts.get("p"))!;
-    expect([after.tags!.map(({ uuid }) => uuid), after.tags![0] === (await tags.get("z")), after.info!.label]).toEqual([["z", "y"], true, "changed"]);
+    expect([after.tags!.map(({ uuid }) => uuid), after.info!.label]).toEqual([["z", "y"], "changed"]);
+    expect(after.tags![0]).toBe(await tags.get("z"));
     after.tags = [x] as never;
     await posts.save(after).persist();
     expect(await stored()).toEqual(["theirs", ["x"], "x", "changed"]);

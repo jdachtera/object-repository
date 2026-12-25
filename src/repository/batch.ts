@@ -16,7 +16,7 @@ export interface QueuedWrite {
   instance?: object;
   /** Of several saves as one (`together`): each of them. */
   saves?: QueuedWrite[];
-  /** The instance that the application saved, and what it had changed on it, where the write was made of another one (`Repository.welcome`). */
+  /** The instance that the application saved, and what it had changed on it, where the write is made of another (`Repository.welcome`). */
   guest?: { instance: object; edits: Pick<QueuedWrite, "record" | "dirty"> };
   /** Of one made in a transaction: takes back what that has noted of it, where it isn't stored and the transaction goes on. */
   undo?: () => void;

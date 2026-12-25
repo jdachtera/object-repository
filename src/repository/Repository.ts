@@ -328,13 +328,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   private readonly saves = new Map<Record_, SavedEdits>();
   private readonly own = new Map<Record_, SavedEdits>();
-  /** Of those that have been made and were saved whole: the ones whose record has been removed since. They aren't its instances any more. */
+  /** Of those that were made and saved whole: the ones whose record has been removed since. They aren't its instances any more. */
   private readonly outlived = new Set<object>();
   /** Of such a one, once it is done: the instances made with the repository around it that it has stored. */
   private readonly taken = new Set<object>();
   /** Of such a one: the instances that the manager's repository has handed out. They go on to be the records' there (`handOver`). */
   private readonly handed = new Set<object>();
-  /** The repositories of transactions that are being stored, or are about to be done inside this one's: they hand their instances over to this. */
+  /** The repositories of transactions that are being stored, or are about to be done inside this one's: their instances go over to this. */
   private readonly arriving = new Set<Repository<P>>();
   private readonly softDelete: SoftDeleteConfig | null;
   /** Names of computed/virtual fields — never stored, so filtering/sorting by one is rejected early. */
@@ -1566,7 +1566,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       return (await this.rewriteRows(backend, where, ops, (queue) => this.flushOwn(queue, { ahead: false }), { seen, only })).length;
     }
     if (isMultiPatching(backend) && written.every(stored)) {
-      if (this.active || !isTransactional(backend) || !backend.capabilities.transactions) return this.patchAsRead(backend, where, ops, seen);
+      const isAlone = !this.active && isTransactional(backend) && backend.capabilities.transactions;
+      if (!isAlone) return this.patchAsRead(backend, where, ops, seen);
       // A backend, or a layer, from before 3.0.0 with transactions: together there too, by the store itself where it is reached.
       const snapshot = { stale: false };
       const together = backend.transaction(async (tx) => {
@@ -3939,7 +3940,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (this.mirrors.size > 0) this.syncMirrors(instance);
     this.enforceScalars(instance, only);
     /** What the application itself has changed, of the fields `dirty`: not a time that is stamped, or a default that is filled in. */
-    const edited = (dirty?: readonly string[]) => (how.only || isMade ? [] : dirty?.filter((name) => name !== inverse && instance[name] === before[name]));
+    const edited = (dirty?: readonly string[]) => {
+      return how.only || isMade ? [] : dirty?.filter((name) => name !== inverse && instance[name] === before[name]);
+    };
     const known = this.cache.getInstance(uuid);
     if (known !== instance) undo.push(() => (known ? this.cache.setInstance(uuid, known) : this.cache.deleteInstance(uuid)));
     this.made.delete(uuid);
@@ -3967,7 +3970,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * then there is nothing to store, and writing what was read would undo what others have written since, or
    * bring back a record they removed. Without a baseline (never loaded nor persisted here) it is written whole.
    */
-  private write(instance: Record_, record: JsonObject, { insert, only, guest }: HowSaved, edited: (dirty?: readonly string[]) => string[] | undefined): void {
+  private write(
+    instance: Record_, record: JsonObject, { insert, only, guest }: HowSaved, edited: (dirty?: readonly string[]) => string[] | undefined
+  ): void {
     const { backend, pending, active } = this;
     const uuid = instance.uuid as Uuid;
     const baseline = this.cache.getBaseline(uuid);
@@ -3977,7 +3982,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const changed = insert ? undefined : (dirty ?? undefined);
     const queued: QueuedWrite = { record: copyStored(record), dirty: changed, insert, baseline, instance, guest };
     if (guest) this.outlived.delete(guest.instance);
-    if (active) queued.undo = guest ? noteEdits(this.saves, guest.instance, guest.edits) : noteEdits(this.own, instance, { record: queued.record, dirty: edited(changed) });
+    if (active && guest) queued.undo = noteEdits(this.saves, guest.instance, guest.edits);
+    else if (active) queued.undo = noteEdits(this.own, instance, { record: queued.record, dirty: edited(changed) });
     pending.store.by(pending, () => backend.save(this.modelName, record, this.ctx, changed, insert));
     for (const name of changed ?? Object.keys(record)) this.adopted.get(instance)?.delete(name); // it is the application's again
     // (Only now: one that a layer refuses isn't queued.) Its instance is dropped from the identity map again if its flush fails. (What a
@@ -4008,7 +4014,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return active.resolve(this.modelName) as Repository<P> | undefined;
   }
 
-  /** Pass on what the transaction's repository `there` answers: if this is the manager's, the instances go on to be the records' here (`handOver`). */
+  /** Pass on what the transaction's repository `there` answers. If this is the manager's, those instances go on to be here (`handOver`). */
   private handOut<Found extends object | null | ReadonlyArray<object>>(there: Repository<P>, found: Found): Found {
     if (!this.active && found) for (const instance of Array.isArray(found) ? found : [found]) there.handed.add(instance as object);
     return found;
@@ -4072,12 +4078,14 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const record = this.serialize(guest, undefined, base);
     const names = Object.keys(this.properties).filter((name) => (this.properties[name] as AnyProperty).kind !== "computed");
     // (What is on its way to the store from outside, and has been changed back since, is to be stored so.)
-    const late = home && !this.saves.has(guest) ? home.pending.outstanding(home.holder, uuid, home.cache.getBaseline(uuid) ?? {}, guest) : [];
+    const isWaiting = home && !this.saves.has(guest);
+    const late = isWaiting ? home.pending.outstanding(home.holder, uuid, home.cache.getBaseline(uuid) ?? {}, guest) : [];
     const isAs = (name: string, other: JsonObject) => {
       const empty: JsonValue = (this.properties[name] as AnyProperty).kind === "relationToMany" ? [] : null;
       return this.sameStored(name, this.storedValue(other, name) ?? empty, this.storedValue(record, name) ?? empty);
     };
-    const changed = names.filter((name) => !base || !isAs(name, base) || !late.every((write) => !writes(write, name) || isAs(name, write.record)));
+    const isLate = (name: string) => late.some((write) => writes(write, name) && !isAs(name, write.record));
+    const changed = names.filter((name) => !base || !isAs(name, base) || isLate(name));
     if (!this.active && base && !cache.getInstance(uuid)) {
       // It is the record's instance from now on, as if it had been read here.
       const known = cache.getBaseline(uuid);
@@ -4102,12 +4110,14 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const value = record[name] ?? null;
       if (property.kind === "relationToOne" || property.kind === "relationToMany") {
         // (An embedded record is part of the instance that has it: a copy.)
-        const related = (property.storage === "embed" ? this.relationOf(name, property, value) : undefined) ?? (guest[name] as Record_ | Record_[] | null);
+        const copy = property.storage === "embed" ? this.relationOf(name, property, value) : undefined;
+        const related = copy ?? (guest[name] as Record_ | Record_[] | null);
         this.relate(own, name, Array.isArray(related) ? [...related] : related);
       } else if (property.kind === "scalar" && value !== null) this.take(own, name, property, value);
       else putField(own, name, guest);
     }
-    const edits: SavedEdits = { record, dirty: base && changed.flatMap((name) => [name, ...(this.mirrors.has(name) ? [this.mirrors.get(name)!] : [])]) };
+    const withMirror = (name: string) => (this.mirrors.has(name) ? [name, this.mirrors.get(name)!] : [name]);
+    const edits: SavedEdits = { record, dirty: base && changed.flatMap(withMirror) };
     return { own, only: base && new Set(changed), guest: { instance: guest, edits } };
   }
 
@@ -4127,7 +4137,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (property.kind !== "relationToOne" && property.kind !== "relationToMany") continue;
       const stored = record?.[name] ?? null;
       const related = this.relationOf(name, property, stored) ?? (guest[name] as Record_ | Record_[] | null);
-      this.relate(own, name, (Array.isArray(related) ? [...related] : related) ?? (property.kind === "relationToMany" ? [] : null), record && stored);
+      const none = property.kind === "relationToMany" ? [] : null;
+      this.relate(own, name, (Array.isArray(related) ? [...related] : related) ?? none, record && stored);
     }
     this.applyComputed(own);
     this.noteRecord(own);
@@ -4180,7 +4191,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     this.cache.deleteInstance(uuid);
   }
 
-  /** `evict` for one that has been removed softly. (It may be restored in the same transaction: with another instance, as outside of one.) */
+  /** `evict` for one that has been removed softly. (Restored in the same transaction, it has another instance, as outside of one.) */
   private evictSoftly(uuid: Uuid): void {
     this.evict(uuid);
     if (this.active && !this.removed.has(uuid)) this.removed.set(uuid, false);
@@ -4284,7 +4295,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     for (const [instance, uuid] of this.evicted) outer.evicted.set(instance, uuid);
     for (const guest of this.outlived) outer.outlived.add(guest);
     for (const instance of this.handed) outer.handed.add(instance);
-    for (const [uuid, stored] of this.stored) if (!outer.stored.has(uuid) || outer.stored.get(uuid) === null) outer.stored.set(uuid, stored);
+    for (const [uuid, stored] of this.stored) {
+      if (!outer.stored.has(uuid) || outer.stored.get(uuid) === null) outer.stored.set(uuid, stored);
+    }
     for (const [uuid, isGone] of this.removed) outer.removed.set(uuid, isGone);
   }
 
@@ -4333,8 +4346,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /**
    * The transaction that this is a repository of is taken back: its instances, which the application may hold, show their records as they
-   * were without it, and what the application itself has changed on them, which isn't saved then. `read` asks for records as they are stored
-   * outside of it, for those that aren't known.
+   * were without it, and what the application itself has changed on them, which isn't saved then. `read` asks for records as they are
+   * stored outside of it, for those that aren't known.
    */
   async giveBack(read: (uuids: Uuid[]) => Promise<JsonObject[]>): Promise<void> {
     const { own } = this;
@@ -4357,7 +4370,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const back = isMade(instance) ? saved!.record : saved ? withEdits(stored ?? shown, saved) : (stored ?? shown);
       this.adoptCommitted(instance, shown, back);
       // What the library sets as an instance is saved, and nobody was told of: that wasn't sent to the database any more.
-      if (saved) for (const name of managed) if (!saved.dirty?.includes(name)) this.take(instance, name, this.properties[name] as Extract<AnyProperty, { kind: "scalar" }>, back[name] ?? null);
+      for (const name of saved ? managed : []) {
+        const property = this.properties[name] as Extract<AnyProperty, { kind: "scalar" }>;
+        if (!saved!.dirty?.includes(name)) this.take(instance, name, property, back[name] ?? null);
+      }
       if (isMade(instance)) LOOSE.delete(instance); // saved again, it is stored whole
       else LOOSE.set(instance, isNew ? withFields(shown, {}, saved?.dirty ?? []) : stored!);
       if (isNew) UNMADE.add(instance);
@@ -4380,12 +4396,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     }
   }
 
-  /** The commit of the transaction that this is a repository of has failed, and what it has stored isn't known: see `PendingWrites.failed`. */
+  /** The commit of the transaction that this is a repository of has failed, and what it stored isn't known: see `PendingWrites.failed`. */
   rememberSaves(outer: Repository<P>): void {
     const writes = new Map<Uuid, QueuedWrite>();
     for (const [instance, { record, dirty }] of this.saves) {
       const uuid = instance.uuid as Uuid;
-      if (outer.cache.getInstance(uuid) === instance) writes.set(uuid, { record, dirty, baseline: outer.cache.getBaseline(uuid), instance });
+      if (outer.cache.getInstance(uuid) !== instance) continue;
+      writes.set(uuid, { record, dirty, baseline: outer.cache.getBaseline(uuid), instance });
     }
     if (writes.size) outer.pending.rememberFailed(new Map([[outer.holder, writes]]));
   }
@@ -4685,7 +4702,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const unit = this.active!.unit!;
     const instance = this.buildInstance(data as Record_); // in the identity map once it is queued
     const uuid = instance.uuid as Uuid;
-    const [taken] = await this.rowsInTransaction(unit, { model: this.modelName, where: eq("uuid", uuid).serialize(), order: [], paging: { start: 0, end: 1 } });
+    const plan: QueryPlan = { model: this.modelName, where: eq("uuid", uuid).serialize(), order: [], paging: { start: 0, end: 1 } };
+    const [taken] = await this.rowsInTransaction(unit, plan);
     if (taken) {
       if (onConflict === "ignore") return { inserted: false, instance: instance as InferModel<P> };
       throw new UniqueConstraintError(this.modelName, ["uuid"]);
@@ -4708,7 +4726,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   private changedFields(instance: Record_, baseline: JsonObject, record: JsonObject, only?: ReadonlySet<string>): string[] | null {
     // (Where a transaction holds its writes, the baseline has them already.)
-    const outstanding = this.active?.unit ? [] : this.pending.outstanding(this.holder, instance.uuid as Uuid, baseline, only ? undefined : instance);
+    const uuid = instance.uuid as Uuid;
+    const outstanding = this.active?.unit ? [] : this.pending.outstanding(this.holder, uuid, baseline, only ? undefined : instance);
     const adopted = this.adopted.get(instance);
     const hidden = this.derived.length ? (this.backend as Partial<FieldHiding>).hiddenFields?.(this.modelName, this.ctx) : null;
     const dirty: string[] = [];
