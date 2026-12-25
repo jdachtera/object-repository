@@ -7,8 +7,9 @@ import { describe, expect, it } from "vitest";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import type { SyncTarget } from "../core/SyncTarget.js";
 import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
+import type { SyncTargetAdapterOptions } from "../transport/SyncTargetAdapter.js";
 import type { SyncMerge } from "./BackendSyncTarget.js";
-import { MODES, open, serve, settle, type Mode } from "./replicas.testutil.js";
+import { MODES, breaksOff, interrupted, open, serve, settle, type Mode } from "./replicas.testutil.js";
 
 let databases = 0;
 
@@ -22,8 +23,8 @@ const merge: SyncMerge = ({ uuid, base, ours, theirs }) => ({
 });
 
 /** A device with two tabs and another device, which all have a note. `during`: what happens while a request of the first tab is answered. */
-async function devices(mode: Mode, merging = false) {
-  const { remote } = serve(mode, merging ? { target: { merge } } : {});
+async function devices(mode: Mode, merging = false, adapter: Partial<SyncTargetAdapterOptions> = {}) {
+  const { remote } = serve(mode, { adapter, ...(merging ? { target: { merge } } : {}) });
   const during: { pull?: () => Promise<unknown>; push?: () => Promise<unknown> } = {};
   const meanwhile = async (kind: "pull" | "push") => {
     const happens = during[kind];
@@ -49,7 +50,7 @@ async function devices(mode: Mode, merging = false) {
   const other = open(remote, "A", mode, { local: new IndexedDBBackend({ name }) });
   const b = open(remote, "B", mode);
   await settle([other, b, tab], 1);
-  return { tab, other, b, during };
+  return { tab, other, b, during, remote };
 }
 
 describe.each(MODES)("two tabs over one local store [%s]", (mode) => {
@@ -117,6 +118,44 @@ describe.each(MODES)("two tabs over one local store [%s]", (mode) => {
     await b.sync();
     await settle([other, tab, b]); // the other tab knows of the push from the store alone
     for (const device of [other, tab, b]) expect((await device.rows()).map(({ uuid }) => uuid)).toEqual(["n1"]);
+  });
+
+  it("edits refused in both leave nothing behind, whichever of the two hears of it first", async () => {
+    if (mode === "based") return; // one change per record, and `onConflict` or the server's version
+    for (const since of [false, true]) {
+      const { tab, other, b, during } = await devices(mode, false, { policy: { write: (_model, record) => !String(record.title).startsWith("bad") } });
+      await tab.edit("n1", { title: "bad 1" });
+      await tab.edit("n1", { title: "bad 2" });
+      during.push = async () => {
+        await other.sync(); // has both refused
+        if (since) await other.edit("n1", { title: "good" });
+        during.push = () => Promise.reject(new Error("connection lost"));
+      };
+      await tab.sync().catch((error: Error) => expect(error.message).toBe("connection lost"));
+      expect((await tab.rows())[0]!.title).toBe(since ? "good" : "0");
+      delete during.push;
+      await settle([tab, other, b]);
+      for (const device of [tab, other, b]) expect(await device.rows()).toEqual([{ uuid: "n1", title: since ? "good" : "0", body: "0" }]);
+      expect(await tab.outbox()).toEqual([]);
+    }
+  });
+
+  it("nor does one made in the first, which the other has had refused by the time that has its answer", async () => {
+    if (mode === "based") return;
+    const { tab, other: opened, b, during, remote } = await devices(mode, false, { policy: { write: (_model, record) => !String(record.title).startsWith("bad") } });
+    const { meanwhile, target } = interrupted(remote);
+    const other = open(target, "A", mode, { local: opened.local });
+    await other.sync();
+    await tab.edit("n1", { title: "bad 1" });
+    await tab.edit("n1", { body: "bad with it" });
+    during.push = async () => {
+      await tab.edit("n1", { title: "bad 2" });
+      meanwhile.pushed = () => void (meanwhile.push = breaksOff); // the ones before are still to go
+      await expect(other.sync()).rejects.toThrow("connection lost");
+    };
+    await settle([tab, other, b]);
+    for (const device of [tab, other, b]) expect(await device.rows()).toEqual([{ uuid: "n1", title: "0", body: "0" }]);
+    expect(await tab.outbox()).toEqual([]);
   });
 
   it("an answer that comes after the other tab has synced on undoes nothing of that", async () => {

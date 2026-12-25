@@ -69,6 +69,37 @@ export function open(remote: SyncTarget, nodeId: string, mode: Mode, options: { 
 
 export type Replica = ReturnType<typeof open>;
 
+/**
+ * `remote`, with what happens once, meanwhile: when a pull has its `pulled` answer, before a `push` gets there, and after
+ * one was stored (`pushed`). One that throws is the connection that breaks.
+ */
+export function interrupted(remote: SyncTarget) {
+  const meanwhile: { pulled?: () => unknown; push?: () => unknown; pushed?: () => unknown } = {};
+  const happens = async (at: keyof typeof meanwhile): Promise<void> => {
+    const what = meanwhile[at];
+    delete meanwhile[at];
+    await what?.();
+  };
+  const target: SyncTarget = {
+    pull: async (cursor, c, options) => {
+      const answer = await remote.pull(cursor, c, options);
+      await happens("pulled");
+      return answer;
+    },
+    push: async (changes, c, options) => {
+      await happens("push");
+      const answer = await remote.push(changes, c, options);
+      await happens("pushed");
+      return answer;
+    }
+  };
+  return { meanwhile, target };
+}
+/** As one of those: the connection breaks. */
+export const breaksOff = (): never => {
+  throw new Error("connection lost");
+};
+
 /** Reconcile the replicas in turn, `rounds` times. */
 export async function settle(replicas: readonly Replica[], rounds = 3): Promise<void> {
   for (let round = 0; round < rounds; round++) for (const replica of replicas) await replica.sync();

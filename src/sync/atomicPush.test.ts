@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 import type { SyncTarget } from "../core/SyncTarget.js";
 import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
-import { MODES, open, serve, settle, withClock, type Mode, type Replica } from "./replicas.testutil.js";
+import { MODES, interrupted, open, serve, settle, withClock, type Mode, type Replica } from "./replicas.testutil.js";
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 3));
 /** Save these titles in one persist. */
@@ -57,6 +57,42 @@ describe.each(MODES)("a server that takes a push as a whole or not at all [%s]",
     for (const replica of [a, b]) expect(await titles(replica)).toEqual(before);
     expect(a.heard.sort()).toEqual(["rejected FORBIDDEN n1", "rejected NOT_APPLIED n2", "rejected NOT_APPLIED n3"]);
     expect(await a.outbox()).toEqual([]);
+  });
+
+  it("nor the edits of a record before the refused one, which its device undoes with that", async () => {
+    for (const isInProcess of [false, true]) for (const made of [false, true]) {
+      const { remote } = serve(mode, { ...atomic, adapter: { policy: { write: (_model, record) => record.tag !== "bad" } } });
+      const target: SyncTarget = isInProcess ? { pull: (...args) => remote.pull(...args), push: (...args) => remote.push(...args), atomic: () => true } : remote;
+      const [a, b] = [open(target, "A", mode), open(remote, "B", mode)];
+      await put(made ? a : b, { n1: "0" });
+      await settle(made ? [b] : [b, a], 1);
+      await a.edit("n1", { title: "1" });
+      await a.edit("n1", { tag: "bad" });
+      await settle([a, b]);
+      const before = made ? [] : [{ uuid: "n1", title: "0" }];
+      for (const replica of [a, b]) expect([isInProcess, made, await replica.rows()]).toEqual([isInProcess, made, before]);
+      expect([await a.outbox(), a.heard]).toEqual([[], ["rejected FORBIDDEN n1"]]);
+      // An edit made since is one of its own.
+      if (!made) {
+        await a.edit("n1", { title: "2" });
+        await settle([a, b]);
+        for (const replica of [a, b]) expect(await replica.rows()).toEqual([{ uuid: "n1", title: "2" }]);
+      }
+    }
+  });
+
+  it("nor where they are edited on while the push is under way: that goes with what it was made from", async () => {
+    if (mode === "based") return; // one change per record
+    const { remote } = serve(mode, { ...atomic, adapter: { policy: { write: (_model, record) => record.tag !== "bad" } } });
+    const { meanwhile, target } = interrupted(remote);
+    const [a, b] = [open(target, "A", mode), open(remote, "B", mode)];
+    await put(b, { n1: "0" });
+    await settle([b, a], 1);
+    await a.edit("n1", { title: "1" });
+    await a.edit("n1", { tag: "bad" });
+    meanwhile.push = () => a.edit("n1", { tag: "good" });
+    await settle([a, b]);
+    for (const replica of [a, b]) expect(await replica.rows()).toEqual([{ uuid: "n1", title: "1", tag: "good" }]);
   });
 
   it("takes edits with one stamped ahead of its clock together, once that has another stamp", async () => {

@@ -132,7 +132,7 @@ export function hlcPast(version: string, nodeId: string): string | null {
 
 /**
  * A version just past `version` and before any its device makes after that: for what a server stores in place of that
- * device's change, which an edit made since goes over all the same.
+ * device's change, or the device itself, which an edit made since goes over all the same.
  */
 export const hlcInPlace = (version: string, nodeId: string): string => `${version}~${nodeId}`;
 
@@ -141,3 +141,16 @@ export function hlcMadeAt(timestamp: string): number | null {
   const physical = hlcPhysicalTime(timestamp);
   return physical === null || physical >= CREATED ? physical : (CREATED - 1 - physical) * 100;
 }
+
+/** How long (bytes) a version may be, which a log has in a key together with a record's model and uuid. */
+export const MAX_VERSION = 512;
+/** What a database has no place for in a text, or stores as another: NUL, and half a character. */
+export const NO_TEXT = /\u0000|\p{Cs}/u;
+
+/** Whether a text takes more than `bytes` in UTF-8. */
+export const isLonger = (text: string, bytes: number): boolean =>
+  text.length > bytes || (text.length * 3 > bytes && encoder.encode(text).length > bytes);
+const encoder = new TextEncoder();
+
+/** Whether no server takes a version, whatever time it says. `unfit`: the characters it can't have; without it, as that of a field. */
+export const hlcIsUnfit = (version: string, unfit: RegExp = NO_TEXT): boolean => isLonger(version, MAX_VERSION) || unfit.test(version);
