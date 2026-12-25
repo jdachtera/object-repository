@@ -464,7 +464,6 @@ class QueryCache<T>
   clearBaselines() => void
   deleteBaseline(uuid: string) => void
   static events: number
-  static underWay: number
   static knownSince: (baseline: JsonObject) => number
 class QueryCollection<T>
   new<T>(source: Queryable<T>, expression?: Expression, order?: readonly SortKey[], paging?: Paging, includeDeletedFlag?: boolean) => QueryCollection<T>
@@ -3001,7 +3000,6 @@ class QueryCache<T>
   clearBaselines() => void
   deleteBaseline(uuid: string) => void
   static events: number
-  static underWay: number
   static knownSince: (baseline: JsonObject) => number
 class QueryCollection<T>
   new<T>(source: Queryable<T>, expression?: Expression, order?: readonly SortKey[], paging?: Paging, includeDeletedFlag?: boolean) => QueryCollection<T>

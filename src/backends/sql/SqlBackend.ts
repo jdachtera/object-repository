@@ -355,6 +355,8 @@ export class SqlBackend
   private saveQueue: PersistedChange[] = [];
   private removeQueue: PersistedChange[] = [];
   private readonly listeners = new Set<ChangeListener>();
+  /** The writes on their way (`onItsWay`), each with the records of which others have been told of since it began. */
+  private readonly underWay = new Set<Set<string>>();
   /** The server's answer to `dialect.collation`, once asked — shared with the transaction scopes. */
   private collationAnswer: { dialect?: Promise<SqlDialect> } = {};
   /** The server's pgvector, `null` without it, once asked; `created`: after trying to create it. */
@@ -2171,6 +2173,24 @@ export class SqlBackend
   }
 
   async persist(_ctx: Context): Promise<PersistResult> {
+    return this.onItsWay((told) => this.flush(told));
+  }
+
+  /**
+   * Do `write`, and note the records that other writes are told of meanwhile. D1 may answer in another order than it has made them, so the
+   * event of a write that comes after one of the same record says that it may be the earlier of the two (`sayOf`).
+   */
+  private async onItsWay<T>(write: (told: ReadonlySet<string>) => Promise<T>): Promise<T> {
+    const told = new Set<string>();
+    if (this.exec.batchOnly) this.underWay.add(told);
+    try {
+      return await write(told);
+    } finally {
+      this.underWay.delete(told);
+    }
+  }
+
+  private async flush(told: ReadonlySet<string>): Promise<PersistResult> {
     const { checks, rewrites, saves: queued } = splitQueue(this.saveQueue);
     let removed = this.removeQueue;
     this.saveQueue = [];
@@ -2259,10 +2279,10 @@ export class SqlBackend
     removed = [...rewritten.removed, ...removed];
 
     for (const change of saved) {
-      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
+      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record }, told);
     }
     for (const change of removed) {
-      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
+      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" }, told);
     }
     return { saved, removed };
   }
@@ -2523,7 +2543,7 @@ export class SqlBackend
     await this.ensure(model);
     const plan: QueryPlan = { model, where, order: [], paging: { start: 0 } };
     // No interactive transaction (D1): a read here is outside the write, so never read-then-write.
-    if (this.exec.batchOnly) return this.patchWithoutTransaction(model, plan, ops, ctx);
+    if (this.exec.batchOnly) return this.onItsWay((told) => this.patchWithoutTransaction(model, plan, ops, ctx, told));
     // The candidates come from a superset of `where` without its value expressions: a computed patch's
     // range guard (`Repository.rangeGuard`) would overflow in the database (`1e308 * 10`), where the
     // reference just leaves the row out. The exact filter is tested on the locked rows below.
@@ -2564,7 +2584,9 @@ export class SqlBackend
    * write the columns that change only if each still holds what was read (`… WHERE uuid = ? AND col IS ?`),
    * reading it again when another writer got in between.
    */
-  private async patchWithoutTransaction(model: string, plan: QueryPlan, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
+  private async patchWithoutTransaction(
+    model: string, plan: QueryPlan, ops: Record<string, PatchOp>, ctx: Context, told: ReadonlySet<string>
+  ): Promise<number> {
     let written = (await this.patchInOneStatement(model, plan, ops)) ?? (await this.patchByCompareAndSet(model, plan, ops, ctx));
     // A field that was cleared by its column alone still stands in the overflow, if it was stored before it had one.
     const cleared = Object.entries(ops).filter(([, op]) => op.kind === "unset" || (op.kind === "set" && op.value === null));
@@ -2575,7 +2597,7 @@ export class SqlBackend
       const rewritten = new Map(again.map((record) => [record.uuid, record]));
       written = written.map((record) => rewritten.get(record.uuid) ?? record);
     }
-    for (const record of written) this.emit({ model, uuid: String(record.uuid), kind: "saved", record: asStored(record) });
+    for (const record of written) this.emit({ model, uuid: String(record.uuid), kind: "saved", record: asStored(record) }, told);
     return written.length;
   }
 
@@ -2673,7 +2695,9 @@ export class SqlBackend
    * told from what it was by a statement of its own then, in one batch with the update (`holdAsRead`). Returns the rows it answers, none
    * where it isn't.
    */
-  private async updateAsRead(model: string, row: Record<string, unknown>, sql: string, params: unknown[]): Promise<Record<string, unknown>[]> {
+  private async updateAsRead(
+    model: string, row: Record<string, unknown>, sql: string, params: unknown[]
+  ): Promise<Record<string, unknown>[]> {
     try {
       const updating = await this.exec.transaction!(async (exec) => {
         this.holdAsRead(exec, model, [row]);
@@ -3228,7 +3252,11 @@ export class SqlBackend
     };
   }
 
-  private emit(event: ChangeEvent): void {
+  /** `told`: what others have been told of while this write was on its way. */
+  private emit(event: ChangeEvent, told?: ReadonlySet<string>): void {
+    const key = `${event.model}\0${event.uuid}`;
+    if (event.record && told?.has(key)) sayOf(event.record, { isOverlapped: true });
+    for (const other of this.underWay) if (other !== told) other.add(key);
     for (const listener of this.listeners) listener(event);
     this.held?.push(event);
   }

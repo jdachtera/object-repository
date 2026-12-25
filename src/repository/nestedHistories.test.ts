@@ -5,7 +5,7 @@ import { HooksBackend } from "../backends/decorators/HooksBackend.js";
 import { runHistory } from "./nestedHistories.testutil.js";
 
 const engines = useEngines("nhi_");
-withD1(engines);
+withD1(engines, { isRemote: true });
 withReplicaSet(engines);
 
 /** How many programs on each engine, and from which seed on: more than the default to look for what these don't meet. */

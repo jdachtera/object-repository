@@ -100,6 +100,40 @@ describe("D1Backend (async, batch-based SQLite over a fake D1)", () => {
     expect(await days.patch(a.uuid, { used: inc(1) }, { where: lte("used", 2) })).toBeNull();
   });
 
+  it("a write that is answered after a later one doesn't leave the older record with those who serve it", async () => {
+    let slowly: Promise<void> | undefined;
+    class Slow extends FakeD1 {
+      override prepare(sql: string): ReturnType<FakeD1["prepare"]> {
+        const statement = super.prepare(sql);
+        const all = statement.all.bind(statement);
+        statement.all = async <T,>() => {
+          const [until, answer] = [slowly, await all<T>()];
+          if (sql.startsWith("UPDATE")) (slowly = undefined), await until;
+          return answer;
+        };
+        return statement;
+      }
+    }
+    const backend = new D1Backend(new Slow(new DatabaseSync(":memory:")));
+    const define = () => new RepositoryManager({ backend }).define({ name: "Raced", properties: { n: integer(), m: integer() } });
+    const [here, others] = [define(), define()];
+    await here.create({ uuid: "a", n: 0, m: 0 });
+    const [a, b] = [(await here.get("a"))!, (await others.get("a"))!];
+    for (const n of [1, 2, 3]) {
+      let letGo!: () => void;
+      slowly = new Promise((resolve) => (letGo = resolve));
+      const first = here.patch("a", { m: n });
+      await expect.poll(() => slowly).toBe(undefined);
+      if (n === 1) await others.patch("a", { n });
+      else if (n === 2) await others.save(Object.assign(b, { n })).persist();
+      else await here.save(Object.assign(a, { n })).persist();
+      letGo();
+      await first;
+      for (const its of [here, others]) expect(await its.get("a")).toMatchObject({ n, m: n });
+      expect([a, b]).toEqual([await here.get("a"), await others.get("a")]);
+    }
+  });
+
   it("patch, patchWhere and upsert write a boolean, and announce each row they wrote", async () => {
     const backend = new D1Backend(new FakeD1(new DatabaseSync(":memory:")));
     const events: unknown[] = [];

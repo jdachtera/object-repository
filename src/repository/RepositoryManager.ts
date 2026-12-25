@@ -520,15 +520,12 @@ export class RepositoryManager {
     if (outer) refuseLeft(this.txState, "transaction()");
     if (outer) return this.inside(outer, fn); // (what `retries` run again is the outermost)
     for (let attempt = 1; ; attempt++) {
-      QueryCache.underWay++;
       try {
         return await this.outermost(fn);
       } catch (error) {
         const lost = this.refused.has(error as object) || isLostToAnother(error);
         if (!lost || attempt > retries) throw error;
         await new Promise((resolve) => setTimeout(resolve, Math.random() * Math.min(FIRST_PAUSE * 2 ** attempt, LONGEST_PAUSE)));
-      } finally {
-        QueryCache.underWay--;
       }
     }
   }

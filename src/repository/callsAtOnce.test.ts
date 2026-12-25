@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 import { useEngines, withD1, withReplicaSet, type Engine } from "../testing/engines.testutil.js";
 import { RepositoryManager, type TransactionScope } from "./RepositoryManager.js";
-import { integer, relationToMany, relationToOne, text } from "../properties/factories.js";
+import { integer, relationToMany, relationToOne, text, vector } from "../properties/factories.js";
 import { eq } from "../expressions/index.js";
 import { inc } from "./patch.js";
 import { HooksBackend } from "../backends/decorators/HooksBackend.js";
@@ -176,8 +176,9 @@ describe("making a record", () => {
       expect(made.map(({ inserted }) => inserted).sort()).toEqual([false, true]);
       const removed = await orm.transaction((tx) => Promise.all([1, 2].map(() => mine(tx).removeWhere(eq("uuid", uuid)))));
       expect(removed.sort()).toEqual([0, 1]);
-      const both = await orm.transaction((tx) => Promise.all([{ n: 5 }, { m: 6 }].map((set) => mine(tx).upsert(eq("uuid", uuid), { set }))));
-      expect([both[0] === both[1], both[0]!.n, both[0]!.m]).toEqual([true, 5, 6]);
+      const upsert = (tx: TransactionScope, set: Partial<Item>) => mine(tx).upsert(eq("uuid", uuid), { set });
+      const both = await orm.transaction((tx) => Promise.all([upsert(tx, { n: 5 }), upsert(tx, { m: 6 })]));
+      expect([both[0] === both[1], both[0].n, both[0].m]).toEqual([true, 5, 6]);
       expect(await stored(uuid)).toEqual({ n: 5, m: 6, others: [] });
     }
   });
@@ -204,10 +205,10 @@ describe("a read that takes its time", () => {
   function slow() {
     const backend = new InMemoryBackend();
     const query = backend.query.bind(backend);
-    let waiting: { asked: () => void; until: Promise<void>; model: string } | undefined;
+    let waiting: { asked: () => void; until: Promise<void>; model: string; nth: number } | undefined;
     backend.query = async (plan, ctx) => {
       const rows: JsonObject[] = await query(plan, ctx);
-      if (waiting?.model === plan.model) {
+      if (waiting?.model === plan.model && waiting.nth-- === 0) {
         const { asked, until } = waiting;
         waiting = undefined;
         asked();
@@ -215,11 +216,11 @@ describe("a read that takes its time", () => {
       }
       return rows;
     };
-    /** Hold back the next query of `model`. */
-    const holdBack = (model: string) => {
+    /** Hold back the next query of `model`, or the `nth` after that. */
+    const holdBack = (model: string, nth = 0) => {
       let letGo!: () => void;
       const until = new Promise<void>((resolve) => (letGo = resolve));
-      const asked = new Promise<void>((resolve) => (waiting = { asked: resolve, until, model }));
+      const asked = new Promise<void>((resolve) => (waiting = { asked: resolve, until, model, nth }));
       return { asked, letGo };
     };
     return { backend, holdBack };
@@ -236,6 +237,60 @@ describe("a read that takes its time", () => {
     letGo();
     expect(await reading).toBe(null);
     expect(await items.get("x")).toBe(made);
+  });
+
+  it("in a transaction goes on with what is told of meanwhile", async () => {
+    const { backend, holdBack } = slow();
+    const { orm, items } = define(backend);
+    const { items: others } = define(backend);
+    await others.create({ uuid: "a", n: 1, m: 1 });
+    await orm.transaction(async (tx) => {
+      const { asked, letGo } = holdBack("cao_items");
+      const patching = mine(tx).patch("a", { n: inc(1) });
+      await asked;
+      await others.patch("a", { n: 5, m: 5 });
+      letGo();
+      expect(await patching).toMatchObject({ n: 6, m: 5 });
+      expect(await mine(tx).get("a")).toMatchObject({ n: 6, m: 5 });
+    });
+    expect(await items.get("a")).toMatchObject({ n: 6, m: 5 });
+  });
+
+  it("searching, too, whichever of its queries that is", async () => {
+    const { backend, holdBack } = slow();
+    const texts = (manager: RepositoryManager) => manager.define({
+      name: "cao_texts",
+      properties: { note: text(), n: integer(), at: vector({ dimensions: 2 }) },
+      indexes: [
+        { name: "words", fields: ["note"], text: true, portable: true },
+        { fields: ["at"], vector: { metric: "cosine", portable: "compact" } }
+      ]
+    });
+    const [others, here] = [texts(new RepositoryManager({ backend })), texts(new RepositoryManager({ backend, readThrough: false }))];
+    const searches = [
+      () => here.all().search("word", { fields: ["note"], index: "words" }),
+      () => here.all().nearest("at", [1, 0], { limit: 2 }),
+      () => here.all().nearest("at", [1, 0], { limit: 2, exact: true })
+    ];
+    let n = 0;
+    for (const [i, search] of searches.entries()) {
+      for (let nth = 0; ; nth++) {
+        const [kept, gone] = [`kept ${i} ${nth}`, `gone ${i} ${nth}`];
+        for (const uuid of [kept, gone]) await others.create({ uuid, note: "a word", n: 0, at: [1, 0] });
+        const { asked, letGo } = holdBack("cao_texts", nth);
+        const searching = search();
+        const isAsked = await Promise.race([asked.then(() => true), searching.then(() => false)]);
+        if (isAsked) await others.patch(kept, { n: ++n });
+        else letGo();
+        await others.removeWhere(eq("uuid", gone));
+        letGo();
+        expect((await searching).map(({ record }) => record.uuid)).toContain(kept);
+        expect([(await here.get(kept))!.n, await here.get(gone)]).toEqual([isAsked ? n : 0, null]);
+        await others.removeWhere(eq("uuid", kept));
+        if (!isAsked) break;
+      }
+    }
+    expect(n).toBeGreaterThan(3);
   });
 
   it("answers the record as it is where that has been written, or removed and restored, before it is told", async () => {

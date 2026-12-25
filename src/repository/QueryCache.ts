@@ -6,7 +6,7 @@ import { lengthOf } from "../backends/util/batches.ts";
 const MOST_HEARD = 2_000_000;
 /** What one of them takes besides its values. */
 const PER_RECORD = 200;
-/** How many removed records a repository remembers while something is under way (`wasRemovedSince`). */
+/** How many of the records that were removed last a repository remembers (`wasRemovedSince`). */
 const MOST_REMOVED = 1_000;
 /** The bits that say which of them have been let go (`mayHaveForgotten`). */
 const FORGOTTEN_BITS = 1 << 20;
@@ -53,8 +53,6 @@ const MAX_HASH = 20_000;
 export class QueryCache<T> {
   /** How many change events all the repositories have heard: which of two things they know is the later one (`knownSince`). */
   static events = 0;
-  /** How much is under way that goes by what was known when it began: reads (`Reading`), and transactions. */
-  static underWay = 0;
   /** The write baselines, each with how many that were as it was read, or told of. */
   private static readonly known = new WeakMap<JsonObject, number>();
   private readonly instances = new Map<Uuid, T>();
@@ -168,7 +166,6 @@ export class QueryCache<T> {
   /** A change event tells that the record is removed. */
   hearRemoval(uuid: Uuid): void {
     this.deleteBaseline(uuid);
-    if (QueryCache.underWay === 0) return this.removed.clear();
     this.removed.delete(uuid);
     if (this.removed.size >= MOST_REMOVED) this.removed.delete(this.removed.keys().next().value!);
     this.removed.set(uuid, QueryCache.events);

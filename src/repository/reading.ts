@@ -20,11 +20,9 @@ export class Reading {
   /** Do `read`, the whole of which it is. */
   static async of<T>(read: (reading: Reading) => Promise<T>): Promise<T> {
     const reading = new Reading();
-    QueryCache.underWay++;
     try {
       return await read(reading);
     } finally {
-      QueryCache.underWay--;
       reading.loaded();
       if (reading.met.size) await reading.over();
       reading.isOver = true;

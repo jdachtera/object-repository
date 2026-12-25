@@ -57,7 +57,10 @@ export interface Held<Item> {
   within?: Layer;
   /** What the application has changed on it and not saved. */
   edits: Edits;
-  /** What it has saved of that in transactions that are open, each with the layer that has it. `isGiven`: a call was given that, and made it. */
+  /**
+   * What it has saved of that in transactions that are open, each with the layer that has it. `isGiven`: a call was given that, and made
+   * it.
+   */
   saved: Array<{ layer: Layer; edits: Edits; isGiven?: boolean }>;
   /** Made here and stored by nobody yet: what it was made with. */
   made?: Row;
@@ -237,8 +240,8 @@ export class World<Item extends object> {
   }
 
   /**
-   * The instance is what the record has been made from, in `layer`. If that is taken back, it is as it was made; or, where a call has made it
-   * (`isGiven`) of a record that was there before and is again, that one's.
+   * The instance is what the record has been made from, in `layer`. If that is taken back, it is as it was made; or, where a call has made
+   * it (`isGiven`) of a record that was there before and is again, that one's.
    */
   madeIn(held: Held<Item>, row: Row, layer = this.layers.at(-1), isGiven = false): void {
     if (layer) held.saved.push({ layer, edits: shownOf(row), isGiven });

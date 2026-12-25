@@ -583,8 +583,9 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 - A record that a save came to by two relations with a `remoteProperty` was stored without the entry of one of them.
 - An `upsert()` that was refused through a `PolicyBackend`, `HooksBackend` or `SyncBackend` left its values on the instance, and the next
   save stored them.
-- A `get()` or `list()` under way while a write of the record was told of put the older record back into the repository, and a save of an
-  old value then wrote nothing. A live query wasn't told of a change that a read had seen first.
+- A read under way while a write of the record was told of put the older record back into the repository, and a save of an
+  old value then wrote nothing. So did a write on D1 that was answered after a later one of the same record. A live query wasn't
+  told of a change that a read had seen first.
 - In a transaction on SQLite, D1, IndexedDB, Mongo and in memory, a commit of somebody else to another field of a record made the
   transaction's repositories show it without the transaction's own patches. `onDelete` didn't see references written in the same
   transaction: `restrict` let the removal through, and `cascade` left the record. A second cascade over one record was refused on D1 and

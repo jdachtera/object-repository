@@ -7,7 +7,9 @@ import type { Uuid } from "../core/types.ts";
 
 /** What the application had changed on an instance when it saved it in a transaction: the fields `dirty` (or all), as `record` has them. */
 export type SavedEdits = HeldRecord & {
-  /** Of a record that a call was given (`create`, `upsert`), and made as a new one: what the application has changed on its instance since. */
+  /**
+   * Of a record that a call was given (`create`, `upsert`), and made as a new one: what the application has changed on its instance since.
+   */
   since?: readonly string[];
 };
 

@@ -249,15 +249,17 @@ describe("a write between a patch's read and its write", () => {
     const [counted, guarded] = [40, 45];
     const names = Array.from({ length: counted + guarded }, (_, i) => `f${i}`);
     const orm = new RepositoryManager({ backend });
-    const wide = orm.define({ name: "prc_wide", properties: { ...Object.fromEntries(names.map((name) => [name, integer()])), tags: array<string>() } });
+    const properties = { ...Object.fromEntries(names.map((name) => [name, integer()])), tags: array<string>() };
+    const wide = orm.define({ name: "prc_wide", properties });
     await wide.create({ uuid: "a", ...Object.fromEntries(names.map((name) => [name, 0])), tags: [] } as never);
     const spec = { ...Object.fromEntries(names.slice(0, counted).map((name) => [name, inc(1)])), tags: push("x") } as never;
     const where = and(...names.slice(counted).map((name) => gte(name, 0)));
     const patches = () => Array.from({ length: 5 }, () => wide.patch("a", spec, { where }));
     const last = `f${counted + guarded - 1}`;
-    const all5 = (await Promise.all(patches())).filter((one) => one !== null).length;
+    const count = (told: unknown[]) => told.filter((one) => one !== null).length;
+    const all5 = count(await Promise.all(patches()));
     // Again, and somebody who ends it: what is counted is what each has been told.
-    const more = (await Promise.all([...patches(), wide.patch("a", { [last]: -1 } as never)])).slice(0, 5).filter((one) => one !== null).length;
+    const more = count((await Promise.all([...patches(), wide.patch("a", { [last]: -1 } as never)])).slice(0, 5));
     const row = (await wide.get("a")) as unknown as Record<string, unknown>;
     expect([all5, row.f0, row[`f${counted - 1}`], (row.tags as string[]).length, row[last]]).toEqual([5, 5 + more, 5 + more, 5 + more, -1]);
     expect(await wide.patch("a", spec, { where })).toBe(null);
