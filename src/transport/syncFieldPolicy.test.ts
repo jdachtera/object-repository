@@ -193,11 +193,11 @@ describe.each(targets)("an ownership policy over field-level sync, on %s", (_nam
       for (const change of await attack(note, note.at(60_000), note.at(120_000))) {
         expect(await note.push(change, bob)).not.toContain("taken");
       }
-      expect(await note.seen(bob)).not.toMatch(/bank|4711/);
+      expect(await note.seen(bob)).not.toMatch(/bank|PIN/);
       for (const each of [note.a2, note.a1]) await each.sync();
       const back = [{ uuid: "n1", ...secrets, title: "bank, new" }];
       expect([await note.a1.rows(), await note.a2.rows()]).toEqual([back, back]);
-      expect(await note.seen(bob)).not.toMatch(/bank|4711/);
+      expect(await note.seen(bob)).not.toMatch(/bank|PIN/);
     });
 
     it("another's record under its uuid has nothing of it, whichever way it was made, and is that user's alone", async () => {
@@ -210,9 +210,9 @@ describe.each(targets)("an ownership policy over field-level sync, on %s", (_nam
         change({}, at(3_000), { owner: at(3_000) })
       ];
       expect(await push(his, bob)).toEqual(["taken", "taken", "taken"]);
-      expect(await note.seen(bob)).not.toMatch(/bank|4711/);
+      expect(await note.seen(bob)).not.toMatch(/bank|PIN/);
       if (note.target instanceof BackendSyncTarget) await note.target.compact();
-      expect(await note.seen(bob)).not.toMatch(/bank|4711/);
+      expect(await note.seen(bob)).not.toMatch(/bank|PIN/);
       expect((await pull(bob)).changes.at(-1)!.record).toMatchObject({ owner: "bob" });
       expect(await note.seen(alice)).not.toContain('"owner"');
       const b = device(note.remote, bob);
@@ -235,7 +235,7 @@ describe.each(targets)("an ownership policy over field-level sync, on %s", (_nam
         const other = device(remote, bob);
         await other.sync();
         expect(await other.rows()).toEqual([{ uuid: "n1", owner: "bob", title: "his" }]);
-        expect(await seen(bob)).not.toMatch(/bank|4711/);
+        expect(await seen(bob)).not.toMatch(/bank|PIN/);
       }
     });
 
