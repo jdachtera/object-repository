@@ -117,7 +117,7 @@ export class World<Item extends object> {
   /** The record is removed: the instances of it are nobody's. */
   private drop(uuid: string, layer: Layer | undefined): void {
     for (const [item, held] of this.held) {
-      if (held.uuid !== uuid || held.made || held.droppedIn) continue;
+      if (held.uuid !== uuid || held.made || (layer && held.droppedIn)) continue;
       if (layer) held.droppedIn = layer;
       else this.held.delete(item);
     }
@@ -146,14 +146,19 @@ export class World<Item extends object> {
   /** `create()`, which leaves one that is there alone. */
   create(uuid: string, row: Row): boolean {
     if (this.asPatched(uuid)) return false;
+    this.relyOnNone(uuid);
     this.write({ uuid, make: row });
     return true;
   }
 
-  upsert(uuid: string, set: Partial<Row>, make: Row): void {
-    if (this.patch(uuid, [], () => set)) return;
+  private relyOnNone(uuid: string): void {
     const layer = this.layers.at(-1);
     if (layer && this.own(uuid) !== "all") layer.relied.push({ uuid, was: undefined, fields: [] });
+  }
+
+  upsert(uuid: string, set: Partial<Row>, make: Row): void {
+    if (this.patch(uuid, [], () => set)) return;
+    this.relyOnNone(uuid);
     this.write({ uuid, make });
   }
 

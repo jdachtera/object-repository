@@ -595,6 +595,61 @@ describe("retries", () => {
     void others;
   });
 
+  on(every.filter(isolates), "for one that makes a record which another has made meanwhile", async (backend) => {
+    const [one, two] = [define(backend), define(backend)];
+    await Promise.all([one.orm.ready(), two.orm.ready()]);
+    for (let round = 0; round < 8; round++) {
+      const uuid = `new${round}`;
+      const upsert = ({ orm }: typeof one, set: object) => orm.transaction((tx) => mine(tx).upsert(eq("uuid", uuid), { set }), { retries: 20 });
+      await Promise.all([upsert(one, { n: 1 }), upsert(two, { credits: 2 })]);
+      const inserted = ({ orm }: typeof one) =>
+        orm.transaction(async (tx) => (await mine(tx).create({ uuid: `made${round}` }, { onConflict: "ignore" })).inserted, { retries: 20 });
+      expect((await Promise.all([inserted(one), inserted(two)])).sort()).toEqual([false, true]);
+    }
+    const all = await define(backend).accounts.all().list();
+    expect(all.filter(({ uuid }) => uuid.startsWith("new")).map(({ n, credits }) => [n, credits])).toEqual(Array(8).fill([1, 2]));
+    expect(all.length).toBe(16);
+  });
+
+  on(every.filter(isolates), "for a removal that takes others along, where another writer has changed or removed one of them", async (backend) => {
+    const pair = () => {
+      const orm = new RepositoryManager({ backend });
+      const parents = orm.define({ name: "txc_parents", properties: { name: text() } });
+      const parts = orm.define({ name: "txc_parts", properties: { of: relationToOne<Ref>({ model: "txc_parents", onDelete: "cascade" }) } });
+      return { orm, parents, parts };
+    };
+    const [one, two] = [pair(), pair()];
+    await one.orm.ready();
+    await two.orm.ready();
+    const boot = async (uuid: string) => {
+      const [parent, other] = [`p${uuid}`, `o${uuid}`].map((name) => one.parents.createInstance({ uuid: name }));
+      one.parents.save(parent!).save(other!);
+      one.parts.save(one.parts.createInstance({ uuid, of: parent! })).save(one.parts.createInstance({ uuid: `${uuid}2`, of: parent! }));
+      await one.parents.persist();
+    };
+    const remove = ({ orm }: typeof one, uuid: string, meanwhile?: () => Promise<unknown>) =>
+      orm.transaction(async (tx) => {
+        const removed = await tx.repository<typeof one.parents>("txc_parents").removeWhere(eq("uuid", `p${uuid}`));
+        await meanwhile?.();
+        return removed;
+      }, { retries: 20 });
+    // Two that remove the same one at once.
+    for (let round = 0; round < 4; round++) {
+      await boot(`at once ${round}`);
+      expect((await Promise.all([one, two].map((manager) => remove(manager, `at once ${round}`)))).sort()).toEqual([0, 1]);
+    }
+    if (isInDatabase(backend)) return; // (there the parts are locked)
+    // One of them is removed, or goes to another parent, before the commit.
+    await boot("x");
+    let times = 0;
+    expect(await remove(one, "x", async () => void (times++ || (await two.parts.removeWhere(eq("uuid", "x")))))).toBe(1);
+    await boot("y");
+    const move = async () => two.parts.patch("y", { of: two.parents.createInstance({ uuid: "oy" }) as never });
+    let moves = 0;
+    expect(await remove(one, "y", async () => void (moves++ || (await move())))).toBe(1);
+    expect((await two.parts.all().list()).map(({ uuid }) => uuid)).toEqual(["y"]);
+  });
+
   it("for a deadlock or a serialization failure that the database reports, also as the cause of the callback's error", async () => {
     const { orm } = await boot(new InMemoryBackend());
     const failures = [{ code: "40P01" }, { code: "40001" }, { code: "ER_LOCK_DEADLOCK", errno: 1213 }, { errno: 1213 }];

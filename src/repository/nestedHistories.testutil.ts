@@ -193,6 +193,8 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
     world.save(held);
   };
 
+  /** Whether a record that the transaction has patched is gone: it goes on by what it has read of it, will be refused, and is over with that. */
+  let isDoomed = false;
   /** Somebody else, who isn't in the transaction: another manager, or this one. */
   const stranger = async (depth: number): Promise<void> => {
     const isOpen = world.layers.length > 0;
@@ -202,13 +204,16 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
     const uuid = pick(free);
     const via = random() < 0.4 ? manager : { items: other.items, name: "another manager's" };
     const layers = world.layers.splice(0); // (it knows nothing of them)
-    const [row, isWritten] = [world.committed.get(uuid), layers.some(({ changes }) => changes.some((change) => change.uuid === uuid))];
+    const row = world.committed.get(uuid);
+    const isWritten = layers.some(({ changes }) => changes.some((change) => change.uuid === uuid));
+    /** Whether the outermost transaction went by there being the record, or none: it is refused where that isn't so any more. */
+    const isRelied = isBatching && !!layers[0]?.relied.some((one) => one.uuid === uuid && !one.was === !row);
     const kind = pick(["read", "read", "list", "patch", "set", "set", "save", "remove", "create", "transaction"]);
     const log = (what: string) => say(depth, `(outside, ${via.name}: ${what})`);
     try {
       if (kind === "read") return void (log(`get ${uuid}`), await read(via, 0, true, uuid));
       if (kind === "list") return void (log("list"), await list(via, true));
-      if (kind === "create" && !row && !isWritten) return void (log(`create ${uuid}`), await steps.create!(via, uuid));
+      if (kind === "create" && !row && (!isWritten || isRelied)) return void (log(`create ${uuid}`), await steps.create!(via, uuid));
       if (!row || row.gone) return;
       if (kind === "patch" || kind === "transaction") {
         const isTaken = kind === "transaction" && random() < 0.4;
@@ -233,7 +238,8 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
         log(`change ${uuid}: ${edit(held)}, and save it`);
         await via.items.save(item).persist();
         world.save(held);
-      } else if (kind === "remove" && !isWritten) {
+      } else if (kind === "remove" && (!isWritten || (isRelied && !isSoft))) {
+        isDoomed = isWritten;
         log(`remove ${uuid}`);
         await via.items.removeWhere(eq("uuid", uuid));
         world.removeWhere(uuid);
@@ -307,7 +313,7 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
         if (depth >= MAX_DEPTH) continue;
         say(depth, "a transaction inside");
         await transaction((run) => (random() < 0.5 ? orm.transaction(run) : pick(scopes).transaction(run)), scopes, vias);
-        await showing(world.layers.at(-1)!, own, random() < 0.5);
+        if (!isDoomed) await showing(world.layers.at(-1)!, own, random() < 0.5);
       } else if (kind === "at once") await atOnce(isBatching ? [manager, ...vias] : vias, scopes, depth);
       else if (kind === "save") await saveHeld(random() < 0.4 ? manager : pick(vias), depth);
       else {
@@ -318,7 +324,8 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
         const [told, expected] = (await (isRestored ? restore : steps[kind]!)(via, uuid)) as [unknown, unknown];
         note(told, expected, "what it answers");
       }
-      while (random() < 0.3) await outside(() => stranger(depth));
+      while (!isDoomed && random() < 0.3) await outside(() => stranger(depth));
+      if (isDoomed) return;
       while (random() < 0.25) await (random() < 0.7 ? read(pick([manager, ...vias]), depth, false) : list(pick([manager, ...vias]), false));
       if (random() < 0.2) await outside(() => read(manager, depth, true));
     }
@@ -336,6 +343,7 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
     try {
       await begin(async (tx) => {
         world.begin();
+        if (outermost) isDoomed = false;
         await program([...scopes, tx], vias);
       });
     } catch (error) {
