@@ -824,11 +824,14 @@ export class RepositoryManager {
 
   /** What the callback of `active` is given. */
   private scopeOf(active: ActiveTransaction): TransactionScope {
+    /** (A database's would have to create the table of a later one in the transaction, which MySQL commits with that.) */
+    const models = active.unit ? this.defs : new Set(this.defs.keys());
     return {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       repository: <R extends Repository<any> = Repository<any>>(model: string): R => {
         const repository = active.resolve(model);
         if (!repository) throw new Error(`No model named "${model}" is defined on this manager.`);
+        if (!models.has(model)) throw new Error(`The model "${model}" was defined after this transaction had begun. Define it before.`);
         return repository as unknown as R;
       },
       transaction: async (fn) => {

@@ -326,6 +326,20 @@ describe("a transaction inside a transaction", () => {
     expect(await stored()).toBe("a3 b1 c1");
   });
 
+  on("can use a model that was defined after it had begun only where that needs no table made in it", async (backend) => {
+    const { orm, stored } = await boot(backend);
+    const told = await orm.transaction(async (tx) => {
+      orm.define({ name: "txn_late", properties: { n: integer() } });
+      await orm.ready();
+      await mine(tx).patch("a", { n: inc(1) });
+      const use = (scope: TransactionScope) => nameOf((async () => scope.repository("txn_late"))());
+      return [await use(tx), await tx.transaction(use)];
+    });
+    const isDatabase = isTransactional(backend) && backend.capabilities.transactions;
+    expect(told).toEqual([isDatabase ? expect.stringMatching(/"txn_late" was defined after/) : "done", "done"]);
+    expect(await stored()).toBe("a2 b1");
+  }, every.filter(({ name }) => !name.includes("one connection"))); // (there it is made in the transaction, whatever does it)
+
   on("that has failed: what still runs of it is refused while the outermost is open, and is on its own after that", async (backend) => {
     const { orm, items, stored } = await boot(backend);
     const isDatabase = isTransactional(backend) && backend.capabilities.transactions;
