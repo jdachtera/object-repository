@@ -1419,6 +1419,7 @@ export class SqlBackend
   private selected(plan: Pick<QueryPlan, "model" | "project">): string {
     if (!plan.project || (this.dialect.name === "sqlite" && !this.ensureSchema)) return "*";
     const wanted = new Set(plan.project);
+    if (!plan.project.some((name) => name !== "uuid")) return this.dialect.column("uuid"); // which is never in the overflow
     const columns = this.fields(plan.model).filter((field) => field.name !== "uuid" && wanted.has(field.name));
     return ["uuid", ...columns.map((field) => field.name), OVERFLOW_COLUMN].map((name) => this.dialect.column(name)).join(", ");
   }

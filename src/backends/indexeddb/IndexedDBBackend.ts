@@ -213,6 +213,14 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
   }
 
   async queryUuids(plan: QueryPlan, ctx: Context): Promise<Uuid[]> {
+    // Those of a whole model are its keys, in the order `getAll()` has the records in: none of them has to be read.
+    if (plan.where.type === "all" && !plan.order.length && !plan.paging.start && plan.paging.end === undefined) {
+      const db = await this.ensureOpen(plan.model);
+      const tx = db.transaction(plan.model, "readonly");
+      const keys = await requestResult<IDBValidKey[]>(tx.objectStore(plan.model).getAllKeys());
+      await transactionDone(tx);
+      return keys.map(String);
+    }
     const items = await this.query(plan, ctx);
     return items.map((item) => String(item.uuid));
   }

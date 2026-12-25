@@ -16,7 +16,7 @@ import { SyncTargetAdapter } from "../transport/SyncTargetAdapter.js";
 import { BackendSyncTarget } from "./BackendSyncTarget.js";
 import { RemoteSyncTarget } from "./RemoteSyncTarget.js";
 import { SyncBackend } from "./SyncBackend.js";
-import { MODES, type Mode } from "./replicas.testutil.js";
+import { MODES, open, serve as serveNotes, type Mode } from "./replicas.testutil.js";
 
 const CHUNK = { content: text(), embedding: vector({ dimensions: 1536 }) };
 const embedding = (seed: number) => Array.from({ length: 1536 }, (_, i) => Math.fround(Math.sin(seed * 31 + i) / 20));
@@ -94,6 +94,31 @@ describe.each(MODES)("pushes a server takes [%s]", (mode) => {
     await flaky.reconcile(ctx);
     expect(await waiting()).toEqual([]);
     expect(await stored()).toHaveLength(40);
+  });
+
+  it("refusals don't have the whole outbox read again for each push", async () => {
+    const reads: number[] = [];
+    for (const records of [20, 80]) {
+      const { remote } = serveNotes(mode, { adapter: { maxPush: 10, policy: { write: (_model, record) => record.tag !== "refused" } } });
+      const { local, backend, notes, outbox, heard } = open(remote, "A", mode);
+      for (let i = 0; i < records; i++) notes.save(notes.createInstance({ uuid: `n${i}`, title: `${i}` }));
+      await notes.persist();
+      await backend.reconcile(ctx);
+      for (let i = 0; i < records; i++) {
+        notes.save(Object.assign((await notes.get(`n${i}`))!, i % 5 ? { body: "fine" } : { tag: "refused" }));
+      }
+      await notes.persist();
+      let read = 0;
+      const query = local.query.bind(local);
+      local.query = (plan, c) => {
+        if (plan.model === "_outbox" && plan.where.type === "all") read++;
+        return query(plan, c);
+      };
+      await backend.reconcile(ctx);
+      reads.push(read);
+      expect([heard.length, await outbox()]).toEqual([records / 5, []]);
+    }
+    expect(reads[1]).toBe(reads[0]);
   });
 
   it("a record too large by itself stays queued, says so, and goes once the server takes it", async () => {

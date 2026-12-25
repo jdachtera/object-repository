@@ -308,6 +308,26 @@ describe.each(MODES)("sync histories [%s]", (mode) => {
     expect(await a.outbox()).toEqual([]);
   });
 
+  it("nor do several, though the record's uuid was somebody else's before: what is left goes with the same sync", async () => {
+    if (mode === "based") return;
+    for (const edits of [1, 2, 7]) {
+      const { remote } = serve(mode, { adapter: { policy: { read: () => null, write: (_model, record) => record.tag !== "bad" } } });
+      const [a, b] = [open(remote, "A", mode), open(remote, "B", mode)];
+      await b.notes.create({ uuid: "day", body: "B's" });
+      await b.sync();
+      await b.remove("day");
+      await b.sync();
+      await withClock(1_000, async () => {
+        await a.notes.create({ uuid: "day", title: "made here" });
+        for (let i = 1; i <= edits; i++) await a.edit("day", { title: `${i}`, tag: "bad" });
+        await a.sync();
+      });
+      expect([edits, await a.outbox()]).toEqual([edits, []]);
+      await b.sync();
+      for (const replica of [a, b]) expect([edits, await replica.rows()]).toEqual([edits, [{ uuid: "day", title: "made here" }]]);
+    }
+  });
+
   it("nor does it where their push doesn't get through: the record is here as they left it", async () => {
     if (mode === "based") return;
     for (const arrives of [true, false]) {

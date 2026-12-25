@@ -99,6 +99,8 @@ describe("IndexedDBBackend", () => {
     const backend = makeBackend();
     await seed(backend);
     expect((await backend.queryUuids(plan("User", gt("age", 30).serialize()), ctx)).sort()).toEqual(["u1", "u2"]);
+    const every = plan("User", all().serialize());
+    expect(await backend.queryUuids(every, ctx)).toEqual((await backend.query(every, ctx)).map(({ uuid }) => uuid));
 
     backend.remove("User", { uuid: "u2" }, ctx);
     await backend.persist(ctx);

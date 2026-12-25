@@ -110,9 +110,8 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
     return named.filter((uuid) => store.has(uuid)).sort((a, b) => places!.get(a)! - places!.get(b)!).map((uuid) => store.get(uuid)!);
   }
 
-  async queryUuids(plan: QueryPlan, ctx: Context): Promise<Uuid[]> {
-    const items = await this.query(plan, ctx);
-    return items.map((item) => String(item.uuid));
+  async queryUuids(plan: QueryPlan, _ctx: Context): Promise<Uuid[]> {
+    return scan(this.candidates(plan.model, plan.where), plan).map((item) => String(item.uuid));
   }
 
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[], insert?: InsertMode): void {

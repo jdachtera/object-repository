@@ -136,7 +136,8 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   again with all it does. The pause before it grows each time.
 - `tx.transaction(fn)`: a transaction inside `tx`, also where there is no `AsyncLocalStorage` (a browser).
 - `SyncBackend` takes checks (`queueCheck`) where its local store does, so a transaction or a `PolicyBackend` over it can't be
-  passed by between its read and its write.
+  passed by between its read and its write. (By a second tab that syncs at that moment it can:
+  [docs/sync.md](docs/sync.md#guarantees--limits).)
 - `RepositoryManager.dispose()`: for a manager made for one request or job outside a client's command, so that the backend
   forgets it.
 - `reconcile()` rejects with the code `NOT_STORED`, once a session, where the device's store can't take a record of the
@@ -692,7 +693,12 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   came out mixed with that one's fields, on every device (3.0.0-rc.12 and before). It is the new record alone now, also
   for clients on rc.12 once the server is updated. Where the other was another user's, the new one was refused as an edit
   of that; it no longer is once the client is updated as well. Nor does it have fields of the other where its device had
-  pulled that before it could push, and went on editing or was restarted.
+  pulled that before it could push, and went on editing or was restarted: it has its own values of what both had.
+- Sync with a unique index on the device: a record made there and not pushed yet was gone, on every device, where the one of
+  another device under its uuid waited for a value to be free and was then removed. After a refused edit, what the server has
+  could wait in one tab while another one merged changes into the refused record, which the device then kept.
+- With a `SyncBackend` in each of two tabs and `fieldLevel`, edits of two fields of a record made at the same moment could reach the
+  server without one of them.
 - Sync: a record made on a device whose clock ran ahead went with an earlier one of its uuid that another device removed,
   once its stamp had been refused (`VERSION_AHEAD`). An edit made while that push was under way kept its stamp, and later
   undid the edits made since, on every device. A field-level edit refused for a `nodeId` that is too long was refused under

@@ -275,7 +275,7 @@ class InMemoryBackend
   registeredIndexes(model: string) => IndexSpec[] | undefined
   registerModel(model: string, indexes: IndexSpec[]) => void
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
-  queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
+  queryUuids(plan: QueryPlan, _ctx: Context) => Promise<string[]>
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
   remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
   queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context) => void

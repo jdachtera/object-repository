@@ -94,7 +94,8 @@ vectors are kept by each replica for itself and never sent.
 `save()` and `remove()` are held until `persist()`, which stamps each write past the version the store holds of
 its record and stores it with its outbox entry in one flush. So an edit always beats the version it was made
 from, whatever another device's clock wrote there, and what isn't persisted neither lands nor replicates. A
-`reconcile()` first persists what was saved before it was called.
+`reconcile()` first persists what was saved before it was called. A `patch()` reads and then saves here: put counters that
+several calls may change at once into `orm.transaction(fn, { retries })`.
 
 **`create()`** never overwrites, here as on any store: a uuid that is taken is refused, or left alone with
 `onConflict: "ignore"`, and a removed record's uuid is free. A device can't know of a record it hasn't pulled,
@@ -107,7 +108,8 @@ which gives way.
 didn't know of brings the record back, on every device, with all the fields it had. A record created on a device
 that no push has carried to the server yet isn't what another device removed: that was an earlier record of the
 same uuid, and the new one stays, without anything the other held (field by field too, whichever of the two is
-later, and also where the removal reaches the server just before the new record does). Without `fieldLevel` nothing
+later, and also where the removal reaches the server just before the new record does). A field both were made with shows
+the value of the first of the two until then, and the new one's own from there on. Without `fieldLevel` nothing
 tells what of a record is whose: one edited here after the other was pulled stays as it is here. Once a push has
 carried it there, or may have (its answer was lost), a later removal counts. Two devices' records of one uuid that the
 server has both had are one record: with `fieldLevel`, an edit of either that is later than a removal brings back what
@@ -210,7 +212,8 @@ const backend = new SyncBackend({
   or on another device, or the server has something newer of the record that fits. All replicas then hold the same.
 - The hook is called at the end of a `reconcile()`, in every mode, once per record and holder, also across sessions:
   keep what the user has yet to decide. What waits is stored in the replica (`_sync_state`), and later changes of
-  the record are taken into it.
+  the record are taken into it. Edits of the record that are still to be pushed go on their way meanwhile, and count over
+  it once it is stored.
 - An edit of the old copy meanwhile is synced as any other edit made without knowing of the server's version.
 - Values that records hand on to each other are no conflict, whichever order they come in: a swap of two titles, a
   shift of positions. For a swap the records involved give up the value for a moment, in a flush of its own.
@@ -279,10 +282,13 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
 - **Several tabs** over one IndexedDB may each have a `SyncBackend`, under one `nodeId` or under their own. A tab
   finds the others' edits in the store, pushes them as its own, and in based mode keeps the version each was made
   from. Its loaded records and live queries hear of what another tab wrote once that has been synced, with its own
-  next `reconcile()`: `watch()` in each. `onConflict` is called in each tab whose push is refused. In based mode
-  milliseconds are left in which two tabs can miss each other: an edit stored just while another tab puts the
-  server's version of that very record in its place counts as made from that version. Where that must not be, edit
-  and sync in one tab at a time.
+  next `reconcile()`: `watch()` in each. `onConflict` is called in each tab whose push is refused. Milliseconds are left in
+  which two tabs can miss each other. A tab stores what it has pulled of a record over what another tab writes to that very
+  record in the same moment. That edit is pushed all the same, and is back with the next pull. But an `inc()`, or a transaction,
+  that comes in between goes by the value from before, and its check doesn't tell. In based mode such an edit counts as made
+  from the version pulled. And under one `nodeId`, two edits of one field (of one record, without `fieldLevel`) that both tabs
+  store in the same millisecond can leave the device with the one the others don't get. Where that must not be, edit and sync in
+  one tab at a time.
 - **Migrations.** Each device migrates its own store, with the edits it hasn't pushed
   ([MIGRATIONS.md](MIGRATIONS.md#decorated-and-synced-stacks)). The server's log keeps every record as it was pushed,
   so a device that starts with an empty store gets those nobody has saved since in the old shape. For a renamed

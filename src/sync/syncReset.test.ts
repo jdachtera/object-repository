@@ -303,11 +303,11 @@ describe.each(MODES)("a log that forgets old removals [%s]", (mode) => {
       const { remote, target } = serve(mode, { adapter: { maxChanges: 1 } });
       const { how, target: slow } = watched(remote);
       const [a, b, c] = [open(remote, "A", mode), open(remote, "B", mode), open(slow, "C", mode)];
-      await a.notes.create({ uuid: "n1", title: "A's", body: "A's" });
+      await a.notes.create({ uuid: "n1", title: "A's", body: "A's", ...(edited ? { tag: "A's" } : {}) });
       await a.sync();
       await a.notes.create({ uuid: "n2", title: "t0" });
       await settle([a, b], 1);
-      await c.notes.create({ uuid: "n1", title: "C's", tag: "C's" });
+      await withClock(1_000, () => c.notes.create({ uuid: "n1", title: "C's", tag: "C's" })); // C shows A's of what both have
       how.failAt = 2;
       await expect(c.sync()).rejects.toThrow("connection lost"); // it has A's by then, and pushed nothing
       if (edited) await c.edit("n1", { title: "C's, edited" });
