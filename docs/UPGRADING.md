@@ -155,9 +155,17 @@ What an application on 3.0.0-rc.9 meets:
   outer transaction (a line in an audit log, say), write it after that, or with another manager on a store with a pool. (On a single
   Postgres or MySQL connection that is part of the open transaction, whoever makes it.) In a browser, where there is no
   `AsyncLocalStorage`, it stays one of its own: call `tx.transaction()`.
-- **Instances after a transaction that failed**, from 3.0.0-rc.12 too: what a `patch()` in it had put on an instance you hold is taken
-  back on that, too, where it still shows. It stayed, and the next save of the instance stored it. What your code has changed on it
-  stays as before.
+- **Instances in a transaction are its own**, from 3.0.0-rc.12 too. On SQLite, D1, IndexedDB, Mongo and in memory, `users.patch(id, …)` in the
+  callback changed the instance you hold from outside at once, for everybody; now it answers one of the transaction's, and yours takes the
+  value at the commit. Go on with what `patch()`, `upsert()` or `get()` answers in there.
+- **Instances after a transaction that failed**, from 3.0.0-rc.12 too: one you hold is what it would be without that, with what your code has
+  changed on it, which isn't saved then. A `patch()` in the transaction stayed on it, and the next save stored that; and one
+  that had been saved in there was no longer the one `get()` serves, which read the record again. Now `get()` serves it with your changes: set them
+  back, or save it once more.
+- **A `create()` with `{ onConflict: "ignore" }` in a transaction** on these stores is refused with it (`TransactionConflictError`) where another writer
+  has made a record of that uuid before the commit, from 3.0.0-rc.12 too. It had answered `inserted: true`, and the other one's record
+  stayed. `retries` runs it again, and it answers `false`. A removal whose cascade meets a record that has changed is refused with the same error,
+  not with a `RemovalConditionError`.
 - **In a transaction** on SQLite, D1, IndexedDB, Mongo and in memory, `get()` returns records as the transaction has left
   them, and `removeWhere()` throws `ReferenceRestrictError` at the call, not at the commit.
 - **Hooks:** what a `HooksBackend` hook saves is part of the write the hook runs for, also with a repository of another

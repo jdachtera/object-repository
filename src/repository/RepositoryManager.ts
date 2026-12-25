@@ -159,7 +159,7 @@ export interface TransactionOptions {
   /**
    * How often `fn` may be run again (default 0), in a new transaction after a short random pause, when the transaction was lost to
    * a concurrent one: a `TransactionConflictError` at the commit, or a deadlock or serialization failure that Postgres or MySQL
-   * reports. Any other error is thrown at once. `fn` runs again as a whole, so what it does besides writing to this store, an email
+   * reports, or a `PatchContentionError` there. Any other error is thrown at once. `fn` runs again as a whole, so what it does besides writing to this store, an email
    * it sends say, is done again too: do that after the transaction. Read the records in it, for the same reason: an instance from
    * outside that it changes keeps what the lost run has changed on it. The pause is longer each time (10 ms, 20 ms, and so on, on average),
    * so 5 are enough for some twenty that want one record at once. A number from 0 on; anything else is refused.
@@ -469,23 +469,26 @@ export class RepositoryManager {
    * flush itself; a backend without `queueCheck` (`RemoteBackend`, one of somebody's own) has them read again just before it, which
    * leaves a gap of moments.
    *
+   * The instances that `fn` is given are the transaction's own, through whichever repository: what it writes shows on these. Those
+   * that the outer repositories serve take the committed values once it commits (except fields edited and not yet saved here). One of these may
+   * be saved in there as well: what the application has changed on it is stored then. (Who holds that object sees the change before.)
+   *
    * If `fn` throws, nothing it wrote is stored: the DB transaction rolls back, or the unit of work is
-   * dropped. An instance you hold goes back to what it was before the library's own writes in there (`patch()` and the like), but
-   * keeps what you have changed on it, and one that was first read in there shows what that saw: re-fetch after a failure. Once it
-   * commits, the outer repositories' cached instances take the committed values (except fields edited
-   * and not yet saved here).
+   * dropped. An instance you hold is then what it would be without the transaction, with what you have changed on it: also what was saved
+   * in there is a change not saved yet. One that was made in there is nobody's record, until it is saved again.
    *
    * The transaction covers the code running inside `fn`, followed through every `await` (an
-   * `AsyncLocalStorage` context), and nothing else. Writes made through the *outer* repositories inside
-   * `fn` join it as if made through `tx` (an outer `persist()` there writes nothing until the transaction
-   * ends, on a batching backend), but reads through them see only committed data, and in a database
-   * transaction `patch`/`patchWhere`/`upsert`/`create` on them are refused: use the `tx` repositories for
-   * those. Code outside `fn` is untouched: a concurrent request's writes are neither committed nor
+   * `AsyncLocalStorage` context), and nothing else. What is done through the *outer* repositories inside
+   * `fn` is done in it as if through `tx` (an outer `persist()` there writes nothing until the transaction
+   * ends, on a batching backend). In a database transaction, though, reads through them see only committed data, and
+   * `patch`/`patchWhere`/`upsert`/`create` on them are refused: use the `tx` repositories for
+   * those. Code outside `fn` is untouched: it reads what is committed, a concurrent request's writes are neither committed nor
    * discarded with the transaction, and its `patch()`/`upsert()` run as usual.
    *
    * Called in the callback of a transaction of the same manager, it is a **part of that one**: it sees what that has written, and what
    * it writes is stored when the outermost commits. If its `fn` throws, only that is taken back, and the outer one may catch the error
-   * and go on (on Postgres and MySQL it is a savepoint). Several begun at once run one after the other, and the outer one's own
+   * and go on (on Postgres and MySQL it is a savepoint). What `fn` has left running then (the others of a `Promise.all()`) may not write any
+   * more while the outermost is open. Several begun at once run one after the other, and the outer one's own
    * writes wait for them meanwhile: an inner one that waits for such a write in turn never ends. Another manager's is independent, but
    * on a single Postgres or MySQL connection, which has one transaction at a time: there all that is written meanwhile, whoever does,
    * is part of the one that is open.

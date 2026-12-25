@@ -15,10 +15,25 @@ A transaction covers the code running inside the `orm.transaction(fn)` callback,
   scope falls back to the whole manager: what was saved and not persisted before the transaction goes with its
   commit, so call `persist()` first.
 
+A transaction has repositories of its own, with instances of their own. What is done in it goes through these, also where it is called on the
+manager's or, in one inside another, on the outer one's. When it is done, its instances go over to the repositories around it, which take
+the new values of those they have.
+
+- Reason: with one identity map for both, others were shown what wasn't committed and could store it, and a rollback had to put
+  back what it had done to each instance, one case at a time.
+- For users: `await users.patch(id, …)` in a transaction answers another object than one held from outside, which shows the patch
+  once the transaction commits, as it always was on Postgres and MySQL with `tx.repository()`. Saving one held from outside writes what the
+  application has changed on it. Such a change shows on that object to whoever else holds it, before the commit too: it is the
+  application's own. After a failure, an instance is what it would be without the transaction, with the application's changes as ones that
+  aren't saved; it stays the one that `get()` serves, unless it was made in there. In a database's transaction the manager's own
+  repositories still read what is committed, and refuse to patch.
+- What still runs of a transaction inside another that has failed is refused what it goes on to write, for it would be stored with the outer
+  one. After the outermost has ended it isn't: a timer that was started in a callback may write for as long as the process runs.
+
 A transaction on a store that writes it in one flush at the end (every one but Postgres and MySQL) is refused where what
 its patches and `removeWhere()` went by has changed: `TransactionConflictError`. For each record that is: that it is there, the fields that the
 guard or filter names, those that `inc`, `push` or an expression computes from, all of them with `{ returning: true }`, and for
-an `upsert()` that inserts under a uuid it was given, that there is none. The store compares them in the flush, as nobody else can write
+a `create()`, or an `upsert()` that inserts under a uuid it was given, that there is none. The store compares them in the flush, as nobody else can write
 (`queueCheck`).
 
 - Reason: a guard that lets too many through, or an increment that is lost, does so without a word. Waiting for a lock instead
@@ -87,7 +102,7 @@ filter down to the store, which judges it in one step with the removal.
   persist, stay.
 - In a write-batching transaction (in memory, IndexedDB, SQLite, Mongo) such a cascade is worked out before the
   commit, so there the records matching go as the transaction read them; and one of what they cascade to that has been
-  moved on by then fails the transaction (`REMOVAL_CONDITION`), which stores nothing.
+  moved on by then fails the transaction, which stores nothing (`TransactionConflictError`: `retries` runs it again).
 - On a Mongo without transactions, two callers that remove the same records at the same moment may both count
   them.
 

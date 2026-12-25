@@ -334,8 +334,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private readonly taken = new Set<object>();
   /** Of such a one: the instances that the manager's repository has handed out. They go on to be the records' there (`handOver`). */
   private readonly handed = new Set<object>();
-  /** While a transaction inside or beside is stored: the instances its repository is about to hand over to this one (`handOver`). */
-  private arriving: ((uuid: Uuid) => Record_ | undefined) | undefined;
+  /** The repositories of transactions that are being stored, or are about to be done inside this one's: they hand their instances over to this. */
+  private readonly arriving = new Set<Repository<P>>();
   private readonly softDelete: SoftDeleteConfig | null;
   /** Names of computed/virtual fields — never stored, so filtering/sorting by one is rejected early. */
   private readonly computedFields: ReadonlySet<string>;
@@ -667,7 +667,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
             ? target.embeddedOf(item, kept)
             : undefined
           : typeof item === "string"
-            ? (target.cache.getInstance(item) ?? target.arriving?.(item))
+            ? (target.cache.getInstance(item) ?? target.arrivingOf(item))
             : undefined;
       if (!instance) return undefined;
       found.push(instance as Record_);
@@ -1040,7 +1040,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * Insert-only write: `create(data, { onConflict })` never overwrites. `"fail"` (default) throws if
    * the uuid already exists (a `UniqueConstraintError` on every backend); `"ignore"` leaves the existing record alone and resolves
    * `{ inserted: false }` (create-if-absent counters, link-once). Persists immediately; to batch it
-   * with other writes use `queueCreate` + `persist()`.
+   * with other writes use `queueCreate` + `persist()`. In a transaction whose writes wait for its end, what it answers is held to that
+   * (`TransactionConflictError`, where somebody else has made the record by then).
    */
   async create(
     data: Partial<InferModel<P>> = {},
@@ -2626,7 +2627,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   async runWindow(plan: WindowPlan, options?: ReadOptions): Promise<InferModel<P>[] | null> {
     const there = this.there("reading");
-    if (there) return there.runWindow(plan, options);
+    if (there) return this.handOut(there, await there.runWindow(plan, options));
     this.guardOrder(plan.order);
     for (const path of plan.partitionBy.flatMap(valueNodePaths)) this.guardArrayPath(path);
     if (!isWindowing(this.backend)) return null;
@@ -4006,7 +4007,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return active.resolve(this.modelName) as Repository<P> | undefined;
   }
 
-  /** Pass on what the transaction's repository `there` answers: if this is the manager's, the instances go on to be the records' here (`takeOver`). */
+  /** Pass on what the transaction's repository `there` answers: if this is the manager's, the instances go on to be the records' here (`handOver`). */
   private handOut<Found extends object | null | ReadonlyArray<object>>(there: Repository<P>, found: Found): Found {
     if (!this.active && found) for (const instance of Array.isArray(found) ? found : [found]) there.handed.add(instance as object);
     return found;
@@ -4172,7 +4173,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   /** The record's instance isn't served any more. (That of a transaction's repository is, if that is taken back: `giveBack`.) */
   private evict(uuid: Uuid): void {
     const instance = this.cache.getInstance(uuid) as Record_ | undefined;
-    if (this.active || this.arriving) this.letGo(uuid);
+    if (this.active || this.arriving.size) this.letGo(uuid);
     if (this.active && instance) this.evicted.set(instance, uuid);
     for (const [guest, { dirty }] of this.saves) if (!dirty && guest.uuid === uuid) this.outlived.add(guest);
     this.cache.deleteInstance(uuid);
@@ -4236,12 +4237,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         else cache.deleteBaseline(uuid);
       });
     }
-    outer.arriving = (uuid) => {
-      const instance = this.cache.getInstance(uuid) as Record_ | undefined;
-      return instance && (outer.active || this.handed.has(instance)) ? instance : undefined;
-    };
+    outer.arriving.add(this);
     return () => {
-      outer.arriving = undefined;
+      outer.arriving.delete(this);
       for (const putBack of undo) putBack();
     };
   }
@@ -4279,7 +4277,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (outer.active || this.handed.has(instance)) this.moveTo(outer, instance);
       else if (outer.cache.getInstance(uuid) !== instance) this.letGo(uuid);
     }
-    outer.arriving = undefined;
+    outer.arriving.delete(this);
     if (!outer.active) return;
     for (const [instance, saved] of this.own) noteEdits(outer.own, instance, saved);
     for (const [instance, uuid] of this.evicted) outer.evicted.set(instance, uuid);
@@ -4287,6 +4285,15 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     for (const instance of this.handed) outer.handed.add(instance);
     for (const [uuid, stored] of this.stored) if (!outer.stored.has(uuid) || outer.stored.get(uuid) === null) outer.stored.set(uuid, stored);
     for (const [uuid, isGone] of this.removed) outer.removed.set(uuid, isGone);
+  }
+
+  /** The record's instance that a transaction which is being stored is about to hand over to this repository. */
+  private arrivingOf(uuid: Uuid): Record_ | undefined {
+    for (const { cache, handed } of this.arriving) {
+      const instance = cache.getInstance(uuid) as Record_ | undefined;
+      if (instance && (this.active || handed.has(instance))) return instance;
+    }
+    return undefined;
   }
 
   /** The record's instance, if there is one, isn't in the identity map any more, or not for long: it goes by what it shows from now on. */

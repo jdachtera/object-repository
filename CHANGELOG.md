@@ -132,8 +132,8 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   `feedResume.maxBytes` and `feedResume.maxDropped`. See [docs/deployment.md](docs/deployment.md). For adapters
   of one's own, optional: `TransportAdapter.published(event, ctx)` and `report(error, request, ctx)`.
 - `orm.transaction(fn, { retries })` runs the callback again, in a new transaction, when it was lost to a concurrent one: a
-  `TransactionConflictError`, or a deadlock or serialization failure of Postgres or MySQL. 0 unless told, for the callback runs
-  again with all it does. The pause before it grows each time.
+  `TransactionConflictError`, or a deadlock, a serialization failure or a `PatchContentionError` on Postgres or MySQL. 0 unless
+  told, for the callback runs again with all it does. The pause before it grows each time.
 - `tx.transaction(fn)`: a transaction inside `tx`, also where there is no `AsyncLocalStorage` (a browser).
 - `SyncBackend` takes checks (`queueCheck`) where its local store does, so a transaction or a `PolicyBackend` over it can't be
   passed by between its read and its write.
@@ -374,8 +374,8 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 ### Changed
 
 - On SQLite, D1, IndexedDB, Mongo and in memory, `orm.transaction()` rejects with a `TransactionConflictError`
-  (`TRANSACTION_CONFLICT`) and stores nothing where another writer has changed what its `patch()`, `patchWhere()`, `removeWhere()` and
-  `upsert()` went by: a guard's fields, an incremented one, or that the record is there. Ten transactions that each spent the last ten credits
+  (`TRANSACTION_CONFLICT`) and stores nothing where another writer has changed what its `patch()`, `patchWhere()`, `removeWhere()`,
+  `upsert()` and `create()` went by: a guard's fields, an incremented one, or that the record is there, or isn't. Ten transactions that each spent the last ten credits
   behind a guard all succeeded, and increments were lost.
 - An `orm.transaction()` inside another of the same manager is a part of it on every engine: stored with the outermost one, rolled
   back with it, and by itself if its callback throws. It was a transaction of its own, which stayed committed when the outer one
@@ -563,15 +563,22 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 - Several `patch()` calls made at once in one transaction on Postgres could lose increments.
 - On Postgres and MySQL, a write still running when a transaction's callback threw (one of several in a `Promise.all()`, say) could be
   sent after the rollback, and was stored.
-- An instance that a transaction had changed by a `patch()` kept that when the transaction failed, and its next save stored it.
-- On Mongo, or with `readThrough: true`, saving one field of a record could take back what another request's open transaction had patched
-  in another field of it.
+- An instance that a transaction had changed by a `patch()`, removed softly or restored kept that when the transaction failed, and its next
+  save stored it. It is as if the transaction hadn't run now, with what the application has changed on it.
+- On SQLite, D1, IndexedDB and in memory, the manager's `get()` showed other requests what an open transaction had patched, and what they
+  saved on top of it stayed when that rolled back. On Mongo, or with `readThrough: true`, saving one field of a record could take back what
+  another request's open transaction had patched in another field of it. A transaction works on instances of its own now
+  ([DECISIONS.md](docs/DECISIONS.md#1-transaction-scope)).
+- Saved with `tx.repository()`, an instance from outside lost its references to records that aren't there any more.
+- After a transaction, `get()` or an instance could go on showing an old value of a field that the transaction's own repository or another
+  writer had written meanwhile.
+- MySQL on one connection: writes that two managers made at the same moment in one transaction failed with "SAVEPOINT … does not exist".
+- Of three `upsert()` calls at once that made one record, some were answered an object that wasn't the record's instance, and saving it
+  deleted fields.
 - In a transaction on SQLite, D1, IndexedDB, Mongo and in memory, a commit of somebody else to another field of a record made the
   transaction's repositories show it without the transaction's own patches. `onDelete` didn't see references written in the same
   transaction: `restrict` let the removal through, and `cascade` left the record. A second cascade over one record was refused on D1 and
   with a `SyncBackend`, which also lost an edit where `save()` and `restore()` of one record met in a transaction.
-- After two transactions at once that wrote different fields of a record, the manager's `get()` went on serving an old value of one of
-  them (SQLite, D1).
 - `upsert()` on Postgres and MySQL read without a lock: of two that claimed one record by `match`, both did, and one that another
   transaction was removing came back with its old values. It resolved to nothing where `set` moved the record out of its own `match`.
 - `patch()` of a record that another writer was just making, or had just removed, could resolve to that record although it had written

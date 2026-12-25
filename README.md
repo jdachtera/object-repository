@@ -63,6 +63,14 @@ instance from outside keeps what the lost run has changed on it), and do what is
 after the transaction. What `get()` and queries read isn't held on any store: put what has to be so
 into the guard, and use a unique key to catch a racing insert.
 
+What the callback reads or makes are instances of the transaction's own, also through the outer repositories (`users.patch()`):
+nobody else sees them change. An instance you hold from outside takes the new values when the transaction commits, but for a field you
+have changed on it and not saved. If the transaction fails, it is as if that hadn't run, and what your code has changed on it, and
+saved in there, is a change that isn't saved. A callback fails as soon as one of several in a `Promise.all()` does, while the others run
+on. What these write after that is refused where they use `tx.repository()`, or are part of a transaction inside another. In an outermost
+one, a write through the outer repositories then is one of its own, and stored: use `tx.repository()` there, or wait for
+all of them with `Promise.allSettled()`.
+
 An `orm.transaction()` inside another is a part of it: it sees what that has written, and is stored when the outermost one
 commits. If its callback throws, only its own writes are taken back, and the outer one can catch that and go on. (A
 savepoint on Postgres and MySQL.) What the outer one writes while an inner one runs waits for its end. `tx.transaction(fn)` does

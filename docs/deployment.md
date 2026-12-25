@@ -332,7 +332,7 @@ See [MIGRATIONS.md](MIGRATIONS.md).
 - **Guards.** What must hold however many requests come at once (credits, stock, one coupon a customer) is a guarded
   `patch()`/`patchWhere()`, or a unique key. In an `orm.transaction` the guard holds as well: on Postgres and MySQL the
   second transaction waits for the first, and on the other stores it is refused at its end with a `TransactionConflictError`.
-  Give those that meet `{ retries: 5 }`, and keep them short. That is enough for some twenty that want one record at the same
+  Give those that meet `{ retries: 5 }` (it serves for a deadlock, and for a uuid that two make at once, too), and keep them short. That is enough for some twenty that want one record at the same
   moment; for more, a single `patch()` never has to be run again. Write the records of a transaction in one order, by uuid say:
   two that lock the same rows in opposite ones are a deadlock, which Postgres takes a second to notice (`deadlock_timeout`), each
   time. What the callback has read with `get()` or a query and compares by itself is held on no store. For transactions over several

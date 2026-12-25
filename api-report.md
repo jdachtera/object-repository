@@ -601,7 +601,7 @@ class RemovalConditionError
   static prepareStackTrace: (err: Error, stackTraces: CallSite[]) => any
   static stackTraceLimit: number
 class Repository<P extends PropertyMap>
-  new<P extends PropertyMap>(modelName: string, properties: P, backend: Backend<JsonObject>, ctx: Context, resolve: RelationResolver, timestamps?: TimestampFields | null, softDelete?: SoftDeleteConfig | null, generateId?: () => string, txGuard?: { state: TransactionState; scoped: boolean; pending?: PendingWrites | undefined; active?: ActiveTransaction | undefined; } | undefined, windows?: WindowState | null, readThrough?: boolean, indexes?: readonly IndexSpec[]) => Repository<P>
+  new<P extends PropertyMap>(modelName: string, properties: P, backend: Backend<JsonObject>, ctx: Context, resolve: RelationResolver, timestamps?: TimestampFields | null, softDelete?: SoftDeleteConfig | null, generateId?: () => string, txGuard?: { state: TransactionState; pending?: PendingWrites | undefined; active?: ActiveTransaction | undefined; } | undefined, windows?: WindowState | null, readThrough?: boolean, indexes?: readonly IndexSpec[]) => Repository<P>
   readonly modelName: string
   readonly properties: P
   readonly indexes: readonly IndexSpec[]
@@ -648,8 +648,15 @@ class Repository<P extends PropertyMap>
   adoptMigratedValues(before: Map<string, JsonObject>) => Promise<void>
   reloadBaselines() => Promise<void>
   windowsChanged() => void
+  follow(uuid: string) => void
+  expect(outer: Repository<P>) => () => void
+  handOver(outer: Repository<P>) => void
+  giveBack(read: (uuids: string[]) => Promise<JsonObject[]>) => Promise<void>
+  refresh(uuids: Iterable<string>) => Promise<void>
+  rememberSaves(outer: Repository<P>) => void
+  known(uuid: string) => JsonObject | undefined
+  noteCommitted(flush: Batch, uuid: string, { record, dirty }: HeldRecord) => void
   settleRemovals() => Promise<void>
-  takeOver(written: ReadonlyMap<string, HeldRecord | null>, active: ActiveTransaction, isQueued?: boolean) => void
 class RepositoryManager
   new(options?: RepositoryManagerOptions) => RepositoryManager
   ready() => Promise<void>
@@ -1465,6 +1472,8 @@ interface SqlExecutor
   runWith?: ((settings: Readonly<Record<string, string>>, sql: string, params: unknown[]) => Promise<Record<string, unknown>[]>) | undefined
   transactionOpen?: (() => Promise<boolean>) | undefined
   savepoint?: (<T>(fn: (tx: SqlExecutor) => Promise<T>, name: string) => Promise<T>) | undefined
+  inOneGo?: (<T>(write: () => Promise<T>, name: string) => Promise<T>) | undefined
+  isAround?: (() => boolean) | undefined
 interface SqlRawQuery
   sql: string
   params?: unknown[] | undefined
@@ -1635,6 +1644,7 @@ interface MongoCollection
   bulkWrite(operations: readonly object[], options?: MongoWriteOptions | undefined) => Promise<unknown>
   updateOne(filter: MongoFilter, update: object, options?: { upsert?: boolean | undefined; } | undefined) => Promise<unknown>
   updateMany(filter: MongoFilter, update: object) => Promise<unknown>
+  findOneAndUpdate?: ((filter: MongoFilter, update: object, options: object) => Promise<unknown>) | undefined
   dropIndex?: ((name: string) => Promise<unknown>) | undefined
   listIndexes?: ((options?: { readPreference?: "primary" | undefined; } | undefined) => MongoCursor) | undefined
 interface MongoCursor
@@ -3126,7 +3136,7 @@ class RemovalConditionError
   static prepareStackTrace: (err: Error, stackTraces: CallSite[]) => any
   static stackTraceLimit: number
 class Repository<P extends PropertyMap>
-  new<P extends PropertyMap>(modelName: string, properties: P, backend: Backend<JsonObject>, ctx: Context, resolve: RelationResolver, timestamps?: TimestampFields | null, softDelete?: SoftDeleteConfig | null, generateId?: () => string, txGuard?: { state: TransactionState; scoped: boolean; pending?: PendingWrites | undefined; active?: ActiveTransaction | undefined; } | undefined, windows?: WindowState | null, readThrough?: boolean, indexes?: readonly IndexSpec[]) => Repository<P>
+  new<P extends PropertyMap>(modelName: string, properties: P, backend: Backend<JsonObject>, ctx: Context, resolve: RelationResolver, timestamps?: TimestampFields | null, softDelete?: SoftDeleteConfig | null, generateId?: () => string, txGuard?: { state: TransactionState; pending?: PendingWrites | undefined; active?: ActiveTransaction | undefined; } | undefined, windows?: WindowState | null, readThrough?: boolean, indexes?: readonly IndexSpec[]) => Repository<P>
   readonly modelName: string
   readonly properties: P
   readonly indexes: readonly IndexSpec[]
@@ -3173,8 +3183,15 @@ class Repository<P extends PropertyMap>
   adoptMigratedValues(before: Map<string, JsonObject>) => Promise<void>
   reloadBaselines() => Promise<void>
   windowsChanged() => void
+  follow(uuid: string) => void
+  expect(outer: Repository<P>) => () => void
+  handOver(outer: Repository<P>) => void
+  giveBack(read: (uuids: string[]) => Promise<JsonObject[]>) => Promise<void>
+  refresh(uuids: Iterable<string>) => Promise<void>
+  rememberSaves(outer: Repository<P>) => void
+  known(uuid: string) => JsonObject | undefined
+  noteCommitted(flush: Batch, uuid: string, { record, dirty }: HeldRecord) => void
   settleRemovals() => Promise<void>
-  takeOver(written: ReadonlyMap<string, HeldRecord | null>, active: ActiveTransaction, isQueued?: boolean) => void
 class RepositoryManager
   new(options?: RepositoryManagerOptions) => RepositoryManager
   ready() => Promise<void>
