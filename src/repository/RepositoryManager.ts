@@ -627,7 +627,9 @@ export class RepositoryManager {
             unit.finish();
             outer.pending.adopt(active.pending);
             // (As it is with what the outer one has written meanwhile.)
-            followers.forEach((repository, i) => repository.takeOver(new Map(written[i]!.map((uuid) => [uuid, outer.unit!.row(repository.modelName, uuid)!])), outer));
+            for (const [i, repository] of followers.entries()) {
+              repository.takeOver(new Map(written[i]!.map((uuid) => [uuid, outer.unit!.row(repository.modelName, uuid)!])), outer);
+            }
             return result;
           }
           const { result, pending } = await this.inDatabase(outer.backend, outer.pending, fn, outer);
@@ -650,8 +652,11 @@ export class RepositoryManager {
     outer?: ActiveTransaction
   ): Promise<{ result: T; pending: PendingWrites }> {
     const pending = tracker.begin();
-    const run = (txBackend: Backend) =>
-      this.run({ owner: this.txState, mode: "interactive", backend: txBackend, pending, store: pending.store, began: QueryCache.events, turns: new Turns(), repositories: new Map(), written: outer && new Map() }, fn, outer);
+    const run = (txBackend: Backend) => {
+      const { store } = pending;
+      const parts = { store, began: QueryCache.events, turns: new Turns(), repositories: new Map(), written: outer && new Map() };
+      return this.run({ owner: this.txState, mode: "interactive", backend: txBackend, pending, ...parts }, fn, outer);
+    };
     // (One of somebody's own whose transactions know of none inside them: what fails takes the whole of it back.)
     const isNestable = !outer || (isTransactional(backend) && backend.capabilities.transactions);
     try {

@@ -55,7 +55,7 @@ function on(list: readonly Engine[], title: string, run: (backend: Backend) => P
       }
       void name;
     },
-    Number(process.env.TXC_TIMEOUT ?? 60_000)
+    60_000
   );
 }
 
@@ -424,6 +424,31 @@ describe("what a transaction's repositories show of a record", () => {
       accounts.save(a);
     });
     expect(await stored()).toMatchObject({ credits: 28, n: 20, rate: 0.5 });
+  });
+
+  on(batching, "is all of what its repositories have patched at once", async (backend) => {
+    const { orm, accounts, stored } = await boot(backend);
+    await orm.transaction(async (tx) => {
+      await Promise.all([accounts.get("a"), mine(tx).get("a")]);
+      await Promise.all([accounts.patch("a", { credits: inc(1) }), mine(tx).patch("a", { credits: inc(1) }), accounts.patch("a", { n: inc(3) })]);
+      const a = (await mine(tx).get("a"))!;
+      expect([a.credits, a.n]).toEqual([12, 3]);
+      a.n += 1;
+      mine(tx).save(a);
+    });
+    expect(await stored()).toMatchObject({ credits: 12, n: 4 });
+  });
+
+  on(every.filter(isolates), "is a record made again, when an instance of the one before is saved in a field", async (backend) => {
+    const { orm, accounts, stored } = await boot(backend);
+    const before = (await accounts.get("a"))!;
+    await orm.transaction(async (tx) => {
+      await mine(tx).remove((await mine(tx).get("a"))!).persist();
+      await mine(tx).save(mine(tx).createInstance({ uuid: "a", name: "again", nick: "again", n: 1, credits: 100 })).persist();
+      before.n = 7;
+      await accounts.save(before).persist();
+    });
+    expect(await stored()).toMatchObject({ name: "again", n: 7, credits: 100 });
   });
 });
 

@@ -583,6 +583,9 @@ list says so.
   backend `takePending()` / `restorePending()`; decorators forward them. `changes()` must report every
   write the backend commits, and native writes (`patch`, `patchMany`, `upsert`) emit a `saved` event per
   record.
+- `patch()` resolves to how many records it wrote (0 or 1), and `upsert()` to the uuid of the one it wrote. Both may still resolve to
+  nothing: then a `patch()` of a record that is gone isn't noticed, and an `upsert()` whose `set` moves the record out of its own
+  `match` resolves to nothing as well. A decorator passes on what it is given.
 - `remove(model, record, ctx, where?, unmet?)` may name a filter the record has to match to be removed, judged
   in the flush. What isn't removed is left out of `PersistResult.removed`, or with `unmet: "fail"` fails the flush
   with a `RemovalConditionError`. `removeWhere()` relies on it: a backend that ignores the arguments removes a record

@@ -482,6 +482,30 @@ describe("an instance held in the outer transaction", () => {
     });
     expect(await stored()).toBe("");
   });
+
+  on("is live again where the outer one's repository restores what one inside has removed softly", async (backend) => {
+    const softly = () => {
+      const orm = new RepositoryManager({ backend });
+      return { orm, notes: orm.define({ name: "txn_soft", properties: { n: integer(), m: integer() }, softDelete: true }) };
+    };
+    const { orm, notes } = softly();
+    await orm.ready();
+    await notes.save(notes.createInstance({ uuid: "s", n: 1, m: 0 })).persist();
+    const its = (tx: TransactionScope) => tx.repository<typeof notes>("txn_soft");
+    await orm.transaction(async (tx) => {
+      const own = its(tx);
+      await own.patch("s", { n: 2 });
+      await tx.transaction(async (inner) => {
+        await its(inner).removeWhere(eq("uuid", "s"));
+        const back = (await own.restore("s"))!;
+        expect([back.n, back.deletedAt ?? null, (await own.get("s")) === back, (await its(inner).get("s"))?.n]).toEqual([2, null, true, 2]);
+        back.m = 9;
+        await own.save(back).persist();
+      });
+      expect(await own.get("s")).toMatchObject({ n: 2, m: 9 });
+    });
+    expect(await softly().notes.get("s")).toMatchObject({ n: 2, m: 9 });
+  }, [...every, ...layered].filter(({ name }) => name !== "a server"));
 });
 
 /** `run`, while a transaction inside `tx` is open: that has done `during`, and goes on for a while, and then `fails` or not. */

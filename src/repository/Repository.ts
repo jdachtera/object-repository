@@ -2025,7 +2025,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
     // Return the freshly persisted instance (re-read so relations/decoding are consistent). By its uuid: `set` may have changed
     // what `match` goes by.
-    const [result] = written.uuid === undefined ? await this.runQuery(plan) : await this.loadMany([written.uuid], { refresh: this.readsThrough(), includeDeleted: true });
+    const [result] =
+      written.uuid === undefined
+        ? await this.runQuery(plan)
+        : await this.loadMany([written.uuid], { refresh: this.readsThrough(), includeDeleted: true });
     return (result ?? written.record) as InferModel<P>;
   }
 
@@ -2034,7 +2037,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * then, if it still matches. So of two that want the same (`and(eq("uuid", id), eq("state", "free"))`) one gets it, and one that has been
    * removed isn't brought back with its old values. Where it doesn't match any more, the next that does is taken, or a new one made.
    */
-  private async upsertAsStored(backend: Backend & RewritingBackend, plan: QueryPlan, set: Partial<InferModel<P>>, insertData: Record_): Promise<{ uuid: Uuid; record: Record_ }> {
+  private async upsertAsStored(
+    backend: Backend & RewritingBackend, plan: QueryPlan, set: Partial<InferModel<P>>, insertData: Record_
+  ): Promise<{ uuid: Uuid; record: Record_ }> {
     const filter = parse(plan.where);
     const ops = this.upsertOps(set);
     const dirty = dirtyHint(this.patchedFields(ops));
@@ -2087,7 +2092,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const property = this.properties[name] as AnyProperty | undefined;
       if (property?.kind !== "scalar") continue;
       const given = value === undefined && property.hasDefault ? property.makeDefault() : value;
-      if (given === undefined && property.required) throw new ValidationError([{ message: `Field "${name}" is required on "${this.modelName}".`, path: [name] }]);
+      if (given === undefined && property.required) {
+        throw new ValidationError([{ message: `Field "${name}" is required on "${this.modelName}".`, path: [name] }]);
+      }
       spec[name] = given === undefined ? unset() : { kind: "set", value: property.encode(property.validate(given)) as JsonValue };
     }
     const ops = deriveOps(this.derived, this.mirrorOps(spec));

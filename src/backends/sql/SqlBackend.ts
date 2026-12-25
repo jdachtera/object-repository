@@ -2603,7 +2603,8 @@ export class SqlBackend
   private async patchByCompareAndSet(model: string, plan: QueryPlan, ops: Record<string, PatchOp>, ctx: Context): Promise<JsonObject[]> {
     const candidates = await this.queryUuids({ ...plan, where: withoutValueExpressions(plan.where) }, ctx);
     const columns = this.columns(model);
-    const goneBy = new Set([...namedPaths(plan.where), ...Object.values(ops).flatMap((op) => (op.kind === "setExpr" ? namedPaths(op.value) : []))].map((path) => path.split(".")[0]!));
+    const computedFrom = Object.values(ops).flatMap((op) => (op.kind === "setExpr" ? namedPaths(op.value) : []));
+    const goneBy = new Set([...namedPaths(plan.where), ...computedFrom].map((path) => path.split(".")[0]!));
     goneBy.delete("uuid");
     const written: JsonObject[] = [];
     for (const uuid of candidates) {

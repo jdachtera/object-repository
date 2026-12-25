@@ -80,6 +80,28 @@ describe("SyncBackend under orm.transaction", () => {
     const pushed = (await server.pull(null, ctx)).changes.at(-1)!;
     expect(pushed.fieldVersions!.slug).toBe(seeded.slug);
   });
+
+  for (const fieldLevel of [false, true]) {
+    it(`a record saved and restored in one transaction keeps the edit (${fieldLevel ? "field by field" : "whole records"})`, async () => {
+      for (const persists of [false, true]) {
+        const server = new InMemorySyncTarget();
+        const device = new SyncBackend({ local: new InMemoryBackend(), remote: server, nodeId: "A", fieldLevel });
+        const orm = new RepositoryManager({ backend: device });
+        const notes = orm.define({ name: "Note", properties: { text: text(), n: integer() }, softDelete: true, timestamps: true });
+        const note = notes.createInstance({ uuid: "a", text: "first", n: 1 });
+        await notes.save(note).persist();
+        await orm.transaction(async () => {
+          note.n = 100;
+          notes.save(note);
+          if (persists) await notes.persist();
+          expect((await notes.restore("a"))?.n).toBe(100);
+        });
+        await device.reconcile(ctx);
+        expect((await notes.get("a"))?.n).toBe(100);
+        expect((await server.pull(null, ctx)).changes.at(-1)!.record).toMatchObject({ text: "first", n: 100 });
+      }
+    });
+  }
 });
 
 describe("what a transaction's patches went by, over a replica", () => {
