@@ -102,7 +102,12 @@ function sharedExecutor(connection: MySqlConnection): SqlExecutor {
     }
   });
   /** In a transaction, one inside it takes its turn among all that is joined to it on the connection. */
-  const inside = (nested: Nested): SqlExecutor => ({ run, savepoint: (fn) => nested((inner) => fn(inside(inner))) });
+  const inside = (nested: Nested): SqlExecutor => ({
+    run,
+    savepoint: (fn) => nested.run((inner) => fn(inside(inner))),
+    inOneGo: (fn, name) => nested.write(fn, name),
+    isAround: () => nested.isAround()
+  });
   return { run, transaction: (fn, options) => inTurn((nested) => fn(inside(nested)), options) };
 }
 

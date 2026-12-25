@@ -84,11 +84,12 @@ class Searches {
   }
 }
 
-/** What runs statements in the transaction that is open on the connection. `savepoint`: how one inside it is run. */
-const inTransaction = (query: Query, searches: Searches, savepoint?: SqlExecutor["savepoint"]): SqlExecutor => ({
+/** What runs statements in the transaction that is open on the connection. `shared`: how one inside it is run, where that isn't its alone. */
+const inTransaction = (query: Query, searches: Searches, shared?: Pick<SqlExecutor, "savepoint" | "isAround">): SqlExecutor => ({
   run: async (sql, params) => (await query(sql, params)).rows,
   runWith: (settings, sql, params) => searches.run(async () => readInTransaction(query, await set(query, settings), sql, params)),
-  savepoint: savepoint ?? ((fn, name) => inSavepoint((sql) => query(sql, []), name, () => fn(inTransaction(query, searches)), () => searches.done()))
+  savepoint: (fn, name) => inSavepoint((sql) => query(sql, []), name, () => fn(inTransaction(query, searches)), () => searches.done()),
+  ...shared
 });
 
 /** A read under settings in a transaction of its own. */
@@ -165,7 +166,8 @@ function sharedExecutor(client: PgClient): SqlExecutor {
     }
   });
   /** In a transaction, one inside it takes its turn among all that is joined to it on the connection. */
-  const inside = (nested: Nested): SqlExecutor => inTransaction(query, searches, (fn) => nested((inner) => fn(inside(inner))));
+  const inside = (nested: Nested): SqlExecutor =>
+    inTransaction(query, searches, { savepoint: (fn) => nested.run((inner) => fn(inside(inner))), isAround: () => nested.isAround() });
 
   /** A search, in the transaction that is open on the connection, or else in one of its own. */
   const readShared = async (settings: Settings, sql: string, params: unknown[]) => {

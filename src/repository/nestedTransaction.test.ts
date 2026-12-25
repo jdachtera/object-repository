@@ -25,7 +25,7 @@ import { InProcessTransport } from "../transport/InProcessTransport.js";
 import { RemoteBackend } from "../transport/RemoteBackend.js";
 import { SyncBackend } from "../sync/SyncBackend.js";
 import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
-import type { Backend } from "../core/Backend.js";
+import { isTransactional, type Backend } from "../core/Backend.js";
 import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
 
 const PG_URL = process.env.PG_URL ?? "postgres://test:test@127.0.0.1:5432/test";
@@ -109,6 +109,7 @@ async function boot(backend: Backend, readThrough?: boolean) {
   return { orm, items, parts, stored, storedParts };
 }
 const nameOf = (running: Promise<unknown>) => running.then(() => "done", (error: Error) => (error.name === "Error" ? error.message : error.name));
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const failing = async (message = "inner"): Promise<never> => {
   throw new Error(message);
 };
@@ -323,6 +324,50 @@ describe("a transaction inside a transaction", () => {
     await expect(outermost.transaction(async () => {})).rejects.toThrow(/after the transaction ended/);
     await orm.transaction((tx) => mine(tx).patch("a", { n: inc(1) })); // one of its own
     expect(await stored()).toBe("a3 b1 c1");
+  });
+
+  on("that has failed: what still runs of it is refused while the outermost is open, and is on its own after that", async (backend) => {
+    const { orm, items, stored } = await boot(backend);
+    const isDatabase = isTransactional(backend) && backend.capabilities.transactions;
+    let go!: () => void;
+    const gate = new Promise<void>((resolve) => (go = resolve));
+    let end!: () => void;
+    const over = new Promise<void>((resolve) => (end = resolve));
+    const left: Array<Promise<string>> = [];
+    const late: Array<Promise<string>> = [];
+    await orm.transaction(async (tx) => {
+      const own = mine(tx);
+      const reserve = (uuids: string[]) => tx.transaction(async (inner) => {
+        for (const uuid of uuids) await mine(inner).get(uuid);
+        await Promise.all([failing("out of stock"), ...uuids.map(async (uuid) => {
+          const steps = [
+            () => own.patch(uuid, { n: inc(-1) }),
+            async () => own.save(own.createInstance({ uuid: "c" })).persist(),
+            () => own.removeWhere(eq("uuid", uuid)),
+            () => tx.transaction((again) => mine(again).patch(uuid, { n: inc(-1) })),
+            () => orm.transaction((again) => mine(again).patch(uuid, { n: inc(-1) })),
+            ...(isDatabase ? [] : [() => items.patch(uuid, { n: inc(-1) }), async () => items.save(items.createInstance({ uuid: "c" }))])
+          ];
+          await gate;
+          left.push(...steps.map((step) => nameOf(step())));
+        })]);
+      });
+      const poll = () => tx.transaction(async () => {
+        late.push(nameOf(over.then(() => items.patch("b", { m: inc(1) }))));
+        await failing("poller");
+      });
+      expect(await nameOf(poll())).toBe("poller");
+      expect(await nameOf(reserve(["a", "b"]))).toBe("out of stock");
+      go();
+      await sleep(5);
+      expect((await Promise.all(left)).filter((outcome) => !/after the transaction it is part of had failed/.test(outcome))).toEqual([]);
+      expect(left.length).toBeGreaterThan(9);
+      await own.create({ uuid: "order", name: "order", n: 1 });
+    });
+    expect(await stored()).toBe("a1 b1 order1");
+    end();
+    expect(await Promise.all(late)).toEqual(["done"]);
+    expect((await items.get("b"))!.m).toBe(1);
   });
 });
 
@@ -590,6 +635,23 @@ describe("the writes that a callback has begun and not waited for", () => {
     });
   }
 
+  on("are waited for where it returns, a create() too, and made one after the other with those of one inside", async (backend) => {
+    const { orm, stored } = await boot(backend);
+    const answers: unknown[] = [];
+    await orm.transaction(async (tx) => {
+      const inner = tx.transaction(async (one) => {
+        await mine(one).create({ uuid: "c", name: "c", n: 1 });
+        await sleep(3);
+      });
+      await sleep(1);
+      const again = mine(tx).create({ uuid: "c", name: "c", n: 2 }, { onConflict: "ignore" });
+      await inner;
+      answers.push((await again).inserted, (await mine(tx).get("c"))!.n);
+      void mine(tx).create({ uuid: "d", name: "d", n: 1 }).then(({ inserted }) => answers.push(inserted));
+    });
+    expect([answers, await stored()]).toEqual([[false, 1, true], "a1 b1 c1 d1"]);
+  });
+
   on("go with it where it returns, but for those begun after that", async (backend) => {
     const { orm, stored } = await boot(backend);
     const running: Array<Promise<string>> = [];
@@ -706,6 +768,50 @@ describe("another manager's transaction over the same store", () => {
     expect(await nameOf(running)).toBe("back");
     expect(await stored()).toBe("a1 b1 t1");
   }, [...every, ...layered].filter(({ name }) => !name.includes("one connection"))); // (there theirs is a savepoint of the first)
+
+  on("doesn't wait for ones of the first manager that wait for it in turn, on one connection", async (backend) => {
+    const { orm, items, stored } = await boot(backend);
+    const theirs = define(backend);
+    await theirs.orm.ready();
+    const isDatabase = isTransactional(backend) && backend.capabilities.transactions;
+    /** Theirs, in which more is asked for of the first one's: by then, that has another one inside whose turn it is. */
+    const inTheirs = (own: Items, ask: (own: Items) => Promise<unknown>) => theirs.orm.transaction(async (other) => {
+      await mine(other).patch("b", { n: inc(1) });
+      await sleep(6);
+      await ask(own);
+    });
+    const beside = async (tx: TransactionScope, ask: (own: Items) => Promise<unknown>, ms: number) => {
+      const own = mine(tx);
+      const one = async (): Promise<unknown> => (await sleep(ms), tx.transaction((inner) => mine(inner).patch("a", { n: inc(1) })));
+      await Promise.all([inTheirs(own, ask), one(), own.patch("a", { m: inc(1) }), one()]);
+    };
+    const asked: Array<(own: Items) => Promise<unknown>> = [
+      () => orm.transaction((inner) => mine(inner).patch("a", { n: inc(1) })),
+      (own) => own.patch("a", { n: inc(1) }),
+      (own) => own.save(own.createInstance({ uuid: "c", name: "c", n: 1 })).save(own.createInstance({ uuid: "d", name: "d", n: 1 })).persist()
+    ];
+    if (!isDatabase) asked.push(() => items.patch("a", { n: inc(1) }));
+    for (const ms of [0, 2, 8]) for (const ask of asked) await orm.transaction((tx) => beside(tx, ask, ms));
+    const [times, more] = [3 * asked.length, 3 * (asked.length - 1)];
+    expect(await stored()).toBe(`a${1 + 2 * times + more} b${1 + times} c1 d1`);
+  }, every);
+
+  on("and the first one's writes at the same time are all stored", async (backend) => {
+    const { orm, stored } = await boot(backend);
+    const theirs = define(backend);
+    await theirs.orm.ready();
+    for (let round = 0; round < 4; round++) {
+      const save = async (tx: TransactionScope, uuid: string) => {
+        const own = mine(tx);
+        const parts = [1, 2, 3].map((n) => own.createInstance({ uuid: `${uuid}${round}${n}`, name: `${uuid}${round}${n}`, n }));
+        for (const part of parts) own.save(part);
+        await own.persist();
+        await own.patchWhere(inList("uuid", parts.map((part) => part.uuid)), { m: 1 });
+      };
+      await orm.transaction((tx) => Promise.all([theirs.orm.transaction((other) => save(other, "t")), save(tx, "f"), save(tx, "g")]));
+    }
+    expect((await stored()).split(" ").length).toBe(2 + 4 * 9);
+  }, every);
 });
 
 describe("onDelete, in one transaction", () => {

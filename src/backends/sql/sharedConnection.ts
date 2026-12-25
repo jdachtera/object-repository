@@ -51,8 +51,15 @@ export interface ConnectionControl {
   join(known: boolean, name: string): Promise<boolean>;
 }
 
-/** Run `fn` inside a transaction that is open, as a savepoint of it. */
-export type Nested = <T>(fn: (nested: Nested) => Promise<T>) => Promise<T>;
+/** A transaction that is open on the connection, for what is run as a part of it. */
+export interface Nested {
+  /** Run `fn`, the application's code, inside it, as a savepoint of it, once it is its turn. */
+  run<T>(fn: (nested: Nested) => Promise<T>): Promise<T>;
+  /** Run the statements of one write in it, as the savepoint `name`: nobody else on the connection begins or ends one meanwhile. */
+  write<T>(fn: () => Promise<T>, name: string): Promise<T>;
+  /** Whether the calling code runs in one inside it: what else is asked for in it waits for that one. */
+  isAround(): boolean;
+}
 
 /** The connection, or a transaction open on it: what the transactions directly in it take turns on. */
 interface Level {
@@ -95,26 +102,45 @@ export function sharedTransactions(control: ConnectionControl): <T>(fn: (nested:
     return level;
   };
 
+  /**
+   * The savepoints of all levels are set and released one after the other, and those of single writes with all that is in them: on MySQL
+   * one goes when one that was set before it is released.
+   */
+  let last: Promise<unknown> = Promise.resolve();
+  const oneByOne = <T>(run: () => Promise<T>): Promise<T> => {
+    const turn = last.then(run);
+    last = turn.catch(() => {});
+    return turn;
+  };
+
+  /** What `level` is to those inside it. */
+  const nested = (level: Level): Nested => ({
+    run: (fn) => begin(inside(level), fn, { interactive: true }),
+    write: (fn, name) => oneByOne(() => inSavepoint((sql) => control.run(sql), name, fn)),
+    isAround: () => inside(level) !== level
+  });
+
   const begin = <T>(parent: Level, fn: (nested: Nested) => Promise<T>, options?: TransactionOptions): Promise<T> => {
     const turn = parent.last.then(async () => {
       const own: Level = { parent, depth: parent.depth + 1, last: Promise.resolve() };
       const savepoint = savepointName(own.depth);
-      const joined = await control.join(parent !== connection, savepoint);
+      const joined = await oneByOne(() => control.join(parent !== connection, savepoint));
       const outer = interactive;
-      const run = () => fn((inner) => begin(inside(own), inner, { interactive: true }));
+      const run = () => fn(nested(own));
       try {
         if (!joined) await control.begin();
         if (options?.interactive) interactive = own;
         const result = await (context ? context.run(own, run) : run());
         await end(own);
-        await (joined ? control.run(`RELEASE SAVEPOINT ${savepoint}`) : control.commit());
+        await oneByOne(() => (joined ? control.run(`RELEASE SAVEPOINT ${savepoint}`) : control.commit()));
         return result;
       } catch (error) {
         await end(own);
-        if (joined) {
+        await oneByOne(async () => {
+          if (!joined) return control.rollback();
           await control.run(`ROLLBACK TO SAVEPOINT ${savepoint}`).catch(() => {});
-          await control.run(`RELEASE SAVEPOINT ${savepoint}`).catch(() => {});
-        } else await control.rollback().catch(() => {});
+          return control.run(`RELEASE SAVEPOINT ${savepoint}`);
+        }).catch(() => {});
         // What failed may have been all of the transaction around this one (a deadlock on MySQL): run again on
         // its own, this part would be stored without the rest.
         if (typeof error === "object" && error !== null) joined ? partOfAnother.add(error) : partOfAnother.delete(error);

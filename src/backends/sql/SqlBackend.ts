@@ -134,6 +134,13 @@ export interface SqlExecutor {
    * throws. `name`: for its savepoint, which no other one around it has. Without it, the backend sets the savepoint with `run`.
    */
   savepoint?<T>(fn: (tx: SqlExecutor) => Promise<T>, name: string): Promise<T>;
+  /** On that executor, where others share its connection: `savepoint` for the statements of one write, which nobody else's savepoint comes between. */
+  inOneGo?<T>(write: () => Promise<T>, name: string): Promise<T>;
+  /**
+   * On that executor too, where others share its connection: whether the calling code runs in a transaction inside its own. The connection
+   * runs what else is asked for there once that one is done, which so mustn't wait for it.
+   */
+  isAround?(): boolean;
 }
 
 /** What an executor is told of a transaction it is asked for; one may ignore it. */
@@ -3004,13 +3011,15 @@ export class SqlBackend
     const run = async (): Promise<T> => {
       let scoped!: SqlBackend;
       let begun = false;
-      const body = async ({ savepoint }: SqlExecutor): Promise<T> => {
+      const body = async ({ savepoint, inOneGo, isAround }: SqlExecutor): Promise<T> => {
         begun = true;
         // (Its statements are the outer one's as well, which has to know of one that ends them both.)
         const inner: SqlExecutor = {
           run: (sql, params) => exec.run(sql, params),
           runWith: exec.runWith && ((settings, sql, params) => exec.runWith!(settings, sql, params)),
-          savepoint
+          savepoint,
+          inOneGo,
+          isAround
         };
         const { backend, result } = await this.runScoped(inner, fn, ctx, depth + 1);
         scoped = backend;
@@ -3033,8 +3042,14 @@ export class SqlBackend
       for (const event of scoped.held ?? []) this.emit(event);
       return result;
     };
-    const turn = this.scopeTurn.then(run);
-    this.scopeTurn = turn.catch(() => {});
+    return this.inScopeTurn(run);
+  }
+
+  /** Run a write in this transaction, or a transaction inside it, after those before it. */
+  private inScopeTurn<T>(run: () => Promise<T>): Promise<T> {
+    const before = this.scopeTurn;
+    const turn = this.exec.isAround?.() ? run() : before.then(run); // (they may be waiting for the one that this is called in)
+    this.scopeTurn = Promise.allSettled([before, turn]);
     return turn;
   }
 
@@ -3071,20 +3086,11 @@ export class SqlBackend
    */
   private inScope<T>(write: () => Promise<T>, several: boolean): Promise<T> {
     if (!this.depth) return write();
-    const run = this.scopeTurn.then(async () => {
+    const { exec } = this;
+    return this.inScopeTurn(() => {
       if (!several || this.dialect.name !== "mysql") return write();
-      await this.exec.run(`SAVEPOINT ${WRITE_SAVEPOINT}`, []);
-      try {
-        const result = await write();
-        await this.exec.run(`RELEASE SAVEPOINT ${WRITE_SAVEPOINT}`, []);
-        return result;
-      } catch (error) {
-        await this.exec.run(`ROLLBACK TO SAVEPOINT ${WRITE_SAVEPOINT}`, []).catch(() => {}); // (gone with a deadlock)
-        throw error;
-      }
+      return exec.inOneGo ? exec.inOneGo(write, WRITE_SAVEPOINT) : inSavepoint((sql) => exec.run(sql, []), WRITE_SAVEPOINT, write);
     });
-    this.scopeTurn = run.catch(() => {});
-    return run;
   }
 
   private async inTransaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context, provision = true): Promise<T> {

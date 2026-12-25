@@ -67,18 +67,23 @@ export interface ActiveTransaction {
  * there before, and one of them be lost.
  */
 export class Turns {
-  private open: Promise<void> | undefined;
+  /** The transactions inside whose turn it is, each until it is done. (More than one only where one has gone ahead.) */
+  private readonly open = new Set<Promise<void>>();
   /** The writes that have been called for, and those of them that run. */
   private readonly called = new Set<Promise<unknown>>();
   private readonly running = new Set<Promise<unknown>>();
   private isOver = false;
+
+  /** `active`: the transaction whose turns these are. */
+  constructor(private readonly active: () => ActiveTransaction) {}
 
   async write<T>(write: () => Promise<T>): Promise<T> {
     if (this.isOver) {
       throw new Error("A write was made after the transaction ended, by what its callback had left running, or with its repositories. Await there what belongs to it, or use the outer repository.");
     }
     const call = (async () => {
-      while (this.open) await this.open;
+      const isAhead = goesAhead(this.active());
+      while (this.isHeld(isAhead)) await Promise.race(this.open);
       const run = write();
       this.running.add(run);
       return run.finally(() => this.running.delete(run));
@@ -98,16 +103,34 @@ export class Turns {
   }
 
   async inside<T>(inner: () => Promise<T>): Promise<T> {
-    while (this.running.size) await Promise.allSettled(this.running);
+    if (goesAhead(this.active())) while (this.isHeld(true)) await Promise.race(this.open);
+    else while (this.running.size) await Promise.allSettled(this.running);
     let done!: () => void;
-    this.open = new Promise((resolve) => (done = resolve));
+    const turn = new Promise<void>((resolve) => (done = resolve));
+    this.open.add(turn);
     try {
       return await inner();
     } finally {
-      this.open = undefined;
+      this.open.delete(turn);
       done();
     }
   }
+
+  /** Whether one inside is open; for what goes ahead, one that has begun. (To be asked in the turn in which the next one begins.) */
+  private isHeld(isAhead: boolean): boolean {
+    return this.open.size > 0 && (!isAhead || runningInside(this.active()) !== undefined);
+  }
+}
+
+/**
+ * Whether the calling code runs in another manager's transaction that is inside `active`, a database's. Where both are on one connection, those
+ * asked for in `active` meanwhile wait there for that one, although it is their turn; so it goes ahead of them, or they would wait for each other.
+ */
+export function goesAhead(active: ActiveTransaction): boolean {
+  const { around } = txContext;
+  if (active.unit || around === active) return false;
+  for (let at = around; at; at = at.around) if (at === active) return true;
+  return false;
 }
 
 /** Whether `active` is `outer`, or a part of it. */

@@ -27,7 +27,7 @@ import { QueryCache } from "./QueryCache.ts";
 import { Batch } from "./batch.ts";
 import { canSetApart, flushAlone, rejected } from "./storeQueue.ts";
 import { UnitOfWork, type Check } from "./unitOfWork.ts";
-import { beginInside, closedAfter, refuseBeside, refuseEnded, refuseLeft, Turns, txContext, type ActiveTransaction } from "./txContext.ts";
+import { beginInside, closedAfter, goesAhead, refuseBeside, refuseEnded, refuseLeft, Turns, txContext, type ActiveTransaction } from "./txContext.ts";
 import { ObjectRepositoryError, REMOVAL_CONDITION, RemoteError, RemovalConditionError, TransactionConflictError } from "../core/errors.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import { foldMistypedFilter } from "./storedForm.ts";
@@ -605,23 +605,18 @@ export class RepositoryManager {
    * Run `fn` as a part of `outer`, a transaction that is open. Those of one transaction run one after the other (`Turns`).
    */
   private inside<T>(outer: ActiveTransaction, fn: (tx: TransactionScope) => Promise<T>): Promise<T> {
-    const turn = (outer.turn ?? Promise.resolve()).then(async () => {
+    const before = outer.turn ?? Promise.resolve();
+    const turn = (goesAhead(outer) ? Promise.resolve() : before).then(async () => {
       if (outer.ending) throw new Error("The transaction that this one is a part of has failed before its turn came.");
       // What the outer one has queued comes before what the inner one writes, as it was made. If it is refused, that is for the
       // outer one's own `persist()` to tell, or its end: whoever catches what the inner one fails with needn't know of it.
       const [repository] = outer.repositories.values();
       if (repository && outer.pending.isQueued) {
-        await txContext.run(outer, () => repository.persist()).catch((error: unknown) => outer.pending.refuse(error));
+        await repository.persist().catch((error: unknown) => outer.pending.refuse(error));
       }
-      return outer.turns.inside(async () => {
-        try {
-          return await (outer.unit ? this.inUnit(fn, outer) : this.inDatabase(outer.backend, fn, outer));
-        } finally {
-          outer.child = undefined;
-        }
-      });
+      return outer.turns.inside(() => (outer.unit ? this.inUnit(fn, outer) : this.inDatabase(outer.backend, fn, outer)));
     });
-    outer.turn = turn.catch(() => {});
+    outer.turn = Promise.allSettled([before, turn]);
     return turn;
   }
 
@@ -631,6 +626,8 @@ export class RepositoryManager {
     let active: ActiveTransaction | undefined;
     let done: (() => void) | undefined;
     const run = async (txBackend: Backend) => {
+      if (active) await this.giveBack(active, outer, done, false); // (by an executor that runs one again which was lost to another)
+      done = undefined;
       active = this.begin({ mode: "interactive", backend: txBackend, pending, store: pending.store }, outer);
       const result = await this.run(active, fn);
       done = this.expect(active);
@@ -695,7 +692,7 @@ export class RepositoryManager {
       all: () => [...this.defs.keys()].map((model) => resolve(model)!)
     });
     const outside = outer?.resolve ?? this.resolve;
-    const active: ActiveTransaction = { owner: this.txState, ...parts, written: new Map(), turns: new Turns(), repositories, resolve, outside };
+    const active: ActiveTransaction = { owner: this.txState, ...parts, written: new Map(), turns: new Turns(() => active), repositories, resolve, outside };
     const backend = closedAfter(active.backend, active);
     const make = (model: string) => {
       const def = this.defs.get(model);
