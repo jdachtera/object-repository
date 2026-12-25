@@ -389,6 +389,8 @@ describe("a write that lands while the store writes the page", () => {
   /** A store, and a way to have `action` run just before each batch of writes to the model's table is sent. */
   interface Interposed {
     backend: Backend;
+    /** Another client's: of one, a write waits for those under way of its documents (Mongo). */
+    others?: Backend;
     beforeWrites(action: () => Promise<void>): void;
     close(): Promise<void>;
   }
@@ -417,6 +419,7 @@ describe("a write that lands while the store writes the page", () => {
     const db = client.db(`fixture_live_writes_${process.pid}`);
     await db.dropDatabase();
     let before = async (): Promise<void> => {};
+    const theirs = { client: { startSession: () => client.startSession() }, command: db.command.bind(db), collection: (name: string) => db.collection(name) };
     const interposed = {
       client,
       command: db.command.bind(db),
@@ -429,6 +432,7 @@ describe("a write that lands while the store writes the page", () => {
     };
     return {
       backend: new MongoBackend(interposed as never, undefined, { transactions }),
+      others: new MongoBackend(theirs as never, undefined, { transactions }),
       beforeWrites: (action) => void (before = action),
       close: async () => {
         await db.dropDatabase();
@@ -451,7 +455,7 @@ describe("a write that lands while the store writes the page", () => {
       }
     });
 
-  inStore("is transformed too, and each record once", [...HELD_TO_WHAT_WAS_READ, ...TRANSACTIONAL], async ({ backend, beforeWrites }) => {
+  inStore("is transformed too, and each record once", [...HELD_TO_WHAT_WAS_READ, ...TRANSACTIONAL], async ({ backend, others = backend, beforeWrites }) => {
     await seed(backend, ["a", "b", "c", "d", "e", "f"].map((uuid, i) => ({ uuid, n: i + 1, body: "x" })));
     const rounds: Edits[] = [
       { a: { title: "live" }, b: { n: 20 }, d: "removed" },
@@ -460,7 +464,7 @@ describe("a write that lands while the store writes the page", () => {
     ];
     beforeWrites(async () => {
       const edits = rounds.shift();
-      if (edits) await write(backend, edits);
+      if (edits) await write(others, edits);
     });
     await migrate(backend, [transform]);
     expect(rounds).toEqual([]);
@@ -472,11 +476,11 @@ describe("a write that lands while the store writes the page", () => {
     ]);
   });
 
-  inStore("on a record that never stops changing fails the migration, which then resumes", HELD_TO_WHAT_WAS_READ, async ({ backend, beforeWrites }) => {
+  inStore("on a record that never stops changing fails the migration, which then resumes", HELD_TO_WHAT_WAS_READ, async ({ backend, others = backend, beforeWrites }) => {
     await seed(backend, ["a", "b", "c"].map((uuid, i) => ({ uuid, n: i + 1, body: "x" })));
     let stop = false;
     let title = 0;
-    beforeWrites(async () => (stop ? undefined : write(backend, { b: { title: `t${title++}` } })));
+    beforeWrites(async () => (stop ? undefined : write(others, { b: { title: `t${title++}` } })));
     const run = (options: RunnerOptions = {}) => migrate(backend, [transform], options);
     await expect(run()).rejects.toThrow();
     expect((await rows(backend)).map((row) => row.n)).toEqual([1, 2, 3]);
