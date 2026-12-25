@@ -141,7 +141,9 @@ What an application on 3.0.0-rc.9 meets:
   record. rc.9 asked it about `{ uuid }` alone, so most rules refused every removal of a repository.
 - **An insert after a save** of the same new record, in one flush (`InsertMode` of `Backend.save`), gives way or is refused
   on every engine. rc.9 wrote it over the save in memory and on IndexedDB.
-- **`upsert()` and `restore()`** leave edits on a held instance unsaved. Call `save()` for them.
+- **`upsert()` and `restore()`** leave edits on a held instance unsaved. Call `save()` for them. An `upsert()` whose `match`
+  finds a record that is removed softly answers that one, `deletedAt` and all (from 3.0.0-rc.12 too, where it answered
+  `undefined`), and doesn't restore it.
 - **While IndexedDB is blocked** by another tab, `persist()` rejects with `SchemaUpgradeBlockedError`, and so do the calls
   that wait behind it. Saves and removals stay queued, and the next `persist()` stores them in order; make a `create()`,
   `patch()`, `upsert()` or `removeWhere()` that rejected again.
@@ -162,8 +164,9 @@ What an application on 3.0.0-rc.9 meets:
   changed on it, which isn't saved then. A `patch()` in the transaction stayed on it, and the next save stored that; and one
   that had been saved in there was no longer the one `get()` serves, which read the record again. Now `get()` serves it with your changes: set them
   back, or save it once more.
-- **A `create()` with `{ onConflict: "ignore" }` in a transaction** on these stores is refused with it (`TransactionConflictError`) where another writer
-  has made a record of that uuid before the commit, from 3.0.0-rc.12 too. It had answered `inserted: true`, and the other one's record
+- **A `create()` in a transaction** on these stores is refused with it (`TransactionConflictError`) where another writer
+  has made a record of that uuid before the commit, from 3.0.0-rc.12 too. It was a `UniqueConstraintError`: catch both around
+  `orm.transaction()`. With `{ onConflict: "ignore" }` it had answered `inserted: true`, and the other one's record
   stayed. `retries` runs it again, and it answers `false`. A removal whose cascade meets a record that has changed is refused with the same error,
   not with a `RemovalConditionError`.
 - **In a transaction** on SQLite, D1, IndexedDB, Mongo and in memory, `get()` returns records as the transaction has left

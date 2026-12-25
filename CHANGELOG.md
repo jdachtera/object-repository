@@ -573,8 +573,18 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 - After a transaction, `get()` or an instance could go on showing an old value of a field that the transaction's own repository or another
   writer had written meanwhile.
 - MySQL on one connection: writes that two managers made at the same moment in one transaction failed with "SAVEPOINT … does not exist".
-- Of three `upsert()` calls at once that made one record, some were answered an object that wasn't the record's instance, and saving it
-  deleted fields.
+- Two reads of one record at once (two `get()`, or one beside a `list()`), the first of it in their manager, could leave it without its
+  relations there, and the next save of any field cleared the stored references.
+- Beside a `create()` that was refused, or left a record alone that was there (`"ignore"`), `get()` answered the new object, and saving
+  that wrote its values over the record's. Several `upsert()` calls at once that made one record, also in several processes, were
+  answered such an object too, and saving it deleted fields.
+- An instance whose reference had been moved, by another writer or a transaction, to a record that wasn't loaded in its manager put the old
+  one back with its next save.
+- A record that a save came to by two relations with a `remoteProperty` was stored without the entry of one of them.
+- An `upsert()` that was refused through a `PolicyBackend`, `HooksBackend` or `SyncBackend` left its values on the instance, and the next
+  save stored them.
+- A `get()` or `list()` under way while a write of the record was told of put the older record back into the repository, and a save of an
+  old value then wrote nothing. A live query wasn't told of a change that a read had seen first.
 - In a transaction on SQLite, D1, IndexedDB, Mongo and in memory, a commit of somebody else to another field of a record made the
   transaction's repositories show it without the transaction's own patches. `onDelete` didn't see references written in the same
   transaction: `restrict` let the removal through, and `cascade` left the record. A second cascade over one record was refused on D1 and

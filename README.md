@@ -64,7 +64,8 @@ after the transaction. What `get()` and queries read isn't held on any store: pu
 into the guard, and use a unique key to catch a racing insert.
 
 What the callback reads or makes are instances of the transaction's own, also through the outer repositories (`users.patch()`):
-nobody else sees them change. An instance you hold from outside takes the new values when the transaction commits, but for a field you
+nobody else sees them change. (On Postgres and MySQL, that is so of `tx.repository()`. The outer repositories read what is
+committed there, and `users.get()` answers the instance that others are served.) An instance you hold from outside takes the new values when the transaction commits, but for a field you
 have changed on it and not saved. If the transaction fails, it is as if that hadn't run, and what your code has changed on it, and
 saved in there, is a change that isn't saved. A callback fails as soon as one of several in a `Promise.all()` does, while the others run
 on. What these write after that is refused where they use `tx.repository()`, or are part of a transaction inside another. In an outermost

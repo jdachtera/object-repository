@@ -16,7 +16,7 @@ vendors' current documentation, so confirm them before relying on them.
 | Aurora MySQL v3, RDS / Cloud SQL for MySQL 8.x | Works | `MySqlBackend` + `mysql2` | Needs MySQL 8.0. On 5.7-compatible engines, renames and window queries fail. |
 | Neon | Works | `PostgresBackend` + `pg` or Neon's WebSocket `Pool` | Don't wrap the HTTP `neon()` function: transactions would silently lose atomicity. |
 | Supabase | Works, with care | `PostgresBackend` | Tables are created without Row Level Security. |
-| Cloudflare D1 | Works | `D1Backend` | No interactive transactions; `upsert()` is read-then-write. |
+| Cloudflare D1 | Works | `D1Backend` | No interactive transactions. |
 | CockroachDB | Needs a library option | `PostgresBackend` | v24.3 refuses the tables the library makes: it doesn't know their `COLLATE "C"`. |
 | PlanetScale (Vitess MySQL) | Works, with caveats | `MySqlBackend` + `mysql2` over TLS | Filters that don't push down read the whole table and hit Vitess's row cap. |
 | Turso / libSQL | Needs a small adapter | `SQLiteBackend` | Map `rowsAffected` to `changes`; supply `batchWrite`. |
@@ -110,8 +110,9 @@ aggregates push down to SQL.
 - **Parameter limit.** D1 allows 100 bound parameters per query. An `in`/`nin` list binds as one JSON
   parameter read back with `json_each`, so long lists and relation loads fit. One string value is
   capped at 2 MB, about 50,000 uuids in one list.
-- **No interactive transactions.** `upsert()` is a non-atomic read-then-write, and manager
-  transactions only batch writes (one that a concurrent write has overtaken is refused). Databases are capped at 10 GB.
+- **No interactive transactions.** Manager transactions only batch writes (one that a concurrent write has
+  overtaken is refused). Two `upsert()` calls at once that find no record both insert one: match by `uuid`, or
+  make the key `unique`. Databases are capped at 10 GB.
 
 ## 4. Works with small changes
 
