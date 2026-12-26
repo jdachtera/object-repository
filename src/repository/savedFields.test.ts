@@ -243,13 +243,14 @@ it("two tabs over one IndexedDB keep each other's changes", async () => {
 });
 
 /** `backend`, whose flushes take as long as `waits` says, one after the other. */
-const slowly = (backend: Backend, waits: number[]): Backend =>
+const slowly = (backend: Backend, waits: Array<number | Promise<void>>): Backend =>
   new Proxy(backend, {
     get(target, name) {
       if (name === "persist") {
         return async (context: Context) => {
           const taken = target.takePending!()!;
-          await new Promise((resolve) => setTimeout(resolve, waits.shift() ?? 0));
+          const wait = waits.shift() ?? 0;
+          await (typeof wait === "number" ? new Promise((resolve) => setTimeout(resolve, wait)) : wait);
           const since = target.takePending!()!;
           target.restorePending!(taken);
           const flushing = target.persist(context);
@@ -334,7 +335,7 @@ describe("a save of an instance that doesn't show what is queued of the record",
 
 describe("a field patched there and back while a save of the record is on its way", () => {
   onEveryEngine(engines, "is held as it is stored", async (backend) => {
-    const waits: number[] = [];
+    const waits: Array<number | Promise<void>> = [];
     const slow = slowly(backend, waits);
     const [{ items }, { items: others }] = [await open(slow), await open(slow)];
     const item = items.createInstance({ uuid: "a", tag: "open", n: 0, place: "p", shelf: 1 });
@@ -346,20 +347,24 @@ describe("a field patched there and back while a save of the record is on its wa
       await call;
       seen.push([item.tag, item.n, theirs.tag, theirs.n, ...(await stored(backend))!.slice(0, 2)]);
     };
+    // (Until the others are done, however long they take: of writes that overlap, pg-mem may answer the earlier one last.)
+    let written = () => {};
     item.n = 1;
-    waits.push(30);
+    waits.push(new Promise((resolve) => (written = resolve)));
     const saving = items.save(item).persist();
     await items.patch("a", { tag: set("shut") });
     await items.patch("a", { tag: set("open") });
+    setTimeout(written);
     await see(saving);
     // By a save of somebody else's, likewise.
     item.n = 2;
-    waits.push(40, 0, 0);
+    waits.push(new Promise((resolve) => (written = resolve)), 0, 0);
     const again = items.save(item).persist();
     for (const tag of ["shut", "open"]) {
       theirs.tag = tag;
       await others.save(theirs).persist();
     }
+    setTimeout(written);
     await see(again);
     const open3 = ["open", "open", "open"];
     expect(seen).toEqual([open3, ["open", 1, "open", 1, "open", 1], open3, ["open", 2, "open", 2, "open", 2]]);
