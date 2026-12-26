@@ -81,10 +81,31 @@ const isNone = (related: unknown): boolean => !related || (Array.isArray(related
 
 /**
  * The instances of a transaction's repositories that have outlived it, each with the record it shows: what differs from that has been
- * changed by the application. (One that a manager's repository goes on to serve is in its identity map, as any other.) `isUnmade`: that was
- * made in a transaction that was taken back. There is none, unless somebody else has made one.
+ * changed by the application. (One that a manager's repository goes on to serve is in its identity map, as any other.) `since`: at which
+ * change event the record was so (`Known`). `isUnmade`: that was made in a transaction that was taken back. There is none, unless somebody
+ * else has made one.
  */
-const LOOSE = new WeakMap<object, { shown: JsonObject; isUnmade?: boolean }>();
+interface Loose {
+  readonly shown: JsonObject;
+  readonly since: number;
+  readonly isUnmade: boolean;
+}
+const LOOSE = new WeakMap<object, Loose>();
+
+/** `instance` shows this record from now on, and nobody serves it. */
+const setLoose = (instance: object, shown: JsonObject, { since = QueryCache.events, isUnmade = false } = {}): void =>
+  void LOOSE.set(instance, { shown, since, isUnmade });
+
+/**
+ * Whether what is noted of an instance with this `record` still says something of it. Given another uuid since, it is of another record: a
+ * copy, of which nothing is stored.
+ */
+const isOf = (instance: object, record: JsonObject): boolean => String((instance as Record_).uuid) === String(record.uuid);
+
+const looseOf = (instance: object): Loose | undefined => {
+  const loose = LOOSE.get(instance);
+  return loose && isOf(instance, loose.shown) ? loose : undefined;
+};
 
 /** How often a transaction asks the store for records that change while it is asked (`Repository.queried`). */
 const QUERIED_ATTEMPTS = 4;
@@ -4474,7 +4495,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const uuid = instance.uuid as Uuid;
     const has = ({ cache, made }: Repository<P>) => cache.getInstance(uuid) === instance || made.get(uuid) === instance;
     if (has(this)) return false;
-    return LOOSE.has(instance) || this.saves.has(instance) || this.outside().some((outer) => has(outer) || outer.saves.has(instance));
+    return !!looseOf(instance) || !!this.savedOf(instance) || this.outside().some((outer) => has(outer) || !!outer.savedOf(instance));
+  }
+
+  /** What the application has saved with this repository of an instance that is somebody else's (`saves`). */
+  private savedOf(guest: Record_): SavedEdits | undefined {
+    const saved = this.saves.get(guest);
+    return saved && isOf(guest, saved.record) ? saved : undefined;
   }
 
   /** The record that a guest shows, but for what the application has changed on it and not saved; and the repository that serves it. */
@@ -4483,11 +4510,14 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const outside = this.outside();
     const at = outside.findIndex(({ cache }) => cache.getInstance(uuid) === guest);
     const home = outside[at];
-    const loose = home ? undefined : LOOSE.get(guest);
+    const loose = home ? undefined : looseOf(guest);
     let shown = home ? home.cache.getBaseline(uuid) : loose?.shown;
-    if (loose?.isUnmade && ![this, ...outside].some(({ cache }) => cache.getBaseline(uuid))) shown = undefined;
-    for (const { saves } of [this, ...(home ? outside.slice(0, at) : outside)].reverse()) {
-      const saved = saves.get(guest);
+    const all = [this, ...outside];
+    if (loose?.isUnmade && !all.some(({ cache }) => cache.getBaseline(uuid))) shown = undefined;
+    // (Removed since then, the record is made again with all it has, as from an instance that the manager's repository served.)
+    if (loose && all.some(({ cache }) => cache.wasRemovedSince(uuid, loose.since))) shown = undefined;
+    for (const repository of [this, ...(home ? outside.slice(0, at) : outside)].reverse()) {
+      const saved = repository.savedOf(guest);
       if (saved) shown = saved.dirty ? shown && withEdits(shown, saved) : saved.record;
     }
     return { shown, home };
@@ -4534,7 +4564,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const record = this.serialize(guest, undefined, base);
     const names = Object.keys(this.properties).filter((name) => (this.properties[name] as AnyProperty).kind !== "computed");
     // (What is on its way to the store from outside, and has been changed back since, is to be stored so.)
-    const isWaiting = home && !this.saves.has(guest);
+    const isWaiting = home && !this.savedOf(guest);
     const late = isWaiting ? home.onItsWay(uuid, home.cache.getBaseline(uuid) ?? {}, guest) : [];
     const isAs = (name: string, other: JsonObject) => {
       const empty: JsonValue = (this.properties[name] as AnyProperty).kind === "relationToMany" ? [] : null;
@@ -4666,10 +4696,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (instance) this.cache.deleteInstance(uuid);
     this.cache.invalidateResults();
     // (The record that is there is somebody else's: what is changed on this one from now on is stored of it, and nothing else that it has.)
-    if (gaveWay && write?.instance && !this.active) LOOSE.set(write.instance, { shown: write.record });
+    if (gaveWay && write?.instance && !this.active) setLoose(write.instance, write.record);
     if (!this.active) return;
     for (const { undo } of [...(write?.saves ?? (write ? [write] : []))].reverse()) undo?.();
-    if (instance && write?.baseline) LOOSE.set(instance, { shown: write.baseline }); // (what was saved of it is a change that isn't)
+    if (instance && write?.baseline) setLoose(instance, write.baseline); // (what was saved of it is a change that isn't)
     if (!this.active.unit) return;
     this.cache.deleteBaseline(uuid);
     if (this.active.unit.row(this.modelName, uuid) !== null) this.removed.delete(uuid); // (or it was removed before that, too)
@@ -4683,7 +4713,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * of `outer`'s.
    */
   arrive(outer: Repository<P>): void {
-    const saved = [...this.saves.keys()].map((instance) => [instance, instance.uuid as Uuid] as const);
+    const saved = [...this.saves].map(([instance, { record }]) => [instance, String(record.uuid)] as const);
     outer.arriving.set(this, {
       before: new Map(saved.map(([, uuid]) => [uuid, outer.cache.getBaseline(uuid)])),
       made: new Set(saved.flatMap(([instance, uuid]) => (outer.made.get(uuid) === instance ? [instance] : [])))
@@ -4704,17 +4734,18 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // One that has been removed isn't the record's any more that is there now.
     for (const [uuid, isGone] of this.removed) {
       const instance = cache.getInstance(uuid) as Record_ | undefined;
-      const saved = instance && this.saves.get(instance);
+      const saved = instance && this.savedOf(instance);
       if (isGone ? outer.active : !instance || (saved && !saved.dirty)) continue;
       outer.letGo(uuid);
       outer.evict(uuid);
       if (isGone) cache.deleteBaseline(uuid); // (one that was made here and never stored is told of to nobody)
     }
     for (const [guest, saved] of this.saves) {
+      if (!isOf(guest, saved.record)) continue; // (a copy by now)
       const uuid = guest.uuid as Uuid;
       if (this.removed.get(uuid) && !(outer.active && saved.dirty)) continue;
       const isServed = cache.getInstance(uuid) === guest;
-      const isIts = !LOOSE.has(guest) && !this.outlived.has(guest);
+      const isIts = !looseOf(guest) && !this.outlived.has(guest);
       const known = cache.getBaseline(uuid);
       if (!saved.dirty && !isServed && isIts && (!outer.active || arrival?.made.has(guest))) {
         // Made there, and stored by this: it is the record's instance, as if it had been saved there.
@@ -4769,8 +4800,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /** The record's instance, if there is one, isn't in the identity map any more, or not for long: it goes by what it shows from now on. */
   private letGo(uuid: Uuid): void {
-    const [instance, shown] = [this.cache.getInstance(uuid), this.cache.getBaseline(uuid)];
-    if (instance && shown) LOOSE.set(instance as Record_, { shown });
+    const [instance, known] = [this.cache.getInstance(uuid), this.cache.known(uuid)];
+    if (instance && known) setLoose(instance, known.record, { since: known.since });
   }
 
   /** `handOver` for one instance, with those of the records it references. Returns the one of `outer`'s for its record. */
@@ -4814,14 +4845,15 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     for (const instance of own.keys()) instances.set(instance, instance.uuid as Uuid);
     const managed = [this.timestamps?.createdAt, this.timestamps?.updatedAt, this.softDelete?.field].filter((name) => name !== undefined);
     for (const [instance, uuid] of instances) {
-      const loose = this.cache.getInstance(uuid) === instance ? undefined : LOOSE.get(instance);
+      const loose = this.cache.getInstance(uuid) === instance ? undefined : looseOf(instance);
       const shown = loose ? loose.shown : this.cache.getInstance(uuid) === instance ? this.cache.getBaseline(uuid) : undefined;
       if (!shown) continue; // one that was made, and stored by nobody
       const around = outer.active?.unit?.row(this.modelName, uuid);
       // (One that isn't written in it is as it was last told of.)
       let stored = this.stored.has(uuid) ? this.stored.get(uuid) : loose?.isUnmade ? undefined : (this.cache.getBaseline(uuid) ?? shown);
       if (around !== undefined) stored = around?.dirty ? stored && withFields(stored, around.record, around.dirty) : around?.record;
-      const all = bothEdits(own.get(instance), this.saves.get(instance));
+      const ofThis = (edits?: SavedEdits) => (edits && String(edits.record.uuid) === String(uuid) ? edits : undefined);
+      const all = bothEdits(ofThis(own.get(instance)), ofThis(this.saves.get(instance)));
       // (One that a call has made is that of the record that was there before, where the transaction had removed that.)
       const saved = all?.since && stored ? { record: all.record, dirty: all.since } : all;
       const isMade = saved !== undefined && !saved.dirty;
@@ -4835,7 +4867,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         if (!saved!.dirty?.includes(name)) this.takeFrom(back, instance, name, property);
       }
       if (isMade) LOOSE.delete(instance); // saved again, it is stored whole, and the record's instance
-      else LOOSE.set(instance, isNew ? { shown: withFields(shown, {}, saved?.dirty ?? []), isUnmade: true } : { shown: stored! });
+      else setLoose(instance, isNew ? withFields(shown, {}, saved?.dirty ?? []) : stored!, { isUnmade: isNew });
       if (outer.active && !isMade) outer.given.set(instance, uuid);
     }
   }
@@ -4871,7 +4903,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   rememberSaves(outer: Repository<P>): void {
     const writes = new Map<Uuid, QueuedWrite>();
     for (const [instance, { record, dirty }] of this.saves) {
-      const uuid = instance.uuid as Uuid;
+      const uuid = String(record.uuid);
       if (outer.cache.getInstance(uuid) !== instance) continue;
       writes.set(uuid, { record, dirty, baseline: outer.cache.getBaseline(uuid), instance });
     }
@@ -5412,7 +5444,7 @@ const withEdits = (shown: JsonObject, { record, dirty }: SavedEdits): JsonObject
 /** These edits of an instance that is nobody's are stored: it shows them as its record from now on. */
 function keepsLoose(instance: object, edits: SavedEdits): void {
   const loose = LOOSE.get(instance);
-  if (loose) LOOSE.set(instance, { shown: withEdits(loose.shown, edits) });
+  if (loose && isOf(edits.record, loose.shown)) setLoose(instance, withEdits(loose.shown, edits));
 }
 
 /** What the application has saved `before`, and `then`. */
@@ -5425,7 +5457,7 @@ function bothEdits(before: SavedEdits | undefined, then: SavedEdits | undefined)
 /** Note that the application has saved these `edits` of `instance`, over what it has before. Returns what takes that back. */
 function noteEdits(noted: Map<Record_, SavedEdits>, instance: object, edits: SavedEdits): () => void {
   const before = noted.get(instance as Record_);
-  noted.set(instance as Record_, bothEdits(before, edits)!);
+  noted.set(instance as Record_, bothEdits(before && isOf(before.record, edits.record) ? before : undefined, edits)!);
   return () => void (before ? noted.set(instance as Record_, before) : noted.delete(instance as Record_));
 }
 

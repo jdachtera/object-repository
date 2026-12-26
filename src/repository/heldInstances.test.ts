@@ -761,3 +761,91 @@ describe("the relations of an instance that is saved in a transaction", () => {
     expect((await withRelations(backend).posts.get("p"))!.info!.label).toBe("mine");
   });
 });
+
+describe("an instance that isn't the manager's own any more", () => {
+  /** Each way for the application to come by one of the record it names, whose n is 0, and note null. */
+  type Booted = Awaited<ReturnType<typeof boot>>;
+  type Item = NonNullable<Awaited<ReturnType<Items["get"]>>>;
+  const ways: Record<string, (booted: Booted, uuid: string) => Promise<Item>> = {
+    "read in a transaction": ({ orm }, uuid) => orm.transaction(async (tx) => (await mine(tx).get(uuid))!),
+    "listed in one": async ({ orm }, uuid) => (await orm.transaction((tx) => mine(tx).all().filter(eq("uuid", uuid)).list()))[0]!,
+    "changed and saved in one": ({ orm }, uuid) =>
+      orm.transaction(async (tx) => {
+        const item = (await mine(tx).get(uuid))!;
+        item.m = 0;
+        mine(tx).save(Object.assign(item, { note: "x" }));
+        item.note = undefined;
+        mine(tx).save(item);
+        return item;
+      }),
+    "read in one that was taken back": async ({ orm }, uuid) => {
+      let item: Item | null = null;
+      await fails(orm.transaction(async (tx) => ((item = await mine(tx).get(uuid)), back())));
+      return item!;
+    },
+    "that gave way to the record": async ({ items }, uuid) => {
+      const item = items.queueCreate({ uuid, n: 0, m: 0 });
+      await expect(items.persist()).rejects.toThrow(UniqueConstraintError);
+      return item;
+    },
+    "of a create() that gave way to it": async ({ items }, uuid) => (await items.create({ uuid, n: 0, m: 0 }, { onConflict: "ignore" })).instance
+  };
+  /** Boot with a record of its own for each of them. */
+  const bootAll = async (backend: Backend) => {
+    const booted = await boot(backend);
+    for (const at of Object.keys(ways).keys()) await booted.others.items.create({ uuid: `r${at}`, n: 0, m: 0 });
+    return { ...booted, all: Object.entries(ways).map(([how, make], at) => ({ how, uuid: `r${at}`, make: () => make(booted, `r${at}`) })) };
+  };
+
+  on("is stored whole under another uuid, and its record left as it is", async (backend) => {
+    const { orm, items, stored, all } = await bootAll(backend);
+    for (const { how, uuid, make } of all) {
+      const item = await make();
+      item.uuid = `${uuid}-copy`;
+      await items.save(item).persist();
+      expect([how, await stored(uuid), await stored(`${uuid}-copy`)]).toEqual([how, row(0, 0), row(0, 0)]);
+      const other = await make().catch(() => item); // (the uuid is taken, still)
+      other.uuid = `${uuid}-other`;
+      await orm.transaction(async (tx) => {
+        mine(tx).save(other);
+        other.uuid = `${uuid}-third`;
+        mine(tx).save(other);
+      });
+      const uuids = [uuid, `${uuid}-other`, `${uuid}-third`];
+      expect([how, ...(await Promise.all(uuids.map(stored)))]).toEqual([how, row(0, 0), row(0, 0), row(0, 0)]);
+    }
+  });
+
+  on("nor does one saved in a transaction count for the record it is given the uuid of there", async (backend) => {
+    const { orm, items, stored } = await boot(backend);
+    const made = items.createInstance({ uuid: "made", n: 1, m: 1 });
+    const known = (await items.get("a"))!;
+    for (const item of [made, known]) {
+      await orm.transaction(async (tx) => {
+        item.n = 5;
+        mine(tx).save(item);
+        item.uuid = `${item.uuid}-copy`;
+      });
+      await items.save(item).persist();
+    }
+    expect([await stored("made"), await stored("made-copy")]).toEqual([row(5, 1), row(5, 1)]);
+    expect([await stored("a"), await stored("a-copy")]).toEqual([row(5, 0), row(5, 0)]);
+  });
+
+  on("is stored whole again once its record is removed", async (backend) => {
+    const { orm, items, stored, all } = await bootAll(backend);
+    for (const { how, uuid, make } of all) {
+      const item = await make();
+      await items.removeWhere(eq("uuid", uuid));
+      await items.save(item).persist();
+      expect([how, await stored(uuid)]).toEqual([how, row(0, 0)]);
+    }
+    const removed = await orm.transaction(async (tx) => {
+      const item = (await mine(tx).get("b"))!;
+      mine(tx).remove(item);
+      return item;
+    });
+    await items.save(removed).persist();
+    expect(await stored("b")).toEqual(row(0, 0));
+  });
+});
