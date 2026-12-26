@@ -76,6 +76,61 @@ describe.each(MODES)("sync histories [%s]", (mode) => {
     expect((await target.latest("Note", "n1", ctx))!.version < `${String(Date.now() + 60_000).padStart(15, "0")}`).toBe(true);
   });
 
+  it("an edit refused for what it says leaves those before it, also where all of them were refused for their stamps first", async () => {
+    if (mode === "based") return; // one change per record
+    const adapter = { policy: { write: (_model: string, record: JsonObject) => record.body !== "bad" } };
+    for (const [isMade, isUnder] of [[true, false], [false, false], [true, true]]) {
+      const heard: string[][] = [];
+      for (const offset of [0, 3_600_000]) {
+        const { devices, remote } = await sharing(mode, ["B"], { adapter });
+        const b = devices[0]!;
+        const a = open(remote, "A", mode);
+        if (isMade) await b.remove("n1"); // A makes one of its own, not knowing, or once it has heard
+        if (isUnder) await b.sync();
+        if (!isMade || isUnder) await a.sync();
+        await withClock(offset, async () => {
+          if (isMade) await a.notes.create({ uuid: "n1", title: "t0", body: "b0" });
+          await a.edit("n1", { title: "A's" });
+          await a.edit("n1", { body: "bad" });
+        });
+        await b.sync();
+        await settle([a, b]);
+        const where = { isMade, isUnder, offset };
+        for (const replica of [a, b]) expect([where, await replica.rows()]).toEqual([where, [{ uuid: "n1", title: "A's", body: "b0" }]]);
+        expect(await a.outbox()).toEqual([]);
+        heard.push(a.heard);
+      }
+      expect(heard[1]).toEqual(["rejected VERSION_AHEAD n1", ...heard[0]!]);
+    }
+  });
+
+  it("edits made one after the other stay in that order under new stamps", async () => {
+    const { devices, remote } = await sharing(mode, ["A", "B"]);
+    const b = devices[1]!;
+    await withClock(200_000, () => b.edit("n1", { tag: "B's" }));
+    await settle([b, devices[0]!], 1);
+    const a = open(remote, "A", mode, { local: devices[0]!.local });
+    await a.edit("n1", { title: "first" }); // just past B's, …
+    await a.edit("n1", { title: "last" });
+    await withClock(-200_000, () => a.sync()); // … which the server's clock, set back since, finds ahead
+    expect(a.heard).toEqual(["rejected VERSION_AHEAD n1"]);
+    await settle([a, b]);
+    for (const rows of await all([a, b])) expect(rows).toEqual([{ uuid: "n1", title: "last", body: "b0", tag: "B's" }]);
+    expect(await a.outbox()).toEqual([]);
+  });
+
+  it("nor does one made before the clock went wrong count as made after what others have done since", async () => {
+    if (mode === "based") return;
+    const { devices } = await sharing(mode, ["A", "B"], { adapter: { policy: { write: (_model, record) => record.body !== "bad" } } });
+    const [a, b] = [devices[0]!, devices[1]!];
+    await a.edit("n1", { title: "A's" });
+    await withClock(60_000, () => b.edit("n1", { title: "B's, later" }));
+    await b.sync();
+    await withClock(3_600_000, () => a.edit("n1", { body: "bad" }));
+    await settle([a, b]);
+    for (const rows of await all([a, b])) expect(rows).toEqual([{ uuid: "n1", title: "B's, later", body: "b0" }]);
+  });
+
   it("an edit refused for its device's nodeId goes once that has another", async () => {
     for (const nodeId of ["x".repeat(600), "a\u0000b"]) {
       const { remote, devices } = await sharing(mode, ["B"]);
@@ -88,6 +143,42 @@ describe.each(MODES)("sync histories [%s]", (mode) => {
       const again = open(remote, "A", mode, { local: a.local });
       await settle([again, b]);
       for (const replica of [again, b]) expect([nodeId.length, await replica.rows(), await replica.outbox()]).toEqual([nodeId.length, [{ uuid: "n1", title: "A's", body: "b0" }], []]);
+    }
+  });
+
+  it("a default made here has what the server set on it, also where the answer to its push was lost", async () => {
+    for (const isRestarted of [false, true]) {
+      const { remote } = serve(mode, { target: { stamp: ({ record }) => ({ ...record, tag: "the server's" }) } });
+      const { meanwhile, target } = interrupted(remote);
+      let a = open(target, "A", mode);
+      await a.notes.create({ uuid: "n1", title: "t0" }, { onConflict: "ignore" });
+      meanwhile.pushed = breaksOff;
+      await expect(a.sync()).rejects.toThrow("connection lost");
+      if (isRestarted) a = open(target, "A", mode, { local: a.local });
+      await settle([a]);
+      expect([await a.rows(), await a.outbox(), a.heard]).toEqual([[{ uuid: "n1", title: "t0", tag: "the server's" }], [], []]);
+    }
+  });
+
+  it("nor does its new stamp put it past what others have done to the record after it", async () => {
+    if (mode === "based") return; // it hears of the conflict
+    for (const what of ["edit", "remove"] as const) {
+      const { remote, devices } = await sharing(mode, ["B"]);
+      const b = devices[0]!;
+      const a = open(remote, "a\u0000b", mode); // (no server takes that)
+      await a.sync();
+      await a.edit("n1", { title: "A's", tag: "A's" });
+      await tick();
+      if (what === "edit") await b.edit("n1", { title: "B's, later" });
+      else await b.remove("n1");
+      await b.sync();
+      await a.sync();
+      expect(a.heard).toEqual(["rejected VERSION_AHEAD n1"]);
+      const again = open(remote, "A", mode, { local: a.local });
+      await settle([again, b]);
+      const edited = { uuid: "n1", title: "B's, later", body: "b0", ...(mode === "field" ? { tag: "A's" } : {}) };
+      for (const replica of [again, b]) expect([what, await replica.rows()]).toEqual([what, what === "edit" ? [edited] : []]);
+      expect(await again.outbox()).toEqual([]);
     }
   });
 
