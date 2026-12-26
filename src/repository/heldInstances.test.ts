@@ -835,7 +835,7 @@ describe("an instance that isn't the manager's own any more", () => {
       const item = await make();
       await items.removeWhere(eq("uuid", uuid));
       await items.save(item).persist();
-      expect([how, await stored(uuid)]).toEqual([how, row(0, 0)]);
+      expect([how, await stored(uuid), (await items.get(uuid)) === item]).toEqual([how, row(0, 0), true]);
     }
     const removed = await orm.transaction(async (tx) => {
       const item = (await mine(tx).get("b"))!;
@@ -843,6 +843,6 @@ describe("an instance that isn't the manager's own any more", () => {
       return item;
     });
     await items.save(removed).persist();
-    expect(await stored("b")).toEqual(row(0, 0));
+    expect([await stored("b"), (await items.get("b")) === removed]).toEqual([row(0, 0), true]);
   });
 });

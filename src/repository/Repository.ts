@@ -4566,7 +4566,17 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const uuid = instance.uuid as Uuid;
     const has = ({ cache, made }: Repository<P>) => cache.getInstance(uuid) === instance || made.get(uuid) === instance;
     if (has(this)) return false;
-    return !!looseOf(instance) || !!this.savedOf(instance) || this.outside().some((outer) => has(outer) || !!outer.savedOf(instance));
+    return !!this.looseHere(instance) || !!this.savedOf(instance) || this.outside().some((outer) => has(outer) || !!outer.savedOf(instance));
+  }
+
+  /**
+   * `looseOf`, unless the record has been removed since: the instance makes it again then, with all it has, as one does that the manager's
+   * repository served.
+   */
+  private looseHere(instance: Record_): Loose | undefined {
+    const loose = looseOf(instance);
+    const isGone = ({ cache }: Repository<P>) => cache.wasRemovedSince(instance.uuid as Uuid, loose!.since);
+    return loose && !isGone(this) && !this.outside().some(isGone) ? loose : undefined;
   }
 
   /** What the application has saved with this repository of an instance that is somebody else's (`saves`). */
@@ -4581,12 +4591,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const outside = this.outside();
     const at = outside.findIndex(({ cache }) => cache.getInstance(uuid) === guest);
     const home = outside[at];
-    const loose = home ? undefined : looseOf(guest);
+    const loose = home ? undefined : this.looseHere(guest);
     let shown = home ? home.cache.getBaseline(uuid) : loose?.shown;
-    const all = [this, ...outside];
-    if (loose?.isUnmade && !all.some(({ cache }) => cache.getBaseline(uuid))) shown = undefined;
-    // (Removed since then, the record is made again with all it has, as from an instance that the manager's repository served.)
-    if (loose && all.some(({ cache }) => cache.wasRemovedSince(uuid, loose.since))) shown = undefined;
+    if (loose?.isUnmade && ![this, ...outside].some(({ cache }) => cache.getBaseline(uuid))) shown = undefined;
     for (const repository of [this, ...(home ? outside.slice(0, at) : outside)].reverse()) {
       const saved = repository.savedOf(guest);
       if (saved) shown = saved.dirty ? shown && withEdits(shown, saved) : saved.record;
