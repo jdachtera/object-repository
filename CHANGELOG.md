@@ -593,6 +593,8 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 - A patch that writes nothing (`patch(uuid, {})`), in a transaction on SQLite, D1, IndexedDB, Mongo and in memory, stored the whole record
   as the transaction had read it, over what others had written since. On Mongo, an `upsert()` that found its record and had nothing in
   `set` was told of as a change.
+- On SQLite and D1, repositories could go on serving an old value of a field that was saved just as a transaction ended which had
+  written another field of the record, and the next change computed from it was wrong.
 - A record that one flush or transaction wrote several times was told of to `changes()` each time. An instance held elsewhere could go on
   to show a reference that was only there in between. It is told of once now, as it is stored.
 - In a transaction on SQLite, D1, IndexedDB, Mongo and in memory, a commit of somebody else to another field of a record made the
