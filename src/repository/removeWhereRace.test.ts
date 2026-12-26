@@ -12,6 +12,7 @@ import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { HooksBackend } from "../backends/decorators/HooksBackend.js";
 import { SyncBackend } from "../sync/SyncBackend.js";
 import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
+import { TransactionConflictError } from "../core/errors.js";
 import { SYSTEM_CONTEXT as ctx, type JsonObject } from "../core/types.js";
 import { isMultiPatching, type Backend } from "../core/Backend.js";
 import type { QueryPlan } from "../core/QueryPlan.js";
@@ -103,16 +104,21 @@ describe("removeWhere() while another writer changes a record", () => {
     return [count, live];
   });
 
-  onEveryEngine(engines, "nor in a transaction that writes at its end", async (backend) => {
+  onEveryEngine(engines, "nor in a transaction that writes at its end, which is refused: its count wouldn't be so", async (backend) => {
     const { orm, sessions } = define(backend);
     await orm.ready();
     for (const uuid of ["a", "b"]) sessions.save(sessions.createInstance({ uuid, expires: 1, meta: { k: 1 } }));
     await sessions.persist();
     if (backend.capabilities.transactions && "transaction" in backend && backend.transaction) return ["b"]; // (locks the rows from the start)
-    await orm.transaction(async (tx) => {
-      await tx.repository("rwr_session").removeWhere(lt("expires", 10));
-      await write(backend, "rwr_session", "b", { expires: 99 });
-    });
+    const counts: number[] = [];
+    const sweep = (retries: number) => orm.transaction(async (tx) => {
+      counts.push(await tx.repository("rwr_session").removeWhere(lt("expires", 10)));
+      if (counts.length < 3) await write(backend, "rwr_session", "b", { expires: counts.length === 1 ? 5 : 99 });
+    }, { retries });
+    await expect(sweep(0)).rejects.toThrow(TransactionConflictError);
+    expect(await uuids(backend, "rwr_session")).toEqual(["a", "b"]);
+    await sweep(1);
+    expect(counts).toEqual([2, 2, 1]);
     return uuids(backend, "rwr_session");
   });
 

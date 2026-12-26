@@ -117,7 +117,8 @@ export interface Backend<_T = JsonObject> {
    * constructor's handler). A `persist()` does not refresh them itself. So every write this backend
    * commits must be reported here: one `saved` event with the full stored record per saved record and
    * one `removed` event per removal, once the write has committed (never for one that rolls back) —
-   * an in-process store before the call that committed it resolves. A backend that doesn't is not a
+   * an in-process store before the call that committed it resolves. (One for a record that a flush or a
+   * transaction writes several times: what it was in between is nowhere stored.) A backend that doesn't is not a
    * valid `Backend`: its own writes leave every cached query stale. What may be missing is only what
    * this backend can't observe: writes other processes make to the same store (`capabilities.changeFeed`
    * says whether those are reported).
@@ -644,7 +645,11 @@ export type PatchOp =
  * wrote, carrying the record as stored after the write (the same holds for `patchMany` and `upsert`).
  */
 export interface PatchingBackend {
-  patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<void>;
+  /**
+   * Resolves to 0 where there is no record of that uuid, else to 1. (A backend may leave it out: then the repository takes the
+   * record to have been there.)
+   */
+  patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<number | void>;
 }
 
 /** Narrow a backend to the patching interface. */
@@ -701,7 +706,8 @@ export interface RewritingBackend {
 
 /**
  * Optional capability: hold a `persist()` to a record that was read before it. A `PolicyBackend` asks its rules about the
- * record a write replaces, and has the store look at it again as it writes.
+ * record a write replaces, and has the store look at it again as it writes. So does a transaction that is written in one flush
+ * (`RepositoryManager.transaction`) with the records its patches were computed from.
  */
 export interface CheckingBackend {
   /**
@@ -715,6 +721,27 @@ export interface CheckingBackend {
    * passes this on passes on the records themselves.
    */
   queueCheck(model: string, uuid: Uuid, check: (stored: JsonObject | undefined) => void, ctx: Context): void;
+}
+
+/**
+ * Optional capability: have patches made one after the other. It is for a backend that takes a patch only as a read and a save,
+ * for what it makes of a save goes by more than the record (`SyncBackend` stamps each and queues it for the server, a hook
+ * above it is run), and that others write to beside the repository, as a pull does. A repository reads the records, computes
+ * them and saves them in one such step, held to what it has read where the backend can do that (`CheckingBackend`), and does so
+ * again where one of them was changed in between.
+ */
+export interface SerialPatchingBackend {
+  /**
+   * Run `step` once every step given before it has ended, whichever way, and resolve to what it does. A layer passes this on as
+   * it is, so that the patches made above it and those made beside it take turns. (It holds back patches alone: a save, a
+   * removal and a pull go on meanwhile, and `step` may persist.)
+   */
+  patchInTurn<T>(step: () => Promise<T>): Promise<T>;
+}
+
+/** Narrow a backend to the interface for patches made in turn. */
+export function isSerialPatching(backend: object): backend is SerialPatchingBackend {
+  return typeof (backend as Partial<SerialPatchingBackend>).patchInTurn === "function";
 }
 
 /** Narrow a backend to the checking interface. */
@@ -739,13 +766,14 @@ export function isRewriting(backend: object): backend is RewritingBackend {
  * fields into an upserted document; `setOnInsert` already holds the declared ones).
  */
 export interface UpsertingBackend {
+  /** Resolves to the uuid of the record it has written, where the backend knows it: `set` may have moved it out of what `where` matches. */
   upsert(
     model: string,
     where: ExpressionNode,
     set: JsonObject,
     setOnInsert: JsonObject,
     ctx: Context
-  ): Promise<void>;
+  ): Promise<Uuid | void>;
 }
 
 /** Narrow a backend to the upserting interface. */
@@ -780,6 +808,10 @@ export function isRawQueryable(backend: object): backend is RawQueryable {
  * Each call must be isolated from every other one in flight (its own connection). Backends without
  * that (in-memory, IndexedDB, SQLite's single connection, Mongo) omit this, and the manager gives each
  * transaction a unit of work of its own instead (write-batching).
+ *
+ * The scoped backend's own `transaction` runs one inside it, a savepoint: what throws there takes back that part alone. Where the
+ * scoped backend has none, the manager runs an inner transaction's writes on it as they are, and one that throws takes all of the
+ * outer one back.
  */
 export interface TransactionalBackend {
   transaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context): Promise<T>;

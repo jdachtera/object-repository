@@ -96,6 +96,12 @@ its record and stores it with its outbox entry in one flush. So an edit always b
 from, whatever another device's clock wrote there, and what isn't persisted neither lands nor replicates. A
 `reconcile()` first persists what was saved before it was called.
 
+`patch()` and `patchWhere()` read the record, compute it and save it, one patch after the other, and only while the record is
+as it was read. So of many `inc()` at once all count on the device, a guard (`{ where }`) is held to the record as it is by then,
+and where a pull has brought another version meanwhile they go by that one. Through hooks and an access policy over the
+`SyncBackend` too. A patch that changes nothing isn't pushed. What another device has counted meanwhile is another matter: each
+pushes the number it has come to, and the later one stands. In based mode the server's `merge` settles that, or `onConflict` hears of it.
+
 **`create()`** never overwrites, here as on any store: a uuid that is taken is refused, or left alone with
 `onConflict: "ignore"`, and a removed record's uuid is free. A device can't know of a record it hasn't pulled,
 though. When two devices create one uuid (the settings an application seeds on every device), the first of the
@@ -106,7 +112,13 @@ which gives way.
 **A removal and an edit made at the same time**: the later one counts. An edit that is later than a removal it
 didn't know of brings the record back, on every device, with all the fields it had. A record created on a device
 that no push has carried to the server yet isn't what another device removed: that was an earlier record of the
-same uuid, and the new one stays. Once a push has, the removal counts, also where its answer was lost.
+same uuid, and the new one stays, without anything the other held (field by field too, whichever of the two is
+later, and also where the removal reaches the server just before the new record does). A field both were made with shows
+the value of the first of the two until then, and the new one's own from there on. Without `fieldLevel` nothing
+tells what of a record is whose: one edited here after the other was pulled stays as it is here. Once a push has
+carried it there, or may have (its answer was lost), a later removal counts. Two devices' records of one uuid that the
+server has both had are one record: with `fieldLevel`, an edit of either that is later than a removal brings back what
+both held.
 
 ## No overwritten edits (based mode)
 
@@ -205,7 +217,8 @@ const backend = new SyncBackend({
   or on another device, or the server has something newer of the record that fits. All replicas then hold the same.
 - The hook is called at the end of a `reconcile()`, in every mode, once per record and holder, also across sessions:
   keep what the user has yet to decide. What waits is stored in the replica (`_sync_state`), and later changes of
-  the record are taken into it.
+  the record are taken into it. Edits of the record that are still to be pushed go on their way meanwhile, and count over
+  it once it is stored.
 - An edit of the old copy meanwhile is synced as any other edit made without knowing of the server's version.
 - Values that records hand on to each other are no conflict, whichever order they come in: a swap of two titles, a
   shift of positions. For a swap the records involved give up the value for a moment, in a flush of its own.
@@ -264,25 +277,35 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
   A device that was away for longer is told to start over (`SyncPullResult.reset`): it pulls the log from the
   beginning and then drops the records it holds that the server had and no longer has, also of models the app
   hasn't defined yet. Edits it hasn't pushed stay and are pushed; one of a record removed that long ago brings the
-  record back. What the server never had stays: records of a model it doesn't serve, ones it refused without saying
-  what it has instead, ones from before the store was synced. A record the policy has since hidden from the device
-  goes. Clients up to 3.0.0-rc.9 don't know of starting over and keep their copies, so set it once those are gone.
+  record back, as the device has it. So does one it did push, if the answer was lost and the log has forgotten the
+  record since: the device can't tell the two apart. What the server never had stays: records of a model it doesn't
+  serve, ones it refused without saying what it has instead, ones from before the store was synced. A record the policy
+  has since hidden from the device goes. Clients up to 3.0.0-rc.9 don't know of starting over and keep their copies, so
+  set it once those are gone.
   A device that is updated from one of those doesn't know what it was refused then: what it has of a model of which
   the log names no record stays for good, though the server may have served and lost all of it.
-- **Several tabs** over one IndexedDB may each have a `SyncBackend`, under one `nodeId` or under their own. A tab
-  finds the others' edits in the store, pushes them as its own, and in based mode keeps the version each was made
-  from. Its loaded records and live queries hear of what another tab wrote once that has been synced, with its own
-  next `reconcile()`: `watch()` in each. `onConflict` is called in each tab whose push is refused. In based mode
-  milliseconds are left in which two tabs can miss each other: an edit stored just while another tab puts the
-  server's version of that very record in its place counts as made from that version. Where that must not be, edit
-  and sync in one tab at a time.
+- **Several tabs** over one IndexedDB may each have a `SyncBackend`, under one `nodeId` or under their own. A tab finds
+  the others' edits in the store, pushes them as its own, and in based mode keeps the version each was made from. Its
+  loaded records and live queries hear of what another tab wrote once that has been synced, with its own next
+  `reconcile()`: `watch()` in each. `onConflict` is called in each tab whose push is refused. Milliseconds are left in
+  which two tabs can miss each other. A tab stores what it has pulled of a record over what another tab writes to that
+  very record in the same moment. That edit is pushed all the same, and is back with the next pull. But an `inc()`, or a
+  transaction, that comes in between goes by the value from before, and its check doesn't tell. (Beside a patch in
+  another tab it is made again, so of increments made in both tabs all count.) In based mode such an edit counts as made
+  from the version pulled. Where the other tab was taking back an edit the server refused, the refused value can stay on
+  the device until that field is changed again. Without `fieldLevel`, two edits of one record that both tabs store at the
+  same moment come to the later one, also where they are of two fields. And under one `nodeId`, two edits of one field (of
+  one record, without `fieldLevel`) that both tabs store in the same millisecond can leave the device with the one the
+  others don't get. Where that must not be, edit and sync in one tab at a time.
 - **Migrations.** Each device migrates its own store, with the edits it hasn't pushed
   ([MIGRATIONS.md](MIGRATIONS.md#decorated-and-synced-stacks)). The server's log keeps every record as it was pushed,
   so a device that starts with an empty store gets those nobody has saved since in the old shape. For a renamed
   field, go on declaring the old name (`text({ deprecatedSince, mirrors })`) on the clients: it is read from there.
-- **What is pushed.** One change per record, the latest, however often it was edited offline. Each carries the
-  whole record: where only a title changes often beside a large field (an embedding, a document's text), keep
-  the large field in a model of its own.
+- **What is written and pushed.** A save, a patch or a transaction writes the fields it changed into the record as it is on
+  the device by then, in every mode: it undoes nothing that a pull, or another part of the application, has changed in other
+  fields. What is pushed is one change per record, the latest, however often it was edited offline. Each carries the whole
+  record, and without `fieldLevel` counts as that between devices. Where only a title changes often beside a large field (an
+  embedding, a document's text), keep the large field in a model of its own.
 - **Reconcile is client-driven or notified.** Call `reconcile()` yourself, or `watch()` it on the
   server's notices. A notice carries no data: what it says is only that a pull would return something.
   Calls run one after another, and those made while one waits for its turn come down to that one. The first of a
@@ -334,9 +357,16 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
   `rejected` with the server's current version of the record (once for each record); the rest of the push goes
   through. `SyncBackend` drops the refused change from its outbox, takes the server's version (or drops
   its copy if the server has none it may see), and calls `onRejected`, whose `local` is the refused record as the
-  user had it: the place to keep it for them. Earlier edits of the record still queued
-  then go on their own (not in based mode, which pushes one change per record, nor where pushes are `atomic`). A change refused only for its
-  stamp (`VERSION_AHEAD`) keeps the edit and is pushed again under a new stamp.
+  user had it: the place to keep it for them. To store it again with what was wrong put right, name all of it in a patch,
+  `notes.patch(uuid, { title: local.title, body: corrected })`. While the hook is called, the record's instance still shows
+  the refused edit, so a `save()` made at once can't tell what differs from the server's version: without `fieldLevel` it is of
+  all the fields in which the refused record does, and with it only of those the hook changes on the instance.
+  An edit that waits to be stored meanwhile is laid over the server's version. Earlier
+  edits of the record still queued stay on the device and go on their own (not in based mode, which pushes one change per
+  record, nor where pushes are `atomic`: the device is then back at what the server has). A change refused only for its stamp
+  (`VERSION_AHEAD`) keeps the edit and is pushed again under a new stamp. So are those queued of the record since, and before
+  if they are ahead too, each under one of its own: one of them that is then refused for what it says leaves the others. A
+  removal of a record that is removed already and isn't the user's to remove comes to nothing, without a word.
 - **Versions are bounded.** The server refuses (`VERSION_AHEAD`) a version that isn't a well-formed HLC
   timestamp or is more than `maxClockSkewMs` (default 5 minutes) ahead of its clock, field versions
   included. A counter of more than six digits counts for the time it would carry over to.

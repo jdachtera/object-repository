@@ -8,7 +8,7 @@ import type { SyncChange, SyncCursor, SyncPullResult, SyncPushResult, SyncReject
 import type { SyncJudge, SyncLogged } from "../core/SyncTarget.ts";
 import { fnv1a } from "../core/hash.ts";
 import { notify } from "../core/notify.ts";
-import { hlcInPlace, hlcPhysicalTime } from "../sync/hlc.ts";
+import { MAX_VERSION, NO_TEXT, hlcInPlace, hlcIsUnfit, hlcPhysicalTime, isLonger } from "../sync/hlc.ts";
 import { fieldOf, hasField, LoggedRecord, loggedRecords, putField, recordKey, restamped } from "../sync/merge.ts";
 import { answerRefused } from "../sync/refusedPush.ts";
 import type { AccessPolicy } from "../backends/decorators/PolicyBackend.ts";
@@ -94,18 +94,16 @@ const UNJUDGED = "__unjudged";
 type Unjudged = { by: string; over: string };
 
 /**
- * How long (bytes) the name of a model, a record's uuid and a version may be. A log has them in keys and sorts by them, and
- * what is too long for that fails with everything it is among: the next push of the record, whoever's it is, or
- * everybody's first pull. (Postgres takes 2,704 bytes in one key, which the three are in together.)
+ * How long (bytes) the name of a model and a record's uuid may be; a version, `MAX_VERSION`. A log has them in keys and
+ * sorts by them, and what is too long for that fails with everything it is among: the next push of the record, whoever's
+ * it is, or everybody's first pull. (Postgres takes 2,704 bytes in one key, which the three are in together.)
  */
-const [MAX_MODEL, MAX_UUID, MAX_VERSION] = [255, 1_800, 512];
+const [MAX_MODEL, MAX_UUID] = [255, 1_800];
 
-/** What a database has no place for in a text, or stores as another: NUL, and half a character. */
-const NO_TEXT = /\u0000|\p{Cs}/u;
 /**
- * … or sorts otherwise than a client: also the characters whose UTF-16 is above that of those past U+FFFF. (Not asked of the
- * versions of fields, by which no database sorts. A device sends those of a whole record, also of fields that another one set
- * under a version a server up to 3.0.0-rc.9 took.)
+ * What a database has no place for in a text (`NO_TEXT`), or sorts otherwise than a client: also the characters whose
+ * UTF-16 is above that of those past U+FFFF. (Not asked of the versions of fields, by which no database sorts. A device
+ * sends those of a whole record, also of fields that another one set under a version a server up to 3.0.0-rc.9 took.)
  */
 const SORTS_OTHERWISE = /[\u0000\uE000-\uFFFF]|\p{Cs}/u;
 
@@ -371,10 +369,13 @@ export class SyncTargetAdapter implements TransportAdapter {
 
   /**
    * A push's answer as `ctx` may see it. It has each record once, however many changes of it were pushed: with every one
-   * of them, a small push would have an answer of any size. (A client takes the last there is of a record.)
+   * of them, a small push would have an answer of any size. (A client takes the last there is of a record.) A removal the
+   * record was pushed without knowing of comes besides what the record is stored as.
    */
   private async scopeConflicts(result: SyncPushResult, ctx: Context): Promise<SyncPushResult> {
-    const [conflicts, merged] = [lastOfEach(result.conflicts), lastOfEach(result.merged)];
+    const isRemoval = ({ kind }: SyncChange): boolean => kind === "removed";
+    const conflicts = [...lastOfEach(result.conflicts.filter((change) => !isRemoval(change))), ...lastOfEach(result.conflicts.filter(isRemoval))];
+    const merged = lastOfEach(result.merged);
     // Field by field, what beat a change is the record as it stands (now, with what else of this push went through).
     const refused = lastOfEach(result.rejected).flatMap((rejection) => rejection.current ?? []);
     const beaten = [...conflicts, ...refused].filter((change) => change.fieldVersions);
@@ -672,7 +673,7 @@ export class SyncTargetAdapter implements TransportAdapter {
 
   /** Refuse a version the server can't place in time, one too far ahead of its clock, or one a store can't keep in its place. */
   private checkVersion(version: string, unfit = SORTS_OTHERWISE): void {
-    if (typeof version === "string" && (isLonger(version, MAX_VERSION) || unfit.test(version))) {
+    if (typeof version === "string" && hlcIsUnfit(version, unfit)) {
       const why = `at most ${MAX_VERSION} bytes long, without NUL or a character from U+E000 to U+FFFF`;
       throw new VersionAheadError(`A change's version has to be ${why}: give the device another nodeId.`);
     }
@@ -727,11 +728,6 @@ function positive(name: string, value: number): number | undefined {
 function withoutOwn<T>(fields: Record<string, T>): Record<string, T> {
   return Object.fromEntries(Object.entries(fields).filter(([key]) => !isDerivedName(key)));
 }
-
-/** Whether a text takes more than `bytes` in UTF-8. */
-const isLonger = (text: string, bytes: number): boolean =>
-  text.length > bytes || (text.length * 3 > bytes && encoder.encode(text).length > bytes);
-const encoder = new TextEncoder();
 
 function isVersionMap(value: unknown): value is Record<string, string> {
   return typeof value === "object" && value !== null && !Array.isArray(value) && Object.values(value).every((v) => typeof v === "string");

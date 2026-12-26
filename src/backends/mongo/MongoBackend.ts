@@ -47,7 +47,7 @@ import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
 import { PatchContentionError } from "../../repository/returning.ts";
 import { RemovalConditions, unmet } from "../util/removals.ts";
 import { DuplicateTries } from "../util/duplicateTries.ts";
-import { asStored } from "../util/ontoStored.ts";
+import { asStored, eventsOf } from "../util/ontoStored.ts";
 import {
   queuedCheck, queuedRewrite, resolveRewrites, splitQueue, type QueuedCheck, type QueuedRewrite, type Resolved
 } from "../util/rewrites.ts";
@@ -60,6 +60,7 @@ import { hasNode } from "../../expressions/names.ts";
 import { getPath } from "../../expressions/path.ts";
 import { nullability, valueKind, type ValueKind } from "../sql/valueSql.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
+import { DocumentTurns } from "./documentTurns.ts";
 
 /** The unfiltered predicate, for a migration operation that touches every record. */
 const ALL_RECORDS: ExpressionNode = all().serialize();
@@ -128,6 +129,8 @@ export interface MongoCollection {
   bulkWrite(operations: readonly object[], options?: MongoWriteOptions): Promise<unknown>;
   updateOne(filter: MongoFilter, update: object, options?: { upsert?: boolean }): Promise<unknown>;
   updateMany(filter: MongoFilter, update: object): Promise<unknown>;
+  /** Tells an `upsert` which document it has written; the real driver's `Collection` has it. Without it, that is the one found before. */
+  findOneAndUpdate?(filter: MongoFilter, update: object, options: object): Promise<unknown>;
   /** Needed only by a migration's `dropIndex`; the real driver's `Collection` has it. */
   dropIndex?(name: string): Promise<unknown>;
   /**
@@ -1838,17 +1841,20 @@ export class MongoBackend
    * backend drops its cached results and refreshes its write baseline. Like `persist`, each waits for the
    * model's indexes first (`ensure`), and keeps the TTL fields' date copies in step (`compileMongoUpdate`).
    */
-  async patch(model: string, uuid: string, ops: Record<string, PatchOp>, _ctx: Context): Promise<void> {
+  async patch(model: string, uuid: string, ops: Record<string, PatchOp>, _ctx: Context): Promise<number> {
     await this.ensure(model);
     this.refuseArrayOps(model, ops);
     const collection = this.db.collection(model);
     const key = keyFilter(uuid, this.identityFor(model));
     const { update, after } = compileMongoUpdate(this.storedOps(model, ops), this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
-    await collection.updateOne(key, update).catch((error: unknown) => {
+    const result = await this.turns.atomic(this.named(model, [uuid]), () => collection.updateOne(key, update)).catch((error: unknown) => {
       throw this.uniqueViolation(error) ?? error;
     });
+    const matched = result ? matchedCount(result) : 1; // (an acknowledged one always tells)
+    if (!matched) return 0;
     if (after) await collection.updateOne(key, after);
     await this.emitWritten(model, key);
+    return matched;
   }
 
   /**
@@ -1972,8 +1978,9 @@ export class MongoBackend
     let matched = 0;
     for (const chunk of keyChunks(keys)) {
       const byKey = { [field]: { $in: chunk } };
+      const documents = this.named(model, chunk.map((key) => this.identityFor(model).decode(key)));
       matched += matchedCount(
-        await collection.updateMany({ $and: [filter, byKey] }, update).catch((error: unknown) => {
+        await this.turns.atomic(documents, () => collection.updateMany({ $and: [filter, byKey] }, update)).catch((error: unknown) => {
           throw this.uniqueViolation(error) ?? error;
         })
       );
@@ -1990,7 +1997,7 @@ export class MongoBackend
    * `uuid` (stored under the identity field) and the match's equality fields included; Mongo seeds an
    * upserted document from the filter's equality fields too, and `$setOnInsert` writes over them.
    */
-  async upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context): Promise<void> {
+  async upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context): Promise<Uuid | undefined> {
     await this.ensure(model);
     this.refuseArrayKeys(model, set, true);
     this.refuseArrayKeys(model, setOnInsert, true);
@@ -2019,8 +2026,7 @@ export class MongoBackend
     const collection = this.db.collection(model);
     // Whole, as one operation of the server's: a long text it has to look for, too.
     const filter = compileFilter(where, this.identityFor(model), model, this.natives(model));
-    // The key of the document an update would land on, read first: `set` may change the very fields
-    // `where` matches, so the written document is read back by its key, not by `where`.
+    // The key of the document an update is likely to land on, read first: a flush of this process that writes it goes before.
     const field = this.identityFor(model).field;
     const [found] = await collection.find(filter, { limit: 1, projection: { [field]: 1 } }).toArray();
     // The server seeds an inserted document from the filter's equalities — `contains(tags, "x")` as
@@ -2035,30 +2041,44 @@ export class MongoBackend
     const insertWrites = [...Object.keys(mappedSet), ...Object.keys(mappedInsert), field];
     const seeds = filterPaths(filter).some((path) => !insertWrites.some((key) => overlaps(key, path)));
     const sent = seeds ? { $or: [filter, { _id: { $type: "minKey" } }] } : filter;
-    const upsertOnce = async () => (await collection.updateOne(sent, update, { upsert: true })) as { upsertedId?: unknown } | null | undefined;
-    let result: { upsertedId?: unknown } | null | undefined;
+    const documents = found ? this.named(model, [this.identityFor(model).decode(found[field])]) : [];
+    /** Resolves to what names the document it has written: `set` may change the fields that `where` matches, and others may match, too. */
+    const upsertOnce = () =>
+      this.turns.atomic(documents, async (): Promise<MongoFilter | undefined> => {
+        if (collection.findOneAndUpdate) {
+          const options = { upsert: true, returnDocument: "after", projection: { [field]: 1 } };
+          const answer = (await collection.findOneAndUpdate(sent, update, options)) as Record<string, unknown> | null;
+          // (A driver before 6 answers with more than the document.)
+          const doc = (answer && "lastErrorObject" in answer ? answer.value : answer) as Record<string, unknown> | null;
+          return doc ? { [field]: doc[field] } : undefined;
+        }
+        const { upsertedId } = ((await collection.updateOne(sent, update, { upsert: true })) ?? {}) as { upsertedId?: unknown };
+        return upsertedId != null ? { _id: upsertedId } : found && { [field]: found[field] };
+      });
+    let its: MongoFilter | undefined;
     try {
-      try {
-        result = await upsertOnce();
-      } catch (error) {
+      its = await upsertOnce().catch((error: unknown) => {
         if ((error as { code?: unknown }).code !== 11000) throw error;
-        result = await upsertOnce();
-      }
+        return upsertOnce();
+      });
     } catch (error) {
       throw this.uniqueViolation(error) ?? error;
     }
-    // An insert reports the new document's `_id` (the driver's `upsertedId`).
-    if (result?.upsertedId != null) await this.emitWritten(model, { _id: result.upsertedId });
-    else if (found) await this.emitWritten(model, { [field]: found[field] });
+    // (Nothing of a record that was there is written without a `set`: there is nothing to tell of.)
+    const uuid = found && its && field in its ? this.identityFor(model).decode(found[field]) : undefined;
+    if (uuid !== undefined && !update.$set && !update.$unset && this.identityFor(model).decode(its![field]) === uuid) return uuid;
+    return its && (await this.emitWritten(model, its))[0];
   }
 
-  /** Read back the documents `filter` selects and announce each as `saved`, in its stored state. */
-  private async emitWritten(model: string, filter: MongoFilter): Promise<void> {
+  /** Read back the documents `filter` selects and announce each as `saved`, in its stored state. Resolves to their uuids. */
+  private async emitWritten(model: string, filter: MongoFilter): Promise<Uuid[]> {
     const docs = await this.db.collection(model).find(filter).toArray();
-    for (const doc of docs) {
+    return docs.map((doc) => {
       const record = fromStored(doc, model, this.identityFor(model), this.natives(model));
-      this.emit({ model, uuid: String(record.uuid), kind: "saved", record: asStored(record) });
-    }
+      const uuid = String(record.uuid);
+      this.emit({ model, uuid, kind: "saved", record: asStored(record) });
+      return uuid;
+    });
   }
 
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[], insert?: InsertMode): void {
@@ -2276,13 +2296,8 @@ export class MongoBackend
     return { saved: [...rewritten.saved, ...saved], removed: [...rewritten.removed, ...removed] };
   }
 
-  private announce({ saved, removed }: PersistResult): void {
-    for (const change of saved) {
-      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
-    }
-    for (const change of removed) {
-      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
-    }
+  private announce(result: PersistResult): void {
+    for (const event of eventsOf(result)) this.emit(event);
   }
 
   /**
@@ -2323,8 +2338,10 @@ export class MongoBackend
       let result: Resolved = { saved: [], removed: [] };
       const session = await this.transactionSession();
       try {
-        if (!session) result = await this.rewriteInPlace(model, queued);
-        else {
+        if (!session) {
+          const documents = this.named(model, queued.map(({ record }) => String(record.uuid)));
+          result = await this.turns.inPlace(documents, () => this.rewriteInPlace(model, queued));
+        } else {
           await session.withTransaction(async () => {
             const { changes, ops } = await this.readRewrites(model, queued, (doc) => ({ _id: doc._id }), session);
             result = changes;
@@ -2462,7 +2479,7 @@ export class MongoBackend
   /**
    * A duplicate-key error (code 11000) as the driver-agnostic `UniqueConstraintError`, with the driver's
    * error as `cause`: the model by the collection named in the message, the fields by the registered index
-   * named there (the identity field's index or `_id_` as `uuid`), else by the error's `keyPattern`.
+   * named there (the identity field's index or `_id_` as `uuid`), else by the error's `keyPattern` (that of a bulk write has none).
    */
   private uniqueViolation(error: unknown, models: readonly string[] = []): UniqueConstraintError | undefined {
     const failed = error as { code?: unknown; message?: unknown; keyPattern?: unknown; writeErrors?: unknown } | null;
@@ -2476,7 +2493,7 @@ export class MongoBackend
     const identity = this.identityFor(model).field;
     const fields = spec
       ? spec.fields.map((field) => field.path)
-      : indexName === "_id_" || keys.includes(identity)
+      : indexName === "_id_" || indexName === `${identity}_1` || keys.includes(identity)
         ? ["uuid"]
         : keys.map((key) => key.replace(/^__ci\./, ""));
     const mapped = new UniqueConstraintError(model, fields);
@@ -2526,7 +2543,8 @@ export class MongoBackend
    * - not isolated: until the undo, other readers can see the writes that landed, and act on them;
    * - not a lock: a write another client makes to one of the same records between the read and the undo
    *   is overwritten by the undo (a lost update), and a record another client creates under an id the
-   *   persist created is deleted with it;
+   *   persist created is deleted with it. Within this process they take turns (`DocumentTurns`), so it is only
+   *   another process's write that this can happen to;
    * - not durable against a crash: a process that dies between a failed write and its undo leaves the
    *   writes that landed in place;
    * - when the undo itself fails (the connection lost, say), `MongoRestoreError` carries both errors, and
@@ -2553,7 +2571,9 @@ export class MongoBackend
     if (count === 0 && !checks.length) return kept;
     if (count === 1 && !checks.length) {
       const [[model, collection]] = batches as [[string, CollectionWrites]];
-      const result = (await this.db.collection(model).bulkWrite(collection.ops)) as { deletedCount?: number } | undefined;
+      const result = (await this.turns.atomic(this.named(model, collection.ids), () => this.db.collection(model).bulkWrite(collection.ops))) as
+        | { deletedCount?: number }
+        | undefined;
       for (const change of insertsAt(collection, gaveWay(collection, result))) kept.add(change);
       for (const change of conditional.keys()) settle(change, result?.deletedCount !== 0);
       return kept;
@@ -2576,17 +2596,31 @@ export class MongoBackend
       return kept;
     }
     const untold = new Set<string>();
-    for (let attempt = 1; ; attempt++) {
-      try {
-        return await this.flushInPlace(batches, conditional, checks, untold);
-      } catch (error) {
-        if (!(error instanceof DocumentChanged)) throw error;
-        const { model, id } = error;
-        if (attempt === REWRITE_ATTEMPTS) throw new PatchContentionError(model, REWRITE_ATTEMPTS, "rewrite");
-        // Its check says what it makes of the document as it is now; one that reads as it did isn't equal to itself.
-        if (sameDocument((await this.readByKey(model, [id])).get(id), error.doc)) untold.add(`${model}\0${id}`);
+    const documents = [...batches.flatMap(([model, { ids }]) => this.named(model, ids)), ...checks.flatMap(({ model, record }) => this.named(model, [String(record.uuid)]))];
+    return this.turns.inPlace(documents, async () => {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await this.flushInPlace(batches, conditional, checks, untold);
+        } catch (error) {
+          if (!(error instanceof DocumentChanged)) throw error;
+          const { model, id } = error;
+          if (attempt === REWRITE_ATTEMPTS) throw new PatchContentionError(model, REWRITE_ATTEMPTS, "rewrite");
+          // Its check says what it makes of the document as it is now; one that reads as it did isn't equal to itself.
+          if (sameDocument((await this.readByKey(model, [id])).get(id), error.doc)) untold.add(`${model}\0${id}`);
+        }
       }
-    }
+    });
+  }
+
+  /** Which documents are being written by whom (`DocumentTurns`). */
+  private get turns(): DocumentTurns {
+    return DocumentTurns.of(this.db.client ?? this.db);
+  }
+
+  /** The documents of `model` with these ids, for `turns`. */
+  private named(model: string, ids: readonly string[]): string[] {
+    const identity = this.identityFor(model);
+    return ids.map((id) => `${model}\0${identity.decode(identity.encode(id))}`); // (as documents are found by, however it is spelt)
   }
 
   /** Make `checks` on the documents as they are now, read in `session`'s transaction where there is one; resolves these, by `model\0id`. */

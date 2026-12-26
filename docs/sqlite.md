@@ -79,7 +79,8 @@ number in your own SQL.
 There is one connection. Statements take turns, and a `persist()` is one `BEGIN IMMEDIATE … COMMIT`
 (one `batch()` on D1). There is no interactive transaction. `orm.transaction` collects its writes and
 commits them in one `persist()`: `patch`, `patchWhere`, `upsert` and `create` inside it read the record, with
-the transaction's own writes applied, and queue the result. A write while your own `BEGIN` is open on the
+the transaction's own writes applied, and queue the result. Where another writer has changed what they went by when it commits, it
+is refused (`TransactionConflictError`; `{ retries }` runs it again). A write while your own `BEGIN` is open on the
 database is refused ("cannot start a transaction within a transaction"); yours stays open. A read is part of
 it, and so is a table the read creates: after your `ROLLBACK` the next use creates it again. (Of a driver that is
 asynchronous and has neither `isTransaction` nor `inTransaction` the library can't tell: let `await orm.ready()`

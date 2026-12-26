@@ -10,7 +10,7 @@ import { FakeD1 } from "../testing/fakeD1.testutil.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { text, integer, array, boolean } from "../properties/factories.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
-import { eq, gt, lte } from "../expressions/index.js";
+import { add, eq, field, gt, gte, lte } from "../expressions/index.js";
 import { inc, push, addToSet, pull, set } from "../repository/patch.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
@@ -100,6 +100,40 @@ describe("D1Backend (async, batch-based SQLite over a fake D1)", () => {
     expect(await days.patch(a.uuid, { used: inc(1) }, { where: lte("used", 2) })).toBeNull();
   });
 
+  it("a write that is answered after a later one doesn't leave the older record with those who serve it", async () => {
+    let slowly: Promise<void> | undefined;
+    class Slow extends FakeD1 {
+      override prepare(sql: string): ReturnType<FakeD1["prepare"]> {
+        const statement = super.prepare(sql);
+        const all = statement.all.bind(statement);
+        statement.all = async <T,>() => {
+          const [until, answer] = [slowly, await all<T>()];
+          if (sql.startsWith("UPDATE")) (slowly = undefined), await until;
+          return answer;
+        };
+        return statement;
+      }
+    }
+    const backend = new D1Backend(new Slow(new DatabaseSync(":memory:")));
+    const define = () => new RepositoryManager({ backend }).define({ name: "Raced", properties: { n: integer(), m: integer() } });
+    const [here, others] = [define(), define()];
+    await here.create({ uuid: "a", n: 0, m: 0 });
+    const [a, b] = [(await here.get("a"))!, (await others.get("a"))!];
+    for (const n of [1, 2, 3]) {
+      let letGo!: () => void;
+      slowly = new Promise((resolve) => (letGo = resolve));
+      const first = here.patch("a", { m: n });
+      await expect.poll(() => slowly).toBe(undefined);
+      if (n === 1) await others.patch("a", { n });
+      else if (n === 2) await others.save(Object.assign(b, { n })).persist();
+      else await here.save(Object.assign(a, { n })).persist();
+      letGo();
+      await first;
+      for (const its of [here, others]) expect(await its.get("a")).toMatchObject({ n, m: n });
+      expect([a, b]).toEqual([await here.get("a"), await others.get("a")]);
+    }
+  });
+
   it("patch, patchWhere and upsert write a boolean, and announce each row they wrote", async () => {
     const backend = new D1Backend(new FakeD1(new DatabaseSync(":memory:")));
     const events: unknown[] = [];
@@ -181,6 +215,35 @@ describe("D1Backend under concurrent writers", () => {
     await twenty((i) => (i % 2 ? a : b).patch("s", { seen: push(`u${i}`) }));
     const [row] = await a.all().filter(eq("uuid", "s")).select({ seen: true });
     expect([...row!.seen].sort()).toEqual(Array.from({ length: 20 }, (_, i) => `u${i}`).sort());
+  });
+
+  it("holds a patch it computes itself to its guard, and to what it computes from", async () => {
+    const { d1, a, b, open } = await setup();
+    /** Another request writes, right after the row was read for the next patch. */
+    const meanwhile = (write: () => Promise<unknown>) => {
+      const prepare = d1.prepare.bind(d1);
+      d1.prepare = (sql: string) => {
+        const statement = prepare(sql);
+        const all = statement.all.bind(statement);
+        if (/^SELECT \*/.test(sql)) {
+          d1.prepare = prepare;
+          statement.all = (async () => {
+            const rows = await all();
+            await write();
+            return rows;
+          }) as typeof statement.all;
+        }
+        return statement;
+      };
+    };
+    await b.patch("s", { used: 10 });
+    meanwhile(() => b.patch("s", { used: 0 }));
+    expect(await a.patch("s", { seen: push("vip") }, { where: gte("used", 10) })).toBeNull();
+    meanwhile(() => b.patch("s", { used: 20, owner: "b" }));
+    expect(await a.patch("s", { ver: set(add(field("used"), 1)) })).toMatchObject({ ver: 21, used: 20, owner: "b" });
+    meanwhile(() => b.patch("s", { owner: "c" })); // (nothing the patch goes by)
+    expect(await a.patch("s", { seen: push("vip") }, { where: gte("used", 10) })).toMatchObject({ seen: ["vip"], owner: "c" });
+    expect(await (await open()).get("s")).toMatchObject({ used: 20, ver: 21, seen: ["vip"], owner: "c" });
   });
 
   it("refuses all but one racing create({ onConflict: 'fail' }), and reports an ignored one as not inserted", async () => {

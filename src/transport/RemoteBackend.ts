@@ -27,6 +27,7 @@ import { parse } from "../expressions/parse.ts";
 import { BY_UUID } from "../migrations/paging.ts";
 import { isDerivedName, withoutDerived } from "../repository/derived.ts";
 import { sameValue } from "../repository/patch.ts";
+import { eventsOf } from "../backends/util/ontoStored.ts";
 
 /**
  * Client side of the transport boundary (ARCHITECTURE.md §10): a `Backend` whose every operation is
@@ -132,7 +133,9 @@ export class RemoteBackend implements Backend {
     } else delete this.vectorSearch;
     if (methods.includes("upsert")) {
       this.upsert = async (model, where, set, setOnInsert, ctx) => {
-        await this.remoteWrite("upsert", { model, where, set, setOnInsert }, ctx);
+        const written: Uuid[] = [];
+        await this.remoteWrite("upsert", { model, where, set, setOnInsert }, ctx, written);
+        return written[0];
       };
     } else delete this.upsert;
     if (!methods.includes("patchMany")) {
@@ -141,9 +144,7 @@ export class RemoteBackend implements Backend {
       return;
     }
     this.patchMany = (model, where, ops, ctx, written) => this.remotePatch(model, where, ops, ctx, written);
-    this.patch = async (model, uuid, ops, ctx) => {
-      await this.remotePatch(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
-    };
+    this.patch = (model, uuid, ops, ctx) => this.remotePatch(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
   }
 
   private remotePatch(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context, written?: Uuid[]): Promise<number> {
@@ -301,11 +302,7 @@ export class RemoteBackend implements Backend {
     // channel, usually after `persist` has resolved. Each event is reported once: one the feed
     // already delivered while the persist was in flight is not reported again, and one it will deliver
     // later is skipped when it arrives (`echoes`).
-    const events: ChangeEvent[] = [
-      ...saved.map((change): ChangeEvent => ({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record })),
-      ...removed.map((change): ChangeEvent => ({ model: change.model, uuid: String(change.record.uuid), kind: "removed" }))
-    ];
-    const unreported = events.filter((event) => !take(this.fedDuringPersist, echoKey(event)));
+    const unreported = eventsOf({ saved, removed }).filter((event) => !take(this.fedDuringPersist, echoKey(event)));
     if (this.persisting === 0) this.fedDuringPersist.clear(); // only this window's feed events count
     if (this.subscription) for (const event of unreported) expectEcho(this.echoes, event);
     for (const event of unreported) this.fanout(event);

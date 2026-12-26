@@ -7,11 +7,12 @@
  * `createdAt` is not overwritten, and `upsert(eq("k", v), { set })` is idempotent. Run on every engine.
  */
 import { describe, it, expect, vi } from "vitest";
-import { RepositoryManager } from "./RepositoryManager.js";
-import { text, integer, date, array, relationToOne } from "../properties/factories.js";
+import { RepositoryManager, type TransactionScope } from "./RepositoryManager.js";
+import { text, integer, date, array, nullable, relationToOne } from "../properties/factories.js";
 import { and, eq, gt, inList, isNull } from "../expressions/builders.js";
 import { ValidationError } from "../properties/schema.js";
 import { onEveryEngine, useEngines, type Engine } from "../testing/engines.testutil.js";
+import { UniqueConstraintError } from "../backends/util/unique.js";
 import type { Backend } from "../core/Backend.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 
@@ -79,6 +80,25 @@ describe("upsert() inserts the same record on every engine", () => {
         const second = await options.upsert(eq("uuid", "kv:1"), { set: { value: "two" } });
         expect([first?.uuid, second?.uuid]).toEqual(["kv:1", "kv:1"]);
         expect(await stored(backend)).toEqual([{ uuid: "kv:1", key: null, value: "two", n: 0, tag: "dflt" }]);
+      });
+
+      it("tells nobody of a record that is there and has all of it", async (context) => {
+        const backend = await open(() => context.skip());
+        const orm = new RepositoryManager({ backend });
+        const { options } = define(orm);
+        await orm.ready();
+        await options.upsert(eq("key", "a"), { set: { value: "first" } });
+        const told: string[] = [];
+        const stop = backend.changes((event) => void told.push(event.uuid), SYSTEM_CONTEXT);
+        const makeSure = (its: typeof options) => its.upsert(eq("key", "a"), { set: {}, setOnInsert: { value: "second" } });
+        const again = (its: typeof options) => its.upsert(eq("key", "a"), { set: { value: "first" } });
+        expect((await makeSure(options)).value).toBe("first");
+        for (const write of [makeSure, again]) {
+          const answered = await orm.transaction((tx) => write(tx.repository<typeof options>("ups_options")));
+          expect(answered.value).toBe("first");
+        }
+        expect(told).toEqual([]);
+        stop();
       });
 
       it("seeds the new row with the match's equality fields, so a repeated upsert updates it", async (context) => {
@@ -222,4 +242,71 @@ describe("a write of some fields of a record that is held with edits not saved y
     expect(await stored()).toEqual(["First", 1, "ann", null, null]);
     return stored();
   });
+
+  onEveryEngine(engines, "it resolves the record it has written, also where that doesn't match any more", async (backend) => {
+    const { orm, books, stored } = await held(backend);
+    const claim = and(eq("uuid", "b"), eq("stock", 1));
+    const plain = (await books.upsert(claim, { set: { stock: 2 } })).stock;
+    const again = await orm.transaction((tx) => tx.repository<typeof books>("ups_books").upsert(and(eq("uuid", "b"), eq("stock", 2)), { set: { stock: 3 } }));
+    const made = await books.upsert(and(eq("uuid", "c"), eq("stock", 1)), { set: { stock: 5 }, setOnInsert: { title: "New" } });
+    await expect(books.upsert(claim, { set: { stock: 9 } })).rejects.toThrow(UniqueConstraintError);
+    const out = [plain, again.stock, made.stock, await stored()];
+    expect(out).toEqual([2, 3, 5, ["First", 3, "ann", null, null]]);
+    return out;
+  });
+});
+
+describe("what an upsert is given and what it answers", () => {
+  onEveryEngine(engines, "a value that is undefined is refused as any other the field doesn't take, and nothing is written", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const properties = { value: text(), n: integer({ default: 0 }), nick: nullable(text()), tag: text({ default: "dflt" }) };
+    const options = orm.define({ name: "ups_options", properties });
+    await orm.ready();
+    await options.create({ uuid: "o", value: "one", n: 1, nick: "x", tag: "mine" });
+    const refused = async (set: object) => {
+      const isInvalid = (error: unknown) => error instanceof ValidationError;
+      const plain = await options.upsert(eq("uuid", "o"), { set }).catch(isInvalid);
+      const mine = (tx: TransactionScope) => tx.repository<typeof options>("ups_options");
+      return [plain, await orm.transaction((tx) => mine(tx).upsert(eq("uuid", "o"), { set })).catch(isInvalid)];
+    };
+    for (const name of ["value", "n", "tag"]) expect(await refused({ n: 2, [name]: undefined }), name).toEqual([true, true]);
+    const plan = { model: "ups_options", where: eq("uuid", "o").serialize(), order: [], paging: { start: 0 } };
+    const [row] = await backend.query(plan, SYSTEM_CONTEXT);
+    expect(row).toEqual({ uuid: "o", value: "one", n: 1, nick: "x", tag: "mine" });
+    return row;
+  });
+
+  /** One field each, as callers that know of different things of a record have it. */
+  const FIELDS = ["value", "tag", "key"] as const;
+  onEveryEngine(engines, "of several at once that make one record each is answered that record", async (backend) => {
+    const { options } = await boot(backend);
+    for (let round = 0; round < 6; round++) {
+      const uuid = `new${round}`;
+      const all = await Promise.all(FIELDS.map((name) => options.upsert(eq("uuid", uuid), { set: { [name]: `${name} of ${round}` } })));
+      const record = await options.get(uuid);
+      expect(all.map((one) => one === record)).toEqual([true, true, true]);
+      expect(record).toMatchObject(Object.fromEntries(FIELDS.map((name) => [name, `${name} of ${round}`])));
+      all[0]!.n = 5;
+      await options.save(all[0]!).persist();
+    }
+    const rows = (await stored(backend)).map(({ uuid, ...rest }) => (void uuid, rest));
+    const expected = (round: number) => ({ key: `key of ${round}`, value: `value of ${round}`, n: 5, tag: `tag of ${round}` });
+    expect(rows).toEqual([0, 1, 2, 3, 4, 5].map(expected));
+    return rows;
+  });
+
+  onEveryEngine(engines, "of several at once that claim any record that matches each is answered its own", async (backend) => {
+    const { options } = await boot(backend);
+    const told: string[] = [];
+    backend.changes(({ uuid, record }) => void (record && record.tag !== "free" && told.push(`${uuid} ${String(record.tag)}`)), SYSTEM_CONTEXT);
+    for (let round = 0; round < 5; round++) {
+      await Promise.all(["x", "y", "z"].map((name) => options.create({ uuid: `${name}${round}`, key: `${name}${round}`, tag: "free" })));
+      const claimed = await Promise.all([1, 2, 3].map((me) => options.upsert(eq("tag", "free"), { set: { tag: `taken by ${me}` } })));
+      const taken = (await stored(backend)).filter(({ uuid }) => uuid.endsWith(String(round))).map(({ uuid, tag }) => `${uuid} ${tag}`);
+      expect(claimed.map(({ uuid, tag }) => `${uuid} ${tag}`).sort()).toEqual(taken);
+      expect(taken.map((one) => one.slice(-1)).sort()).toEqual(["1", "2", "3"]);
+      expect(told.splice(0).sort()).toEqual(taken);
+    }
+    return true;
+  }, undefined, { "Postgres (pg-mem)": "it has no locks: two transactions at once write one row" });
 });

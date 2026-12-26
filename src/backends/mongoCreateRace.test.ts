@@ -53,7 +53,7 @@ for (const [server, url] of Object.entries(servers)) {
         let meanwhile: (() => Promise<unknown>) | undefined;
         let reads = 1;
         const raced = {
-          client,
+          client: { startSession: () => client.startSession() }, // another client than the other process's
           command: (command: Record<string, unknown>) => db.command(command),
           collection: (name: string) =>
             new Proxy(db.collection(name), {

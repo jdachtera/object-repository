@@ -195,7 +195,7 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
   passOn(wrapped, primary, OPTIONAL_READS);
   // What a `resave` changes, if anything, is between the primary and its server; and a flush the primary refuses for a check
   // reaches no secondary.
-  passOn(wrapped, primary, ["resave", "queueCheck"]);
+  passOn(wrapped, primary, ["resave", "queueCheck", "patchInTurn"]);
 
   // Write capabilities fan out — expose each only when *all* stores support it, so a fanned write can
   // never leave one store patched and another untouched (the Repository otherwise falls back to
@@ -204,8 +204,9 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
   // extend `Backend`, so it can't narrow the array — the `as` casts below are sound under that check.
   if (targets.every(isPatching)) {
     wrapped.patch = async (model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context) => {
-      await (primary as unknown as PatchingBackend).patch(model, uuid, ops, ctx);
+      const patched = await (primary as unknown as PatchingBackend).patch(model, uuid, ops, ctx);
       await fanSecondary((backend) => (backend as unknown as PatchingBackend).patch(model, uuid, ops, ctx));
+      return patched;
     };
   }
   if (targets.every(isMultiPatching)) {
@@ -217,8 +218,9 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
   }
   if (targets.every(isUpserting)) {
     wrapped.upsert = async (model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, ctx: Context) => {
-      await (primary as unknown as UpsertingBackend).upsert(model, where, set, setOnInsert, ctx);
+      const uuid = await (primary as unknown as UpsertingBackend).upsert(model, where, set, setOnInsert, ctx);
       await fanSecondary((backend) => (backend as unknown as UpsertingBackend).upsert(model, where, set, setOnInsert, ctx));
+      return uuid;
     };
   }
 

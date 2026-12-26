@@ -23,7 +23,7 @@ import { applyPatch } from "../../repository/patch.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { PatchOp } from "../../core/Backend.ts";
 import { RemovalConditions } from "../util/removals.ts";
-import { asStored, ontoStored } from "../util/ontoStored.ts";
+import { asStored, eventsOf, ontoStored } from "../util/ontoStored.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, type UniqueKeySpec } from "../util/unique.ts";
 import { TextMap } from "../../expressions/textKeys.ts";
 
@@ -110,9 +110,8 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
     return named.filter((uuid) => store.has(uuid)).sort((a, b) => places!.get(a)! - places!.get(b)!).map((uuid) => store.get(uuid)!);
   }
 
-  async queryUuids(plan: QueryPlan, ctx: Context): Promise<Uuid[]> {
-    const items = await this.query(plan, ctx);
-    return items.map((item) => String(item.uuid));
+  async queryUuids(plan: QueryPlan, _ctx: Context): Promise<Uuid[]> {
+    return scan(this.candidates(plan.model, plan.where), plan).map((item) => String(item.uuid));
   }
 
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[], insert?: InsertMode): void {
@@ -173,16 +172,8 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
       this.drop(model, String(record.uuid));
     }
 
-    for (const change of saved) {
-      this.emit({
-        model: change.model,
-        uuid: String(change.record.uuid),
-        kind: "saved",
-        record: asStored(clone(change.record))
-      });
-    }
-    for (const change of removed) {
-      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
+    for (const event of eventsOf({ saved, removed })) {
+      this.emit(event.record ? { ...event, record: asStored(clone(event.record)) } : event);
     }
 
     return { saved, removed };
@@ -207,8 +198,8 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
   }
 
   /** Patch one record (see `patchMany`); a uuid that names none patches nothing. */
-  async patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<void> {
-    await this.patchMany(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
+  patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
+    return this.patchMany(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
   }
 
   /**

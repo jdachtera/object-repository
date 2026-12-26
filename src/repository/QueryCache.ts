@@ -6,6 +6,8 @@ import { lengthOf } from "../backends/util/batches.ts";
 const MOST_HEARD = 2_000_000;
 /** What one of them takes besides its values. */
 const PER_RECORD = 200;
+/** How many of the records that were removed last a repository remembers (`wasRemovedSince`). */
+const MOST_REMOVED = 1_000;
 /** The bits that say which of them have been let go (`mayHaveForgotten`). */
 const FORGOTTEN_BITS = 1 << 20;
 
@@ -18,6 +20,16 @@ export type ResultAffected = (matcher: ResultMatcher | null, uuids: ReadonlySet<
 /** Tests a stored record against a cached result's filter. */
 export interface ResultMatcher {
   match(record: JsonObject): boolean;
+}
+
+/** What is known of a record as it is stored. */
+export interface Known {
+  readonly record: JsonObject;
+  /**
+   * At which change event the record was so (`QueryCache.events`): that which told of it, or the last one before the store was asked for
+   * it. (Not before it answered: a read that has begun later, and is over, knows better.)
+   */
+  readonly since: number;
 }
 
 interface CachedResult<T> {
@@ -49,14 +61,20 @@ const MAX_HASH = 20_000;
  * everything else that changes the store under the cache clears every result.
  */
 export class QueryCache<T> {
+  /** How many change events all the repositories have heard: which of two things they know is the later one (`Known`). */
+  static events = 0;
+  /** Rows that a read has asked for again, each with how many that were then. */
+  private static readonly asked = new WeakMap<JsonObject, number>();
   private readonly instances = new Map<Uuid, T>();
   private readonly results = new Map<string, CachedResult<T>>();
-  private readonly baseline = new Map<Uuid, JsonObject>();
+  private readonly baseline = new Map<Uuid, Known>();
   /** The baselines of records that are only heard of, the longest ago first, each with its length; and of all of them. */
   private readonly heard = new Map<Uuid, number>();
   private heardLength = 0;
   /** By a hash of their uuids. */
   private forgotten: Uint8Array | undefined;
+  /** The records that were removed last, each with the event that told of it. */
+  private readonly removed = new Map<Uuid, number>();
 
   /** Every cached instance, by uuid. */
   instanceEntries(): IterableIterator<[Uuid, T]> {
@@ -118,15 +136,31 @@ export class QueryCache<T> {
   }
 
   getBaseline(uuid: Uuid): JsonObject | undefined {
-    return this.baseline.get(uuid);
+    return this.baseline.get(uuid)?.record;
   }
   /**
    * Copied one level deep: what is nested is shared with `record`, never with an instance, which holds copies of
-   * its own (`ScalarProperty.decode`).
+   * its own (`ScalarProperty.decode`). `since`: see `Known`.
    */
-  setBaseline(uuid: Uuid, record: JsonObject): void {
+  setBaseline(uuid: Uuid, record: JsonObject, since: number = QueryCache.events): void {
     this.unhear(uuid);
-    this.baseline.set(uuid, { ...record });
+    this.baseline.set(uuid, { record: { ...record }, since });
+  }
+  /** The write baseline, and since when it is known. */
+  known(uuid: Uuid): Known | undefined {
+    return this.baseline.get(uuid);
+  }
+  /** At which event the record was as its write baseline says (`Known`); 0 where there is none. */
+  knownSince(uuid: Uuid): number {
+    return this.baseline.get(uuid)?.since ?? 0;
+  }
+  /** `row`, a stored record, was asked for after the event `since`, whatever else has been in the same read. */
+  static askedFor(row: JsonObject, since: number): void {
+    QueryCache.asked.set(row, since);
+  }
+  /** After which event it was, where that was said. */
+  static askedSince(row: JsonObject): number | undefined {
+    return QueryCache.asked.get(row);
   }
   /**
    * `setBaseline` for a record a change event tells of. One that nobody has loaded here is kept only among the last such:
@@ -149,6 +183,17 @@ export class QueryCache<T> {
       this.forgotten[bit >> 3]! |= 1 << (bit & 7);
     }
   }
+  /** A change event tells that the record is removed. */
+  hearRemoval(uuid: Uuid): void {
+    this.deleteBaseline(uuid);
+    this.removed.delete(uuid);
+    if (this.removed.size >= MOST_REMOVED) this.removed.delete(this.removed.keys().next().value!);
+    this.removed.set(uuid, QueryCache.events);
+  }
+  /** Whether that was told after the event `since`, and nothing of the record after it. */
+  wasRemovedSince(uuid: Uuid, since: number): boolean {
+    return !this.baseline.has(uuid) && (this.removed.get(uuid) ?? 0) > since;
+  }
   /** Whether `uuid` may be one that has been heard of, and let go: what it was before a change isn't known then. */
   mayHaveForgotten(uuid: Uuid): boolean {
     if (!this.forgotten || this.baseline.has(uuid)) return false;
@@ -156,17 +201,13 @@ export class QueryCache<T> {
     return (this.forgotten[bit >> 3]! & (1 << (bit & 7))) !== 0;
   }
   private unhear(uuid: Uuid): void {
+    if (this.heard.size === 0) return;
     this.heardLength -= this.heard.get(uuid) ?? 0;
     this.heard.delete(uuid);
   }
-  /** Have `baseline`, which `getBaseline` returned before, stand again: itself, as failed writes are known by it (`PendingWrites`). */
-  putBackBaseline(uuid: Uuid, baseline: JsonObject): void {
-    this.unhear(uuid);
-    this.baseline.set(uuid, baseline);
-  }
   /** Apply an out-of-band change of the stored shape to every baseline (a migration dropped a field). */
   editBaselines(edit: (record: JsonObject) => void): void {
-    for (const record of this.baseline.values()) edit(record);
+    for (const { record } of this.baseline.values()) edit(record);
   }
   /** The uuids that have a write baseline. */
   baselineUuids(): Uuid[] {

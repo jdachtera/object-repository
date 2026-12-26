@@ -227,6 +227,72 @@ describe("MongoBackend.persist: all or nothing", () => {
   });
 });
 
+describe("writes of one document, without a transaction", () => {
+  /** A backend whose first flush of two documents waits before its second write is refused, and what is sent meanwhile, in order. */
+  function half() {
+    const sent: string[] = [];
+    let refuse!: () => void;
+    const waiting = new Promise<void>((resolve) => (refuse = resolve));
+    const { db } = stubDb({ documents: { parents: [{ uuid: "p1", name: "before" }], items: [{ uuid: "i1", code: "before" }] } });
+    const { collection } = db;
+    db.collection = (name) => ({
+      ...collection(name),
+      bulkWrite: async (operations) => {
+        for (const op of operations as Array<Record<string, { filter?: unknown; replacement?: unknown }>>) sent.push(`${name} ${JSON.stringify(Object.values(op)[0]!.replacement ?? op)}`);
+        if (name !== "items" || sent.length !== 2) return {};
+        await waiting;
+        throw Object.assign(new Error("refused"), { code: 11000 });
+      },
+      updateOne: async (filter) => void sent.push(`${name} patch ${JSON.stringify(filter)}`)
+    });
+    const backend = new MongoBackend(db);
+    return { backend, others: new MongoBackend(db), sent, refuse };
+  }
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+  it("waits for a flush that is half way through and may put the document back, whichever backend it is made on", async () => {
+    const { backend, others, sent, refuse } = half();
+    queueTwo(backend);
+    const flush = backend.persist(ctx).then(() => "stored", () => "refused");
+    await settled();
+    const patched = others.patch("parents", "p1", { name: { kind: "set", value: "theirs" } }, ctx);
+    others.save("parents", { uuid: "p1", name: "after" }, ctx);
+    const saved = others.persist(ctx);
+    others.save("parents", { uuid: "p2", name: "another" }, ctx);
+    await others.persist(ctx); // nobody is writing that one
+    await settled();
+    expect(sent).toEqual(['parents {"uuid":"p1","name":"a"}', 'items {"uuid":"i1","code":"x"}', 'parents {"uuid":"p2","name":"another"}']);
+    refuse();
+    expect(await flush).toBe("refused");
+    await Promise.all([patched, saved]);
+    expect(sent.slice(3, 5)).toEqual(['parents {"uuid":"p1","name":"before"}', 'items {"uuid":"i1","code":"before"}']);
+    expect(sent.slice(5)).toEqual(['parents patch {"uuid":"p1"}', 'parents {"uuid":"p1","name":"after"}']);
+  });
+
+  it("begins, as a flush of several, once those under way of its documents are done", async () => {
+    const turns: string[] = [];
+    const { backend, others } = half();
+    const { db } = backend as unknown as { db: MongoDatabase };
+    let done!: () => void;
+    const waiting = new Promise<void>((resolve) => (done = resolve));
+    const { collection } = db;
+    db.collection = (name) => ({
+      ...collection(name),
+      updateOne: () => waiting.then(() => void turns.push("patched")),
+      bulkWrite: async () => void turns.push(`flushed ${name}`)
+    });
+    const patches = [others, backend].map((one) => one.patch("parents", "p1", { name: { kind: "set", value: "theirs" } }, ctx));
+    await settled();
+    queueTwo(backend);
+    const flush = backend.persist(ctx);
+    await settled();
+    expect(turns).toEqual([]);
+    done();
+    await Promise.all([...patches, flush]);
+    expect(turns).toEqual(["patched", "patched", "flushed parents", "flushed items"]);
+  });
+});
+
 describe("compilePartialFilter", () => {
   const identity = { field: "uuid", encode: (id: string) => id, decode: (stored: unknown) => String(stored) };
   const compile = (where: ReturnType<typeof eq>) => compilePartialFilter(where.serialize(), identity, "posts", "by_slug");

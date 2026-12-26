@@ -73,10 +73,11 @@ Node 20.16 or later. MySQL 8.0.17 or later (MariaDB is not supported).
   Persist pending writes first.
 - **Patches** are atomic on every engine: native where the store can compute them, else computed on the
   record as it stands in the write. A client of a server, or one behind a `PolicyBackend`, writes only while
-  the record is as it was read, and tries again. Through `SyncBackend`, `HooksBackend` or a remote backend
-  before its `handshake` they are read-then-write. `patchWhere` returns the number of records changed; one
-  that fails part-way on D1, through a server or behind a policy leaves the records before it patched, and
-  the error's `patched` says how many. `upsert()` seeds a new record with the match's equality fields.
+  the record is as it was read, and tries again. So does a `SyncBackend`, one patch after the other. Through
+  `HooksBackend` over another store, or a remote backend before its `handshake`, they are read-then-write.
+  `patchWhere` returns the number of records changed; one that fails part-way on D1, through a server or
+  behind a policy leaves the records before it patched, and the error's `patched` says how many. `upsert()`
+  seeds a new record with the match's equality fields.
 - **Reads** go through to the store on Postgres, MySQL and Mongo (`readThrough: false` turns it off).
 - **`PolicyBackend`** checks the stored row behind each uuid at `persist` (it must be visible to and
   writable by the context); a refusal drops the batch and surfaces at `persist()`. `write` judges a removal
@@ -135,16 +136,48 @@ What an application on 3.0.0-rc.9 meets:
   refused and took these writes along: they had been lost without a word.
 - **Saves in memory and on IndexedDB** write only the fields that changed. Code that relied on a save to put back the
   whole record has to set the fields.
+- **A `create()` or `queueCreate()` that gave way** to a record that was there leaves an instance whose later save stores only what
+  has been changed on it since. It wrote over the whole record. To have that, read the record, set all of its fields and save it.
+  Given another uuid, or once that record is removed, it is stored whole.
+- **Saves over a `SyncBackend`** without `fieldLevel` write the fields they changed into the record as it is stored by then, from
+  3.0.0-rc.12 too, where they stored the whole record as its instance had it. One that `onRejected` makes at once is also of the
+  fields in which the refused record differs from the server's, as it was; one made later is of what it changes on the
+  server's version. To store what the user had with the refused field put right, name both in a `patch()`: that holds at any
+  time and in every mode ([sync.md](sync.md#guarantees--limits)).
 - **Two managers over one store:** `create()`, `upsert()` and `removeWhere()` of one no longer store what another has saved
   and not persisted. Call `persist()` on the manager that saved it.
 - **A removal that a `write` rule refuses** is told by `persist()`, not by `remove()`: the rule is asked about the stored
   record. rc.9 asked it about `{ uuid }` alone, so most rules refused every removal of a repository.
 - **An insert after a save** of the same new record, in one flush (`InsertMode` of `Backend.save`), gives way or is refused
   on every engine. rc.9 wrote it over the save in memory and on IndexedDB.
-- **`upsert()` and `restore()`** leave edits on a held instance unsaved. Call `save()` for them.
+- **`upsert()` and `restore()`** leave edits on a held instance unsaved. Call `save()` for them. An `upsert()` whose `match`
+  finds a record that is removed softly answers that one, `deletedAt` and all (from 3.0.0-rc.12 too, where it answered
+  `undefined`), and doesn't restore it.
 - **While IndexedDB is blocked** by another tab, `persist()` rejects with `SchemaUpgradeBlockedError`, and so do the calls
   that wait behind it. Saves and removals stay queued, and the next `persist()` stores them in order; make a `create()`,
   `patch()`, `upsert()` or `removeWhere()` that rejected again.
+- **Transactions can be refused** on SQLite, D1, IndexedDB, Mongo and in memory, from 3.0.0-rc.12 too: where another writer has changed
+  what a `patch()`, `patchWhere()`, `removeWhere()` or `upsert()` in it went by, `orm.transaction()` rejects with a `TransactionConflictError` (code
+  `TRANSACTION_CONFLICT`) at its end, and stores nothing. Up to now both were told they had succeeded, and one increment was
+  lost or a guard let too many through. Catch it where you catch a deadlock on Postgres, or pass `{ retries: 5 }` if the
+  callback only writes to the store. A single `patch()` outside a transaction needs neither.
+- **An `orm.transaction()` inside another** of the same manager is a part of it, from 3.0.0-rc.12 too: it was one of its own. What it
+  writes is rolled back with the outer one, and its change events come when that commits. To keep something whatever becomes of the
+  outer transaction (a line in an audit log, say), write it after that, or with another manager on a store with a pool. (On a single
+  Postgres or MySQL connection that is part of the open transaction, whoever makes it.) In a browser, where there is no
+  `AsyncLocalStorage`, it stays one of its own: call `tx.transaction()`.
+- **Instances in a transaction are its own**, from 3.0.0-rc.12 too. On SQLite, D1, IndexedDB, Mongo and in memory, `users.patch(id, …)` in the
+  callback changed the instance you hold from outside at once, for everybody; now it answers one of the transaction's, and yours takes the
+  value at the commit. Go on with what `patch()`, `upsert()` or `get()` answers in there.
+- **Instances after a transaction that failed**, from 3.0.0-rc.12 too: one you hold is what it would be without that, with what your code has
+  changed on it, which isn't saved then. A `patch()` in the transaction stayed on it, and the next save stored that; and one
+  that had been saved in there was no longer the one `get()` serves, which read the record again. Now `get()` serves it with your changes: set them
+  back, or save it once more.
+- **A `create()` in a transaction** on these stores is refused with it (`TransactionConflictError`) where another writer
+  has made a record of that uuid before the commit, from 3.0.0-rc.12 too. It was a `UniqueConstraintError`: catch both around
+  `orm.transaction()`. With `{ onConflict: "ignore" }` it had answered `inserted: true`, and the other one's record
+  stayed. `retries` runs it again, and it answers `false`. A removal whose cascade meets a record that has changed is refused with the same error,
+  not with a `RemovalConditionError`.
 - **In a transaction** on SQLite, D1, IndexedDB, Mongo and in memory, `get()` returns records as the transaction has left
   them, and `removeWhere()` throws `ReferenceRestrictError` at the call, not at the commit.
 - **Hooks:** what a `HooksBackend` hook saves is part of the write the hook runs for, also with a repository of another
@@ -291,7 +324,12 @@ What an application on 3.0.0-rc.9 meets:
   it, the two are merged as before.
 - **A `SyncTarget` of your own**, or a wrapper around one, passes on `push`'s third argument and, where
   pushes can be all or nothing, implements `atomic(ctx)`. Without them a `SyncBackend` may push in parts to
-  an atomic server.
+  an atomic server. One that stores field-level changes answers in `conflicts` the removal a record stands at, too, where
+  the change it took was made without knowing of that (`SyncPushResult.conflicts`); without it, a record made anew under
+  a removed one's uuid can come out mixed with that.
+- **A removal your server's code pushes** into a `BackendSyncTarget` or `InMemorySyncTarget` without a `record` comes
+  back with one, its tombstone (`{ uuid, _version, _deleted: true }`), in pulls, `history()`, `beforeCommit` and
+  `subscribe`.
 - **A device updated from rc.9** keeps for good what it has of a model of which the server's log names no
   record: it can't tell a model the server doesn't serve from one whose every record was removed and
   forgotten.
@@ -569,7 +607,11 @@ list says so.
 - A backend without an interactive `transaction()` must implement `discardPending()`, and a batching
   backend `takePending()` / `restorePending()`; decorators forward them. `changes()` must report every
   write the backend commits, and native writes (`patch`, `patchMany`, `upsert`) emit a `saved` event per
-  record.
+  record. Of a record that a flush or a transaction writes several times, tell the last state alone: a repository could go on to show
+  a reference that was only there in between.
+- `patch()` resolves to how many records it wrote (0 or 1), and `upsert()` to the uuid of the one it wrote. Both may still resolve to
+  nothing: then a `patch()` of a record that is gone isn't noticed, and an `upsert()` whose `set` moves the record out of its own
+  `match` resolves to nothing as well. A decorator passes on what it is given.
 - `remove(model, record, ctx, where?, unmet?)` may name a filter the record has to match to be removed, judged
   in the flush. What isn't removed is left out of `PersistResult.removed`, or with `unmet: "fail"` fails the flush
   with a `RemovalConditionError`. `removeWhere()` relies on it: a backend that ignores the arguments removes a record
@@ -577,10 +619,14 @@ list says so.
 - Without `queueRewrite` (`RewritingBackend`), a patch the store can't compute is written with `patchMany`, only while the
   record is as it was read, and tried again otherwise; several records may then be patched in part. A decorator
   that has nothing to do with a write forwards it.
-- `queueCheck(model, uuid, check, ctx)` (`CheckingBackend`), for a backend beneath a `PolicyBackend`: the next persist hands
-  the stored record to `check` before it writes anything, with no other write in between, and what it throws takes the
-  persist back. Without it, a write in flight can still undo what someone else has just set. A decorator passes it on,
+- `queueCheck(model, uuid, check, ctx)` (`CheckingBackend`), for a backend beneath a `PolicyBackend` and for transactions that are
+  written in one flush: the next persist hands the stored record to `check` before it writes anything, with no other write in
+  between, and what it throws takes the persist back. Without it, a write in flight can still undo what someone else has just
+  set, and a transaction's guards are compared just before its flush, with a gap of moments. A decorator passes it on,
   and hands over the queued records themselves, not copies: the check may bring one up to date.
+- `patchInTurn(step)` (`SerialPatchingBackend`) is what a `SyncBackend` has patches made one after the other by. A decorator of
+  your own over one forwards it, with `queueCheck`: without them, two patches at once can go by the same record. A backend of
+  your own needs it only where it can neither patch in place (`patchMany`) nor compute a queued write (`queueRewrite`).
 - A `SyncTarget` of your own, or a subclass that overrides `push`, works as before: the adapter judges its pushes one after
   the other. To have them judged where they are stored, set `judges` and ask `options.judge` about each change.
 - `textSearch` has a fifth argument, `{ match }`. A backend that heeds it, and a decorator that passes it on, says so

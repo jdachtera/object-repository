@@ -15,6 +15,50 @@ A transaction covers the code running inside the `orm.transaction(fn)` callback,
   scope falls back to the whole manager: what was saved and not persisted before the transaction goes with its
   commit, so call `persist()` first.
 
+A transaction has repositories of its own, with instances of their own. What is done in it goes through these, also where it is called on the
+manager's or, in one inside another, on the outer one's. When it is done, its instances go over to the repositories around it, which take
+the new values of those they have.
+
+- Reason: with one identity map for both, others were shown what wasn't committed and could store it, and a rollback had to put
+  back what it had done to each instance, one case at a time.
+- For users: `await users.patch(id, …)` in a transaction answers another object than one held from outside, which shows the patch
+  once the transaction commits, as it always was on Postgres and MySQL with `tx.repository()`. Saving one held from outside writes what the
+  application has changed on it. Such a change shows on that object to whoever else holds it, before the commit too: it is the
+  application's own. After a failure, an instance is what it would be without the transaction, with the application's changes as ones that
+  aren't saved; it stays the one that `get()` serves, unless it was made in there. A reference that was moved to a record the manager
+  hasn't loaded shows on a held instance after the next `get()`, and is left as it is stored by a save before that. Of a record that it
+  writes several times, a transaction tells others the last state alone. In a database's transaction the manager's own repositories still
+  read what is committed, and refuse to patch.
+- What still runs of a transaction inside another that has failed is refused what it goes on to write, for it would be stored with the outer
+  one. After the outermost has ended it isn't: a timer that was started in a callback may write for as long as the process runs.
+
+A transaction on a store that writes it in one flush at the end (every one but Postgres and MySQL) is refused where what its
+patches and `removeWhere()` went by has changed: `TransactionConflictError`. For each record that is: that it is there, the
+fields that the guard or filter names, those that `inc`, `push` or an expression computes from, all of them with `{
+returning: true }`, and for a `create()`, or an `upsert()` that inserts under a uuid it was given, that there is none. The
+store compares them in the flush, as nobody else can write (`queueCheck`).
+
+- Reason: a guard that lets too many through, or an increment that is lost, does so without a word. Waiting for a lock instead
+  would need one that the store doesn't have.
+- For users: writes of other fields, and other callers' queued writes, conflict with nothing. `retries` is 0 unless told: the
+  callback runs again as a whole, with whatever else it does. What `get()` and queries read isn't held, as in a database's
+  transaction at READ COMMITTED: a guard says what has to be so. A save of an instance isn't either; it writes the fields it
+  changed. A backend that can't look in its flush (`RemoteBackend`, one of somebody's own without `queueCheck`) has the records
+  read again just before it: another writer gets in only in the moments between.
+
+A transaction inside another one of the same manager is a part of it, at any depth: a savepoint on Postgres and MySQL, elsewhere a
+unit of work in front of the outer one's.
+
+- Reason: one of its own stayed committed when the outer one rolled back, and with a pool waited without end for a row that the
+  outer one had written.
+- For users: it is stored, and its events are told, when the outermost commits, which is also the only one that can conflict
+  and to which `retries` belongs. If it throws, its writes alone are taken back. Several begun at once run one after the
+  other, and the outer one's own writes wait meanwhile, so one inside mustn't wait for such a write. Another manager's transaction
+  stays independent, but for a single Postgres or MySQL connection: that has one transaction at a time, and all that is written on it
+  meanwhile is part of that. Without `AsyncLocalStorage`, `tx.transaction(fn)` is how to begin one inside `tx`. While that runs, a
+  write with the scope of `tx` is refused there: nothing tells whether it is made in the inner one or beside it, and in the one case
+  it would wait for itself, in the other be lost if that fails.
+
 ## 2. `patch()` and the identity map
 
 `patch()` applies the committed values to the cached instance in place, keeping unsaved local edits,
@@ -34,8 +78,10 @@ instead of evicting it.
 
 The fields that changed since the record was last read or stored. What else of the record has been written since, by
 another process or by a `patch()` made before the save was flushed, stays: the stores that keep whole records (in
-memory, IndexedDB) put the fields into the record as it is by then. That goes for the saves of several managers that meet in
-one flush, too. (Not for a `SyncBackend` that doesn't sync field by field: there the record is what is stored, and pushed.)
+memory, IndexedDB), and a `SyncBackend` in every mode, put the fields into the record as it is by then. That goes for the saves
+of several managers that meet in one flush, too. On SQL, relations, embedded records and undeclared fields are one of those
+fields together, for they share a column: a save that changed one of them writes the others as it knew them, so where
+several processes change them, `patch()` them.
 When none did, `save()` writes nothing,
 and the related records it cascades to are held to the same. A store may keep something else than it was
 given (a `beforeSave` hook or a server normalized a value): the instance takes that when `persist()`
@@ -60,7 +106,7 @@ filter down to the store, which judges it in one step with the removal.
   persist, stay.
 - In a write-batching transaction (in memory, IndexedDB, SQLite, Mongo) such a cascade is worked out before the
   commit, so there the records matching go as the transaction read them; and one of what they cascade to that has been
-  moved on by then fails the transaction (`REMOVAL_CONDITION`), which stores nothing.
+  moved on by then fails the transaction, which stores nothing (`TransactionConflictError`: `retries` runs it again).
 - On a Mongo without transactions, two callers that remove the same records at the same moment may both count
   them.
 
@@ -112,11 +158,17 @@ An `upsert()` and a `removeWhere()` read the records only after that, so they fi
 On Postgres, MySQL and Mongo, `list()` and `get()` read through to the database by default, keeping
 object identity and unsaved edits. IndexedDB, SQLite and in-memory keep caching: what the caches hold is served from
 them, and a query that does go to the store updates the cached instances, keeping unsaved edits there too.
-`readThrough` on the manager overrides the default either way.
+`readThrough` on the manager overrides the default either way. Where a change of a record is told of while a query is under
+way that has found it, and says something else, the store is asked for that record again: neither the query's answer nor the
+event is known to be the later one. Where the change would move records, in a sorted list, a page, a join or a search, all of
+it is asked for again, once, and what moves after that is served as it was found: so the records are in order, and a page of the
+most viewed, read while views are counted, takes at most two queries.
 
 - Reason: other processes write to a shared database, so a cache there serves stale reads.
-- For users: a second process's writes are seen. Caching on shared engines may return later as an
-  opt-in driven by a cross-process feed (LISTEN/NOTIFY, change streams).
+- For users: a second process's writes are seen. The records of a list needn't be of one moment, though: one that
+  was changed while the list was read is as it was just after. Balances that others move amounts between add up in
+  `aggregate()`, not in a sum over `list()`. Caching on shared engines may return later as an opt-in driven by a
+  cross-process feed (LISTEN/NOTIFY, change streams).
 
 ## 4. The reference is the spec for values
 
@@ -208,7 +260,13 @@ patches can't deadlock) and apply the ops in JS with the reference's `applyPatch
   compare-and-set, while it still matches the filter and holds what was read, else read again. A server takes some
   twenty-five in a request (its store may be a D1, which binds 100 values in a statement), a policy judges them one
   by one. A failure part-way leaves the earlier ones patched, and the error's message and its `patched` say how many.
-- A backend without `patchMany` reads, then writes, and guards nothing in between.
+- Over a `SyncBackend` a patch is read, computed by the repository and saved, one after the other (`patchInTurn`), and the
+  store looks at the record again as it writes (`queueCheck`): where a pull or a save came in between, the patch is made again.
+  It isn't computed in the write (`queueRewrite`): what is stamped, queued for the server, judged by a policy and seen by a hook is a
+  save, and a hook that writes a line of its own has that stored with it, which it can't once the write is under way. An `upsert()`
+  there goes on reading and saving: as `queueRewrite` has it, it would insert as `create()` does, and give way to what other
+  devices have. A patch that changes nothing is what a save is that changes nothing: neither pushed nor told to a hook.
+- Any other backend without `patchMany` (a `HooksBackend` over a store) reads, then writes, and guards nothing in between.
 
 ## 6d. How a vector is stored
 

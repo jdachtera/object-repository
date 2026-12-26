@@ -131,6 +131,14 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   `maxFeedBacklogBytes` (every host, 16 MiB: a client further behind on the change feed is disconnected), and
   `feedResume.maxBytes` and `feedResume.maxDropped`. See [docs/deployment.md](docs/deployment.md). For adapters
   of one's own, optional: `TransportAdapter.published(event, ctx)` and `report(error, request, ctx)`.
+- `orm.transaction(fn, { retries })` runs the callback again, in a new transaction, when it was lost to a concurrent one: a
+  `TransactionConflictError`, or a deadlock, a serialization failure or a `PatchContentionError` on Postgres or MySQL. 0 unless
+  told, for the callback runs again with all it does. The pause before it grows each time.
+- `tx.transaction(fn)`: a transaction inside `tx`, also where there is no `AsyncLocalStorage` (a browser).
+- `SyncBackend` takes checks (`queueCheck`) where its local store does, so a transaction or a `PolicyBackend` over it can't be
+  passed by between its read and its write. (By a second tab that syncs at that moment it can:
+  [docs/sync.md](docs/sync.md#guarantees--limits).)
+- `patch(…, { returning: true })` over a `SyncBackend`, which refused it.
 - `RepositoryManager.dispose()`: for a manager made for one request or job outside a client's command, so that the backend
   forgets it.
 - `reconcile()` rejects with the code `NOT_STORED`, once a session, where the device's store can't take a record of the
@@ -171,7 +179,8 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 - For backends, decorators and sync targets of one's own, all optional: `Backend.resave()`, a condition on
   `Backend.remove()` (`where`, `unmet`, `RemovalConditionError`), `queueRewrite` (`RewritingBackend`: a
   queued write computed from the record as it stands when it is written), `queueCheck` (`CheckingBackend`: a look at
-  a stored record before the flush writes, which can take it back), `registeredAs`, `textMatchesAny`
+  a stored record before the flush writes, which can take it back), `patchInTurn` (`SerialPatchingBackend`: patches made
+  one after the other, over a `SyncBackend`), `registeredAs`, `textMatchesAny`
   (`TextSearchingBackend`: `textSearch` heeds `match`), `SyncTarget.standing()` and `SyncPullOptions.merged`.
 - `migrate(migrations, { settleContracts: ["0001_drop_nick"] })` gives up a contract an earlier run left
   owed: it is recorded as done and never run. `plan()` warns when a release would drop a field or model the
@@ -367,6 +376,13 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 
 ### Changed
 
+- On SQLite, D1, IndexedDB, Mongo and in memory, `orm.transaction()` rejects with a `TransactionConflictError`
+  (`TRANSACTION_CONFLICT`) and stores nothing where another writer has changed what its `patch()`, `patchWhere()`, `removeWhere()`,
+  `upsert()` and `create()` went by: a guard's fields, an incremented one, or that the record is there, or isn't. Ten transactions that each spent the last ten credits
+  behind a guard all succeeded, and increments were lost.
+- An `orm.transaction()` inside another of the same manager is a part of it on every engine: stored with the outermost one, rolled
+  back with it, and by itself if its callback throws. It was a transaction of its own, which stayed committed when the outer one
+  rolled back, and with a pool waited without end for rows the outer one had written.
 - A list sorted by a field with values of several kinds (one the model doesn't declare, a path into an `embedded()` field)
   is in one order on every engine: numbers, texts, arrays and objects, booleans.
 - Comparisons with `NaN` or `undefined` match nothing on every engine (`neq` and `notInList` everything); `inc()` and `mul()`
@@ -547,6 +563,56 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 
 ### Fixed
 
+- Several `patch()` calls made at once in one transaction on Postgres could lose increments.
+- On Postgres and MySQL, a write still running when a transaction's callback threw (one of several in a `Promise.all()`, say) could be
+  sent after the rollback, and was stored.
+- An instance that a transaction had changed by a `patch()`, removed softly or restored kept that when the transaction failed, and its next
+  save stored it. It is as if the transaction hadn't run now, with what the application has changed on it.
+- On SQLite, D1, IndexedDB and in memory, the manager's `get()` showed other requests what an open transaction had patched, and what they
+  saved on top of it stayed when that rolled back. On Mongo, or with `readThrough: true`, saving one field of a record could take back what
+  another request's open transaction had patched in another field of it. A transaction works on instances of its own now
+  ([DECISIONS.md](docs/DECISIONS.md#1-transaction-scope)).
+- Saved with `tx.repository()`, an instance from outside lost its references to records that aren't there any more.
+- After a transaction, `get()` or an instance could go on showing an old value of a field that the transaction's own repository or another
+  writer had written meanwhile.
+- MySQL on one connection: writes that two managers made at the same moment in one transaction failed with "SAVEPOINT … does not exist".
+- Two reads of one record at once (two `get()`, or one beside a `list()`), the first of it in their manager, could leave it without its
+  relations there, and the next save of any field cleared the stored references.
+- Beside a `create()` that was refused, or left a record alone that was there (`"ignore"`), `get()` answered the new object, and saving
+  that wrote its values over the record's. Several `upsert()` calls at once that made one record, also in several processes, were
+  answered such an object too, and saving it deleted fields. After a `queueCreate()` of a uuid that was taken, saving its instance wrote
+  over the whole record. It stores what has been changed on it since.
+- An instance whose reference had been moved, by another writer or a transaction, to a record that wasn't loaded in its manager put the old
+  one back with its next save.
+- A record that a save came to by two relations with a `remoteProperty` was stored without the entry of one of them.
+- An `upsert()` that was refused through a `PolicyBackend`, `HooksBackend` or `SyncBackend` left its values on the instance, and the next
+  save stored them.
+- A read under way while a write of the record was told of put the older record back into the repository, and a save of an
+  old value then wrote nothing. So did a write on D1 that was answered after a later one of the same record. The store is asked for such
+  a record again. A live query wasn't told of a change that a read had seen first.
+- A patch that writes nothing (`patch(uuid, {})`), in a transaction on SQLite, D1, IndexedDB, Mongo and in memory, stored the whole record
+  as the transaction had read it, over what others had written since. On Mongo, an `upsert()` that found its record and had nothing in
+  `set` was told of as a change.
+- On SQLite and D1, repositories could go on serving an old value of a field that was saved just as a transaction ended which had
+  written another field of the record, and the next change computed from it was wrong.
+- A record that one flush or transaction wrote several times was told of to `changes()` each time. An instance held elsewhere could go on
+  to show a reference that was only there in between. It is told of once now, as it is stored.
+- In a transaction on SQLite, D1, IndexedDB, Mongo and in memory, a commit of somebody else to another field of a record made the
+  transaction's repositories show it without the transaction's own patches. `onDelete` didn't see references written in the same
+  transaction: `restrict` let the removal through, and `cascade` left the record. A second cascade over one record was refused on D1 and
+  with a `SyncBackend`, which also lost an edit where `save()` and `restore()` of one record met in a transaction.
+- `upsert()` on Postgres and MySQL read without a lock: of two that claimed one record by `match`, both did, and one that another
+  transaction was removing came back with its old values. It resolved to nothing where `set` moved the record out of its own `match`.
+  One that finds its record with all of `set` still writes nothing, and takes no lock.
+- `patch()` of a record that another writer was just making, or had just removed, could resolve to that record although it had written
+  nothing.
+- On D1, a `patch()` that isn't one statement (`push()`, a computed value) didn't notice a change to the field its guard names, or
+  to those its value is computed from, between its read and its write.
+- On a standalone Mongo, what somebody else wrote to a record while a `persist()` of several was refused half way could be lost as
+  that was undone. Writes of one process take turns there now; several processes need a replica set for that.
+- In a transaction on SQLite, D1, IndexedDB, Mongo and in memory, `get()` still answered with a record that the transaction had read
+  or made and then removed. One removed there and made again by `save()` or `upsert()` with the values it had was lost. One made there
+  and patched by the scope's repository and the manager's was served by the manager with an old value afterwards (SQLite, D1).
 - `page()` over a field nobody declares, a path into an `embedded()` field, an array or a relation whose record is gone
   repeated records without end, or ended early. A text among the numbers of such a field left the whole list unsorted.
 - On MySQL, one text longer than `sort_buffer_size` failed every list sorted by its field; on Postgres and MySQL, so did
@@ -651,7 +717,50 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   the other tab pulled. Saving a stale record undid another device's edit. In based mode, an edit made in one tab
   while another syncs is no longer pushed as made from a version it never saw.
 - Field-level sync: an edit that beats another device's removal brings back what others had written before it, also
-  where the server has compacted its log since.
+  where the server has compacted its log since, or compacts it just before the edit gets there.
+- Field-level sync: a record created under the uuid of one another device had made, and removed just before the push,
+  came out mixed with that one's fields, on every device (3.0.0-rc.12 and before). It is the new record alone now, also
+  for clients on rc.12 once the server is updated. Where the other was another user's, the new one was refused as an edit
+  of that; it no longer is once the client is updated as well. Nor does it have fields of the other where its device had
+  pulled that before it could push, and went on editing or was restarted: it has its own values of what both had.
+- Sync with a unique index on the device: a record made there and not pushed yet was gone, on every device, where the one of
+  another device under its uuid waited for a value to be free and was then removed. After a refused edit, what the server has
+  could wait in one tab while another one merged changes into the refused record, which the device then kept.
+- With a `SyncBackend` in each of two tabs and `fieldLevel`, edits of two fields of a record made at the same moment could reach the
+  server without one of them. So could one that a tab stored while the other's push was under way, where that got no answer.
+- Sync without `fieldLevel`, in based mode as well: a save, a `patch()` or a transaction stored the whole record as its caller knew it.
+  What a pull, another transaction or another tab had changed in other fields just before was undone, on every device. The
+  fields that were changed are written into the record as it is stored by then.
+- Over a `SyncBackend`, patches made at about the same moment went by the same record: of 40 `inc(1)` one or two counted, and a
+  guard let too many through. One beside a pull undid what that had brought of the field. They are made one after the other
+  now, on the record as it is stored by then, through hooks and an access policy too. A patch that changes nothing is no longer
+  pushed, and runs no hook there.
+- Sync: a save made while the server answered a push or a pull, which then came to nothing (it changed nothing, didn't fit a unique
+  index, was discarded, or the application ended first), kept a refused edit on the device for good, or a record the
+  server no longer had. In based mode, an edit refused for its stamp alone (`VERSION_AHEAD`) never reached the server then.
+- Sync, a device whose clock ran ahead: once its edits of a record had been refused for their stamps, one that was refused for what it
+  said as well took the valid ones before it along, and a record made on the device with them. An edit that another tab made just
+  then was gone, too.
+- Based mode with a `stamp` hook: a record made with `create(…, { onConflict: "ignore" })` never got what the server had set on it, where
+  the answer to its push was lost, nor did an edited one where such a save was made during its push.
+- Sync: a record made on a device whose clock ran ahead went with an earlier one of its uuid that another device removed,
+  once its stamp had been refused (`VERSION_AHEAD`). An edit made while that push was under way kept its stamp, and later
+  undid the edits made since, on every device. A field-level edit refused for a `nodeId` that is too long was refused under
+  another one, too.
+- Sync under a policy: a device that removed a record its owner had removed already, and could make anew, never showed
+  what the owner made under that uuid. An edit refused of a record made on the device took that along where another one of its
+  uuid had been removed (without `fieldLevel`).
+- A removal that a server's own code pushes without its tombstone (`SyncChange.record`) is stored with one. Devices that
+  pulled it together with the record made anew after it had none.
+- With a `SyncBackend` in each of two tabs, an edit made in one was gone from the device until a later sync, where the other
+  just then heard that an earlier one of the record was refused.
+- Sync: after a refused edit of a record made on the device, the record as it was before the edit was gone from there until
+  its own push got through. Where that broke off, and the uuid was created once more, the devices held different records
+  for good. It stays now.
+- Sync with `compact({ keepRemovalsMs })`: a removal that came in after the log had forgotten the record beat later edits of
+  it. An edit whose push got no answer brought back a record removed since, though its device had seen the edit in the
+  log. A device whose first pull had broken off could keep a record that was gone. Where an edit does bring a forgotten
+  record back, all devices have the same fields of it, also where another device had made it anew in between.
 - `atomic` pushes: one that breaks a unique key of a table kept in `beforeCommit` no longer blocks its client for good.
   All of it is refused as `UNIQUE_CONSTRAINT`, and `onRejected` hears of each change. A last-write-wins client that
   sends a stored change again together with new edits no longer has the new ones refused.

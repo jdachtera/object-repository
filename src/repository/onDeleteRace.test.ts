@@ -150,13 +150,20 @@ describe("onDelete, while another writer changes what references the removed rec
   it("fails a transaction that writes at its end, whole", async () => {
     const backend = new InMemoryBackend();
     await seed(backend);
-    const mine = define(interrupted(backend, "odr_post", () => write(backend, "odr_post", "two", { author: "bob" })));
-    const removing = mine.orm.transaction(async (tx) => {
-      const users = tx.repository<typeof mine.users>("odr_user");
-      users.remove((await users.get("ann"))!);
-      users.save(users.createInstance({ uuid: "eve", name: "eve" }));
-    });
-    await expect(removing).rejects.toMatchObject({ code: "REMOVAL_CONDITION" });
-    expect([await uuids(backend, "odr_user"), (await posts(backend)).map(([uuid, , author]) => [uuid, author])]).toEqual([["ann", "bob"], [["one", "ann"], ["two", "bob"]]]);
+    const removing = (retries?: number) => {
+      const mine = define(interrupted(backend, "odr_post", () => write(backend, "odr_post", "two", { author: "bob" })));
+      return mine.orm.transaction(async (tx) => {
+        const users = tx.repository<typeof mine.users>("odr_user");
+        users.remove((await users.get("ann"))!);
+        users.save(users.createInstance({ uuid: "eve", name: "eve" }));
+      }, { retries });
+    };
+    await expect(removing()).rejects.toMatchObject({ code: "TRANSACTION_CONFLICT", model: "odr_post", uuid: "two" });
+    const left = async () => [await uuids(backend, "odr_user"), (await posts(backend)).map(([uuid, , author]) => [uuid, author])];
+    expect(await left()).toEqual([["ann", "bob"], [["one", "ann"], ["two", "bob"]]]);
+    // It is lost to a concurrent writer: run again, it goes by what is there now.
+    await write(backend, "odr_post", "two", { author: "ann" });
+    await removing(1);
+    expect(await left()).toEqual([["bob", "eve"], [["two", "bob"]]]);
   });
 });

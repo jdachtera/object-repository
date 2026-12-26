@@ -81,6 +81,50 @@ describe("relations — to-many (mutual)", () => {
   });
 });
 
+describe("relations — several with an inverse", () => {
+  interface Tag {
+    uuid: string;
+    items: Item[];
+  }
+  interface Owner {
+    uuid: string;
+    items: Item[];
+  }
+  interface Item {
+    uuid: string;
+    owner: Owner | null;
+    tags: Tag[];
+  }
+  function define(orm: RepositoryManager) {
+    const items = relationToMany<Item>;
+    return {
+      owners: orm.define({ name: "Owner", properties: { name: text(), items: items({ model: "Item", remoteProperty: "owner" }) } }),
+      tags: orm.define({ name: "Tag", properties: { name: text(), items: items({ model: "Item", remoteProperty: "tags" }) } }),
+      items: orm.define({
+        name: "Item",
+        properties: {
+          owner: relationToOne<Owner>({ model: "Owner", remoteProperty: "items" }),
+          tags: relationToMany<Tag>({ model: "Tag", remoteProperty: "items" })
+        }
+      })
+    };
+  }
+
+  it("a record that a save comes to in two ways is stored with the entry of each", async () => {
+    const backend = new InMemoryBackend();
+    const { owners, tags, items } = define(new RepositoryManager({ backend }));
+    const [owner, tag] = [owners.createInstance({ uuid: "o" }), tags.createInstance({ uuid: "t" })];
+    // The tag is come to from the new item, and before that by way of its owner's other ones.
+    for (const uuid of ["a", "b", "c"]) {
+      await items.save(items.createInstance({ uuid, owner: owner as never, tags: [tag as never] })).persist();
+    }
+    expect(tag.items.map(({ uuid }) => uuid)).toEqual(["a", "b", "c"]);
+    const stored = define(new RepositoryManager({ backend }));
+    const found = [(await stored.tags.get("t"))!, (await stored.owners.get("o"))!];
+    expect(found.map((one) => one.items.map(({ uuid }) => uuid))).toEqual([["a", "b", "c"], ["a", "b", "c"]]);
+  });
+});
+
 describe("relations — to-one", () => {
   interface ProfileModel {
     uuid: string;

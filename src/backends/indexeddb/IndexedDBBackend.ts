@@ -30,7 +30,7 @@ import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { InsertMode, PatchOp, UnmetRemoval } from "../../core/Backend.ts";
 import { pickFields } from "../memory/InMemoryBackend.ts";
 import { isKeptFor, keepingFlush, notBegun } from "../util/keptFlush.ts";
-import { asStored, namesFields, ontoStored } from "../util/ontoStored.ts";
+import { asStored, eventsOf, namesFields, ontoStored } from "../util/ontoStored.ts";
 import { RemovalConditions } from "../util/removals.ts";
 import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueKeySpec, uniqueKeyValue, uniqueScope } from "../util/unique.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
@@ -213,6 +213,14 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
   }
 
   async queryUuids(plan: QueryPlan, ctx: Context): Promise<Uuid[]> {
+    // Those of a whole model are its keys, in the order `getAll()` has the records in: none of them has to be read.
+    if (plan.where.type === "all" && !plan.order.length && !plan.paging.start && plan.paging.end === undefined) {
+      const db = await this.ensureOpen(plan.model);
+      const tx = db.transaction(plan.model, "readonly");
+      const keys = await requestResult<IDBValidKey[]>(tx.objectStore(plan.model).getAllKeys());
+      await transactionDone(tx);
+      return keys.map(String);
+    }
     const items = await this.query(plan, ctx);
     return items.map((item) => String(item.uuid));
   }
@@ -345,16 +353,8 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
       }
     }
 
-    for (const change of saved) {
-      this.emit({
-        model: change.model,
-        uuid: String(change.record.uuid),
-        kind: "saved",
-        record: asStored(structuredClone(change.record))
-      });
-    }
-    for (const change of removed) {
-      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
+    for (const event of eventsOf({ saved, removed })) {
+      this.emit(event.record ? { ...event, record: asStored(structuredClone(event.record)) } : event);
     }
 
     return { saved, removed };
@@ -566,8 +566,8 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
   }
 
   /** Patch one record (see `patchMany`); a uuid that names none patches nothing. */
-  async patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<void> {
-    await this.patchMany(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
+  patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
+    return this.patchMany(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
   }
 
   /**

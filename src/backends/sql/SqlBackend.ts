@@ -54,8 +54,9 @@ import { notify } from "../../core/notify.ts";
 import { generateUuid } from "../../core/uuid.ts";
 import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { compareText } from "../../expressions/nodes.ts";
+import { namedPaths } from "../../expressions/names.ts";
 import { fieldsNamed, scan, scanPage } from "../util/scan.ts";
-import { asOne, asStored } from "../util/ontoStored.ts";
+import { asLeft, asOne, asStored, eventsOf, sayOf } from "../util/ontoStored.ts";
 import {
   queuedCheck, queuedRewrite, resolveRewrites, splitQueue, type QueuedCheck, type QueuedRewrite, type Resolved
 } from "../util/rewrites.ts";
@@ -86,12 +87,13 @@ import {
 import { checkPaired } from "../util/inlineSql.ts";
 import { DuplicateTries } from "../util/duplicateTries.ts";
 import { RemovalConditions, unmet as unmetRemoval } from "../util/removals.ts";
+import { copyStored } from "../../core/copy.ts";
 import { RemovalConditionError } from "../../core/errors.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, uniqueScope, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { compileIndexPredicate, partialIndexWhere } from "./indexPredicate.ts";
 import { indexDifferences, type StoredIndex } from "./indexDefinition.ts";
 import { partOfAnother } from "./resilience.ts";
-import { SAVEPOINT } from "./sharedConnection.ts";
+import { inSavepoint, savepointName } from "./sharedConnection.ts";
 import { IndexConflictError } from "../../migrations/errors.ts";
 import { mapUniqueError, type UniqueIndexInfo } from "../sqlite/uniqueError.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
@@ -128,6 +130,18 @@ export interface SqlExecutor {
    * rolled back. For one connection shared with the application, on an engine whose DDL a rollback undoes.
    */
   transactionOpen?(): Promise<boolean>;
+  /**
+   * On the executor a transaction is given: run `fn` as a part of it that ends with it, and is taken back by itself where `fn`
+   * throws. `name`: for its savepoint, which no other one around it has. Without it, the backend sets the savepoint with `run`.
+   */
+  savepoint?<T>(fn: (tx: SqlExecutor) => Promise<T>, name: string): Promise<T>;
+  /** On that executor, where others share its connection: `savepoint` for one write's statements, with no other set or released meanwhile. */
+  inOneGo?<T>(write: () => Promise<T>, name: string): Promise<T>;
+  /**
+   * On that executor too, where others share its connection: whether the calling code runs in a transaction inside its own. The connection
+   * runs what else is asked for there once that one is done, which so mustn't wait for it.
+   */
+  isAround?(): boolean;
 }
 
 /** What an executor is told of a transaction it is asked for; one may ignore it. */
@@ -154,21 +168,30 @@ interface Lowered {
 /** The savepoint of one write in a transaction on MySQL (`SqlBackend.inScope`). */
 const WRITE_SAVEPOINT = "object_repository_write";
 
+/** That of statements which belong together, where the application has a transaction open (`SqlBackend.atomically`). */
+const STEP_SAVEPOINT = "object_repository_step";
+
 /** ER_LOCK_DEADLOCK: the server has rolled back the whole transaction. */
 const MYSQL_DEADLOCK = 1213;
 
-/** `exec`, telling `failed` of each statement that does. */
+/**
+ * `exec`, a transaction's, telling `failed` of each statement that does. After a deadlock MySQL has ended the transaction: what
+ * came after it would be stored at once, each statement by itself. So it is refused, with the error that ended it.
+ */
 function watched(exec: SqlExecutor, failed: (error: unknown) => void): SqlExecutor {
+  let ended: { error: unknown } | undefined;
   return new Proxy(exec, {
     get(target, key) {
       const value = Reflect.get(target, key, target) as unknown;
       if (typeof value !== "function") return value;
       const method = (value as (...args: unknown[]) => unknown).bind(target);
-      if (key !== "run") return method;
+      if (key !== "run" && key !== "runWith") return method;
       return async (...args: unknown[]) => {
+        if (ended) throw ended.error;
         try {
           return await method(...args);
         } catch (error) {
+          if (isMySqlDeadlock(error)) ended = { error };
           failed(error);
           throw error;
         }
@@ -176,6 +199,8 @@ function watched(exec: SqlExecutor, failed: (error: unknown) => void): SqlExecut
     }
   });
 }
+
+const isMySqlDeadlock = (error: unknown): boolean => (error as { errno?: unknown } | null)?.errno === MYSQL_DEADLOCK;
 
 /** Rows per multi-row statement — bounded so `rows × columns` params stay well under driver limits. */
 const MAX_BATCH_ROWS = 500;
@@ -330,6 +355,8 @@ export class SqlBackend
   private saveQueue: PersistedChange[] = [];
   private removeQueue: PersistedChange[] = [];
   private readonly listeners = new Set<ChangeListener>();
+  /** The writes on their way (`onItsWay`), each with the records of which others have been told of since it began. */
+  private readonly underWay = new Set<Set<string>>();
   /** The server's answer to `dialect.collation`, once asked — shared with the transaction scopes. */
   private collationAnswer: { dialect?: Promise<SqlDialect> } = {};
   /** The server's pgvector, `null` without it, once asked; `created`: after trying to create it. */
@@ -358,8 +385,11 @@ export class SqlBackend
   private readonly notices = new Map<string, string[]>();
   /** On a transaction's scoped backend: its events, held for the outer backend's listeners until commit. */
   private held: ChangeEvent[] | null = null;
-  /** In a transaction: the last write in it (`inScope`). */
+  /** In a transaction: the last write in it (`inScope`), or transaction inside it (`nested`). */
   private scopeTurn: Promise<unknown> = Promise.resolve();
+  /** In a transaction: how many it is inside, with itself; and why it can't commit, for a part of it couldn't be taken back (`nested`). */
+  private depth = 0;
+  private spoiled: { error: unknown } | undefined;
   /** See `nativePartialIndexes`. */
   private nativePartial: Promise<boolean> | undefined;
 
@@ -928,14 +958,14 @@ export class SqlBackend
   private async atomically<T>(run: (exec: SqlExecutor) => Promise<T>): Promise<T> {
     if (!this.exec.transaction) return run(this.exec);
     if (this.dialect.name !== "sqlite" || !(await this.exec.transactionOpen?.())) return this.exec.transaction(run);
-    await this.exec.run(`SAVEPOINT ${SAVEPOINT}`, []);
+    await this.exec.run(`SAVEPOINT ${STEP_SAVEPOINT}`, []);
     try {
       return await run(this.exec);
     } catch (error) {
-      await this.exec.run(`ROLLBACK TO ${SAVEPOINT}`, []);
+      await this.exec.run(`ROLLBACK TO ${STEP_SAVEPOINT}`, []);
       throw error;
     } finally {
-      await this.exec.run(`RELEASE ${SAVEPOINT}`, []);
+      await this.exec.run(`RELEASE ${STEP_SAVEPOINT}`, []);
     }
   }
 
@@ -1399,6 +1429,7 @@ export class SqlBackend
   private selected(plan: Pick<QueryPlan, "model" | "project">): string {
     if (!plan.project || (this.dialect.name === "sqlite" && !this.ensureSchema)) return "*";
     const wanted = new Set(plan.project);
+    if (!plan.project.some((name) => name !== "uuid")) return this.dialect.column("uuid"); // which is never in the overflow
     const columns = this.fields(plan.model).filter((field) => field.name !== "uuid" && wanted.has(field.name));
     return ["uuid", ...columns.map((field) => field.name), OVERFLOW_COLUMN].map((name) => this.dialect.column(name)).join(", ");
   }
@@ -2143,6 +2174,24 @@ export class SqlBackend
   }
 
   async persist(_ctx: Context): Promise<PersistResult> {
+    return this.onItsWay((told) => this.flush(told));
+  }
+
+  /**
+   * Do `write`, and note the records that other writes are told of meanwhile. D1 may answer in another order than it has made them, so the
+   * event of a write that comes after one of the same record says that it may be the earlier of the two (`sayOf`).
+   */
+  private async onItsWay<T>(write: (told: ReadonlySet<string>) => Promise<T>): Promise<T> {
+    const told = new Set<string>();
+    if (this.exec.batchOnly) this.underWay.add(told);
+    try {
+      return await write(told);
+    } finally {
+      this.underWay.delete(told);
+    }
+  }
+
+  private async flush(told: ReadonlySet<string>): Promise<PersistResult> {
     const { checks, rewrites, saves: queued } = splitQueue(this.saveQueue);
     let removed = this.removeQueue;
     this.saveQueue = [];
@@ -2226,15 +2275,11 @@ export class SqlBackend
     for (const { merged } of runs) for (const [change, { last }] of merged) place.set(change, last);
     written.sort((a, b) => place.get(a)! - place.get(b)!);
     for (const change of rewritten.saved) asStored(change.record);
+    if (this.depth) for (const { record, insert, dirty } of written) sayOf(record, insert ? { before: null } : { written: dirty });
     const saved = [...rewritten.saved, ...written];
     removed = [...rewritten.removed, ...removed];
 
-    for (const change of saved) {
-      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
-    }
-    for (const change of removed) {
-      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
-    }
+    for (const event of eventsOf({ saved, removed }, this.depth > 0)) this.emit(event, told);
     return { saved, removed };
   }
 
@@ -2446,6 +2491,7 @@ export class SqlBackend
       }),
       rewrites.map(({ model, record }) => stored.get(key(model, record.uuid)))
     );
+    if (this.depth) for (const { model, record } of result.saved) sayOf(record, { before: stored.get(key(model, record.uuid)) });
     if (exec.batchOnly) {
       const written = new Set([...result.saved, ...result.removed].map((change) => key(change.model, change.record.uuid)));
       for (const [model, rows] of read) this.holdAsRead(exec, model, rows.filter((row) => written.has(key(model, row.uuid))));
@@ -2473,8 +2519,8 @@ export class SqlBackend
   }
 
   /** Patch one record (see `patchMany`). A uuid that names no record patches nothing. */
-  async patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<void> {
-    await this.patchMany(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
+  patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
+    return this.patchMany(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
   }
 
   /**
@@ -2493,7 +2539,7 @@ export class SqlBackend
     await this.ensure(model);
     const plan: QueryPlan = { model, where, order: [], paging: { start: 0 } };
     // No interactive transaction (D1): a read here is outside the write, so never read-then-write.
-    if (this.exec.batchOnly) return this.patchWithoutTransaction(model, plan, ops, ctx);
+    if (this.exec.batchOnly) return this.onItsWay((told) => this.patchWithoutTransaction(model, plan, ops, ctx, told));
     // The candidates come from a superset of `where` without its value expressions: a computed patch's
     // range guard (`Repository.rangeGuard`) would overflow in the database (`1e308 * 10`), where the
     // reference just leaves the row out. The exact filter is tested on the locked rows below.
@@ -2508,6 +2554,7 @@ export class SqlBackend
         for (const row of rows) locked.push(this.decodeRow(model, row));
       }
       const changes: PersistedChange[] = scan(locked, plan).map((row) => {
+        if (this.depth) sayOf(row, { before: copyStored(row) });
         applyPatch(row, ops);
         return { model, record: row, dirty: Object.keys(ops) };
       });
@@ -2533,7 +2580,9 @@ export class SqlBackend
    * write the columns that change only if each still holds what was read (`… WHERE uuid = ? AND col IS ?`),
    * reading it again when another writer got in between.
    */
-  private async patchWithoutTransaction(model: string, plan: QueryPlan, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
+  private async patchWithoutTransaction(
+    model: string, plan: QueryPlan, ops: Record<string, PatchOp>, ctx: Context, told: ReadonlySet<string>
+  ): Promise<number> {
     let written = (await this.patchInOneStatement(model, plan, ops)) ?? (await this.patchByCompareAndSet(model, plan, ops, ctx));
     // A field that was cleared by its column alone still stands in the overflow, if it was stored before it had one.
     const cleared = Object.entries(ops).filter(([, op]) => op.kind === "unset" || (op.kind === "set" && op.value === null));
@@ -2544,7 +2593,7 @@ export class SqlBackend
       const rewritten = new Map(again.map((record) => [record.uuid, record]));
       written = written.map((record) => rewritten.get(record.uuid) ?? record);
     }
-    for (const record of written) this.emit({ model, uuid: String(record.uuid), kind: "saved", record: asStored(record) });
+    for (const record of written) this.emit({ model, uuid: String(record.uuid), kind: "saved", record: asStored(record) }, told);
     return written.length;
   }
 
@@ -2576,10 +2625,16 @@ export class SqlBackend
     }
   }
 
-  /** The patch as a compare-and-set per matching row (see `patchWithoutTransaction`). */
+  /**
+   * The patch as a compare-and-set per matching row (see `patchWithoutTransaction`): of the columns it changes, and those that it goes by,
+   * which the filter names and the expressions read.
+   */
   private async patchByCompareAndSet(model: string, plan: QueryPlan, ops: Record<string, PatchOp>, ctx: Context): Promise<JsonObject[]> {
     const candidates = await this.queryUuids({ ...plan, where: withoutValueExpressions(plan.where) }, ctx);
     const columns = this.columns(model);
+    const computedFrom = Object.values(ops).flatMap((op) => (op.kind === "setExpr" ? namedPaths(op.value) : []));
+    const goneBy = new Set([...namedPaths(plan.where), ...computedFrom].map((path) => path.split(".")[0]!));
+    goneBy.delete("uuid");
     const written: JsonObject[] = [];
     for (const uuid of candidates) {
       for (let attempt = 1; ; attempt++) {
@@ -2598,14 +2653,25 @@ export class SqlBackend
           written.push(after);
           break;
         }
-        const sql =
+        // (Of a field without a column, or that is there from before it had one, by what is beside the columns. Not of an integer past
+        // 2^53, which is rounded on its way from D1.)
+        const heldBy = new Set([...goneBy].flatMap((name) => ((stored[name] ?? null) === null ? [name, OVERFLOW_COLUMN] : [name])));
+        const held = columns.map((column, i) => ({ column, i, value: stored[column] ?? null }))
+          .filter(({ column, i, value }) => heldBy.has(column) && !changed.includes(i) && (!Number.isInteger(value) || Number.isSafeInteger(value)));
+        const asRead = [...changed.map((i) => ({ column: columns[i]!, value: old[i] })), ...held];
+        const update =
           `UPDATE ${this.dialect.ref(model)} SET ${changed.map((i) => `${this.dialect.column(columns[i]!)} = ?`).join(", ")} ` +
-          `WHERE ${this.dialect.column("uuid")} = ? AND ${changed.map((i) => `${this.dialect.column(columns[i]!)} IS ?`).join(" AND ")} RETURNING *`;
+          `WHERE ${this.dialect.column("uuid")} = ?`;
+        const params = [...changed.map((i) => next[i]), uuid];
         let rows: Record<string, unknown>[];
         try {
-          rows = await this.exec.run(
-            ...statement(this.dialect, sql, [...changed.map((i) => next[i]), uuid, ...changed.map((i) => old[i])] as JsonValue[])
-          );
+          if (params.length + asRead.length <= this.maxParams) {
+            const sql = `${update} AND ${asRead.map(({ column }) => `${this.dialect.column(column)} IS ?`).join(" AND ")} RETURNING *`;
+            rows = await this.exec.run(...statement(this.dialect, sql, [...params, ...asRead.map(({ value }) => value)] as JsonValue[]));
+          } else {
+            const row = Object.fromEntries([["uuid", uuid], ...asRead.map(({ column }) => [column, stored[column] ?? null])]);
+            rows = await this.updateAsRead(model, row, ...statement(this.dialect, `${update} RETURNING *`, params as JsonValue[]));
+          }
         } catch (error) {
           throw this.uniqueViolation(error) ?? error;
         }
@@ -2618,6 +2684,28 @@ export class SqlBackend
       }
     }
     return written;
+  }
+
+  /**
+   * Run `sql`, which updates the record of `row`, where that still is as it was read: for more fields than one statement binds. Each is
+   * told from what it was by a statement of its own then, in one batch with the update (`holdAsRead`). Returns the rows it answers, none
+   * where it isn't.
+   */
+  private async updateAsRead(
+    model: string, row: Record<string, unknown>, sql: string, params: unknown[]
+  ): Promise<Record<string, unknown>[]> {
+    try {
+      const updating = await this.exec.transaction!(async (exec) => {
+        this.holdAsRead(exec, model, [row]);
+        const answered = exec.queue!(sql, params);
+        answered.catch(() => {}); // a failed batch fails the transaction itself
+        return { answered };
+      });
+      return await updating.answered;
+    } catch (error) {
+      if (/malformed JSON/i.test(String(error))) return [];
+      throw error;
+    }
   }
 
   /** Rows per multi-row statement that binds `perRow` parameters a row, within `maxParams`. */
@@ -2664,7 +2752,9 @@ export class SqlBackend
     const kept: PersistedChange[] = [];
     for (const [model, changes] of groupByModel(inserts)) {
       const existing = new Set<string>();
-      for (const chunk of chunked(changes, this.rowsPer(1))) {
+      // (A MySQL transaction is shown the rows as they were when it began, those that have been removed since among them.)
+      const isOfItsBeginning = this.depth > 0 && this.dialect.name === "mysql";
+      for (const chunk of isOfItsBeginning ? [] : chunked(changes, this.rowsPer(1))) {
         const uuids = chunk.map((change) => String(change.record.uuid));
         const rows = await exec.run(
           this.dialect.finalize(`SELECT ${this.dialect.column("uuid")} AS uuid FROM ${this.dialect.ref(model)} WHERE ${this.dialect.column("uuid")} IN (${uuids.map(() => "?").join(", ")})`),
@@ -2958,31 +3048,98 @@ export class SqlBackend
    * back and re-throws.
    */
   transaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context): Promise<T> {
-    return this.inTransaction(fn, ctx);
+    return this.depth ? this.nested(fn, ctx) : this.inTransaction(fn, ctx);
   }
 
   /**
-   * Run the statements of one write inside a transaction, all of them or none. On MySQL a statement that fails leaves
-   * those before it standing, for the commit of a caller who has caught the error: so the write (of `several` records)
-   * is a savepoint there, and one at a time, since a savepoint takes back all that has run since. Postgres gives the
-   * whole transaction up (`inTransaction`).
+   * A transaction inside the one this backend is of (`forTransaction`): a savepoint in it, which commits with it, and can be taken
+   * back by itself. One at a time. What this backend itself writes meanwhile would be taken back with it: the caller waits.
+   */
+  private nested<T>(fn: (tx: Backend) => Promise<T>, ctx: Context): Promise<T> {
+    const { exec, depth } = this;
+    const run = async (): Promise<T> => {
+      let scoped!: SqlBackend;
+      let begun = false;
+      const body = async ({ savepoint, inOneGo, isAround }: SqlExecutor): Promise<T> => {
+        begun = true;
+        // (Its statements are the outer one's as well, which has to know of one that ends them both.)
+        const inner: SqlExecutor = {
+          run: (sql, params) => exec.run(sql, params),
+          runWith: exec.runWith && ((settings, sql, params) => exec.runWith!(settings, sql, params)),
+          savepoint,
+          inOneGo,
+          isAround
+        };
+        const { backend, result } = await this.runScoped(inner, fn, ctx, depth + 1);
+        scoped = backend;
+        return result;
+      };
+      const name = savepointName(depth + 1);
+      let result: T;
+      try {
+        result = await (exec.savepoint ? exec.savepoint(body, name) : inSavepoint((sql) => exec.run(sql, []), name, () => body({ run: exec.run })));
+      } catch (error) {
+        if (begun || (await exec.run("SELECT 1", []).then(() => false, () => true))) throw error;
+        // An engine without savepoints (pg-mem): it takes nothing back but the whole.
+        result = await body({ run: exec.run }).catch((failure: unknown) => {
+          this.spoiled ??= { error: failure };
+          throw failure;
+        });
+      }
+      this.adoptSchema(scoped);
+      for (const model of scoped.touched) this.touched.add(model);
+      for (const event of scoped.held ?? []) this.emit(event);
+      return result;
+    };
+    return this.inScopeTurn(run);
+  }
+
+  /** Run a write in this transaction, or a transaction inside it, after those before it. */
+  private inScopeTurn<T>(run: () => Promise<T>): Promise<T> {
+    const before = this.scopeTurn;
+    const turn = this.exec.isAround?.() ? run() : before.then(run); // (they may be waiting for the one that this is called in)
+    this.scopeTurn = Promise.allSettled([before, turn]);
+    return turn;
+  }
+
+  /** Run `fn` with the backend of a transaction, whose statements go to `exec`, and then what is left on its queue. */
+  private async runScoped<T>(exec: SqlExecutor, fn: (tx: Backend) => Promise<T>, ctx: Context, depth: number): Promise<{ backend: SqlBackend; result: T }> {
+    let failed: { error: unknown } | undefined;
+    const backend = this.forTransaction(watched(exec, (error) => (failed ??= { error })), depth);
+    /** What `fn` hasn't waited for. Sent once the transaction has ended, it would be stored whatever became of that. */
+    const settled = async () => {
+      for (let turn: unknown; turn !== backend.scopeTurn; ) await (turn = backend.scopeTurn);
+    };
+    const result = await fn(backend).catch(async (error: unknown) => {
+      await settled();
+      throw error;
+    });
+    await settled();
+    if (backend.spoiled) throw backend.spoiled.error;
+    // A statement was refused, and `fn` went on: the transaction may have ended with it. Postgres would answer the COMMIT
+    // with a rollback, and no error; MySQL has rolled back on a deadlock.
+    if (failed) {
+      const { error } = failed;
+      const ended = isMySqlDeadlock(error) || (await exec.run("SELECT 1", []).then(() => false, () => true));
+      if (ended) throw backend.uniqueViolation(error) ?? error;
+    }
+    await backend.persist(ctx);
+    return { backend, result };
+  }
+
+  /**
+   * Run the statements of one write inside a transaction, all of them or none, and one write at a time: a row it has locked is no
+   * less open to another write of the same transaction, which would compute from what is there as well. On MySQL a statement that
+   * fails leaves those before it standing, for the commit of a caller who has caught the error: so the write (of `several` records)
+   * is a savepoint there. Postgres gives the whole transaction up (`runScoped`).
    */
   private inScope<T>(write: () => Promise<T>, several: boolean): Promise<T> {
-    if (!this.held || this.dialect.name !== "mysql") return write();
-    const run = this.scopeTurn.then(async () => {
-      if (!several) return write();
-      await this.exec.run(`SAVEPOINT ${WRITE_SAVEPOINT}`, []);
-      try {
-        const result = await write();
-        await this.exec.run(`RELEASE SAVEPOINT ${WRITE_SAVEPOINT}`, []);
-        return result;
-      } catch (error) {
-        await this.exec.run(`ROLLBACK TO SAVEPOINT ${WRITE_SAVEPOINT}`, []).catch(() => {}); // (gone with a deadlock)
-        throw error;
-      }
+    if (!this.depth) return write();
+    const { exec } = this;
+    return this.inScopeTurn(() => {
+      if (!several || this.dialect.name !== "mysql") return write();
+      return exec.inOneGo ? exec.inOneGo(write, WRITE_SAVEPOINT) : inSavepoint((sql) => exec.run(sql, []), WRITE_SAVEPOINT, write);
     });
-    this.scopeTurn = run.catch(() => {});
-    return run;
   }
 
   private async inTransaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context, provision = true): Promise<T> {
@@ -3012,18 +3169,8 @@ export class SqlBackend
     // Writes queued on this (outer) backend, before the transaction or while it runs, are not its: they
     // belong to whoever queued them, and go out with their own persist() whether it commits or not.
     const result = await this.exec.transaction(async (txExec) => {
-      let failed: { error: unknown } | undefined;
-      scoped = this.forTransaction(watched(txExec, (error) => (failed ??= { error })));
-      const result = await fn(scoped);
-      // A statement was refused, and `fn` went on: the transaction may have ended with it. Postgres would answer the COMMIT
-      // with a rollback, and no error; MySQL has rolled back on a deadlock, and would commit what came after it.
-      if (failed) {
-        const { error } = failed;
-        const deadlock = (error as { errno?: unknown } | null)?.errno === MYSQL_DEADLOCK;
-        const ended = deadlock || (await txExec.run("SELECT 1", []).then(() => false, () => true));
-        if (ended) throw scoped.uniqueViolation(error) ?? error;
-      }
-      await scoped.persist(ctx);
+      const { backend, result } = await this.runScoped(txExec, fn, ctx, 1);
+      scoped = backend;
       return result;
     }, { interactive: true });
     // Committed. Anything the scope learned about table shapes (a migration's DDL, a re-registered
@@ -3032,7 +3179,7 @@ export class SqlBackend
     if (scoped) {
       this.adoptSchema(scoped);
       if (scoped.touched.size > 0 && (await this.exec.transactionOpen?.())) for (const model of scoped.touched) this.provisioned.delete(model);
-      for (const event of scoped.held ?? []) this.emit(event);
+      for (const event of asLeft(scoped.held ?? [])) this.emit(event);
     }
     return result;
   }
@@ -3066,9 +3213,9 @@ export class SqlBackend
    * and provisioning memo (so it runs no DDL). Its executor has no nested `transaction`, so `persist`
    * writes straight onto the tx connection rather than opening a second `BEGIN`. The events its writes
    * produce reach its own listeners (the transaction's repositories) at once, and this backend's only
-   * when the transaction commits — a rolled-back write must not move the outer caches.
+   * when the transaction commits — a rolled-back write must not move the outer caches. (`depth`: how many it is inside, with itself.)
    */
-  private forTransaction(exec: SqlExecutor): SqlBackend {
+  private forTransaction(exec: SqlExecutor, depth: number): SqlBackend {
     const scoped = new SqlBackend(this.dialect, exec, {
       uniquePreCheck: this.uniquePreCheck,
       onScan: this.onScan,
@@ -3084,11 +3231,12 @@ export class SqlBackend
     scoped.unbuilt = this.unbuilt;
     scoped.overflown = this.overflown;
     scoped.isScoped = true;
+    scoped.depth = depth;
     scoped.nativePartial = this.nativePartial; // asked of the pool, not inside the transaction
     this.schemas.forEach((fields, model) => scoped.schemas.set(model, fields));
     this.indexes.forEach((specs, model) => scoped.indexes.set(model, specs));
     this.provisioned.forEach((done, model) => scoped.provisioned.set(model, done)); // already provisioned
-    scoped.refused = new Map(this.provisionErrors); // failed just now, before BEGIN: never retried inside
+    scoped.refused = new Map([...(this.refused ?? []), ...this.provisionErrors]); // failed just now, before BEGIN: never retried inside
     scoped.held = [];
     return scoped;
   }
@@ -3100,7 +3248,11 @@ export class SqlBackend
     };
   }
 
-  private emit(event: ChangeEvent): void {
+  /** `told`: what others have been told of while this write was on its way. */
+  private emit(event: ChangeEvent, told?: ReadonlySet<string>): void {
+    const key = `${event.model}\0${event.uuid}`;
+    if (event.record && told?.has(key)) sayOf(event.record, { isOverlapped: true });
+    for (const other of this.underWay) if (other !== told) other.add(key);
     for (const listener of this.listeners) listener(event);
     this.held?.push(event);
   }

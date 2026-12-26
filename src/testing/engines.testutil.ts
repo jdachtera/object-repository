@@ -194,9 +194,15 @@ export function useEngines(prefix: string): Engines {
   };
 }
 
-/** D1 over `node:sqlite`: asynchronous, a batch its only transaction, and its 100 parameters a statement. */
+/**
+ * D1 over `node:sqlite`: asynchronous, a batch its only transaction, and its 100 parameters a statement. `isRemote`: a statement is on its
+ * way for a while, and so is its answer, as over a network.
+ */
 class FakeD1 implements D1Database {
-  constructor(private readonly db = new DatabaseSync(":memory:")) {}
+  constructor(private readonly isRemote = false, private readonly db = new DatabaseSync(":memory:")) {}
+  private async travel(): Promise<void> {
+    if (this.isRemote) await new Promise((resolve) => setImmediate(resolve));
+  }
   prepare(sql: string): D1PreparedStatement & { now(): unknown } {
     let bound: unknown[] = [];
     const all = () => {
@@ -205,14 +211,23 @@ class FakeD1 implements D1Database {
     };
     const statement = {
       bind: (...params: unknown[]) => ((bound = params), statement),
-      all: async <T,>() => ({ results: all() as T[] }),
-      run: async () => statement.now(),
+      all: async <T,>() => {
+        await this.travel();
+        const results = all() as T[];
+        await this.travel();
+        return { results };
+      },
+      run: async () => {
+        await this.travel();
+        return statement.now();
+      },
       now: () => ({ success: true, results: all() })
     };
     return statement;
   }
   /** One transaction, run without yielding: as on D1, no other statement lands inside a batch. */
   async batch(statements: D1PreparedStatement[]): Promise<unknown[]> {
+    await this.travel();
     this.db.exec("BEGIN");
     try {
       const out = statements.map((statement) => (statement as ReturnType<FakeD1["prepare"]>).now());
@@ -229,8 +244,8 @@ class FakeD1 implements D1Database {
 }
 
 /** Run the file's scenarios on a (faked) D1 too: SQLite without an interactive transaction. */
-export function withD1(engines: Engines): void {
-  engines.list.push({ name: "D1", open: async () => new D1Backend(new FakeD1()) });
+export function withD1(engines: Engines, options: { isRemote?: boolean } = {}): void {
+  engines.list.push({ name: "D1", open: async () => new D1Backend(new FakeD1(options.isRemote)) });
 }
 
 /** … and on a Mongo that runs transactions (`MONGO_RS_URL`), where a persist is one. */

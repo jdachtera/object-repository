@@ -51,14 +51,32 @@ of work, all or nothing (on a Mongo replica set, a multi-document transaction ma
 requests' writes never join it. On Postgres and MySQL the callback can read its own uncommitted writes through
 `tx.repository("User")`. `create`, `patch`, `patchWhere`, `upsert` and `removeWhere` work inside it on every engine:
 natively in a database transaction, and elsewhere as read-then-write into the unit of work — each sees the transaction's earlier
-writes, and all of them commit or roll back together. **Elsewhere than on Postgres and MySQL, a concurrent writer
-can still change a record between the read and the commit**, a second request of the same process too: two transactions
-that each `inc` one counter may count once, and a guard (`patchWhere(gte("credits", 10), { credits: inc(-10) })`) may let
-both through. A `patch()` or `patchWhere()` by itself counts both, and lets one through. Use a unique key to catch a
-racing insert.
-An `orm.transaction()` inside another is a transaction of its own: it commits even if the outer one rolls back, and with
-a connection pool it waits for rows the outer one has written, which never ends if the outer one waits for it. (On a
-single Postgres or MySQL connection it is a savepoint of the outer one.)
+writes, and all of them commit or roll back together.
+
+What a `patch`, `patchWhere`, `removeWhere` or `upsert` in a transaction went by still holds when that commits: a guard
+(`patchWhere(gte("credits", 10), { credits: inc(-10) })`) lets no more through than it says, and no `inc` is lost. Postgres and
+MySQL lock the rows, and a second transaction waits. **On the other stores a transaction is refused** where another writer, a
+second request of the same process too, has changed such a value or removed the record since it was read: nothing is stored, and
+`orm.transaction()` rejects with a `TransactionConflictError`. `orm.transaction(fn, { retries: 5 })` runs `fn` again then, in a
+new transaction, and after a deadlock on Postgres or MySQL as well. `fn` runs again as a whole, so read the records in it (an
+instance from outside keeps what the lost run has changed on it), and do what isn't a write to the store, sending an email say,
+after the transaction. What `get()` and queries read isn't held on any store: put what has to be so
+into the guard, and use a unique key to catch a racing insert.
+
+What the callback reads or makes are instances of the transaction's own, also through the outer repositories (`users.patch()`):
+nobody else sees them change. (On Postgres and MySQL, that is so of `tx.repository()`. The outer repositories read what is
+committed there, and `users.get()` answers the instance that others are served.) An instance you hold from outside takes the new values when the transaction commits, but for a field you
+have changed on it and not saved. If the transaction fails, it is as if that hadn't run, and what your code has changed on it, and
+saved in there, is a change that isn't saved. A callback fails as soon as one of several in a `Promise.all()` does, while the others run
+on. What these write after that is refused where they use `tx.repository()`, or are part of a transaction inside another. In an outermost
+one, a write through the outer repositories then is one of its own, and stored: use `tx.repository()` there, or wait for
+all of them with `Promise.allSettled()`.
+
+An `orm.transaction()` inside another is a part of it: it sees what that has written, and is stored when the outermost one
+commits. If its callback throws, only its own writes are taken back, and the outer one can catch that and go on. (A
+savepoint on Postgres and MySQL.) What the outer one writes while an inner one runs waits for its end. `tx.transaction(fn)` does
+the same, also in a browser, where `orm.transaction()` can't tell that it was called inside another one and is a transaction of its
+own. There, use the scope that each callback is given: writing with the outer one's while an inner one runs is refused.
 
 The instance type is inferred from the property map, so `createInstance`, filters and results are
 type-checked without codegen. `type User = Model<typeof users>` names it.
@@ -164,7 +182,7 @@ is refused, and `set(value)` stores any value as it is.
 write (detached snapshots), so of two concurrent `inc(1)`s each gets its own value. `orm.sequence(name,
 { start, step })` builds on it: `next()` and `reserve(n)` never hand out a number twice, across processes.
 Like a database sequence it is not transactional — a number taken in a transaction that rolls back is not
-given back. `removeWhere` removes only what still matches when it is removed: a session another request has just
+given back (but for a single Postgres or MySQL connection, whose open transaction takes it along). `removeWhere` removes only what still matches when it is removed: a session another request has just
 extended stays, and isn't counted.
 
 Filters, sorts, paging, counts and aggregates compile to native SQL or Mongo queries where the
@@ -179,8 +197,8 @@ Mongo, locked rows on Postgres and MySQL, one transaction on IndexedDB and in me
 compute itself is computed here, on the record as it stands in the write. A client of a server, or one behind a
 `PolicyBackend`, writes it only while the record is still as it was read, else tries again; there, and on D1, a
 `patchWhere` that fails part-way leaves the records before patched, and the error says how many (`patched`).
-Through a backend without `patchMany`, such as a `SyncBackend` or a `HooksBackend`, a patch is a read
-and a save.
+Over a `SyncBackend`, patches are made one after the other, and again where a pull came in between. Through any other
+backend without `patchMany`, such as a `HooksBackend`, a patch is a read and a save, and two at once can interleave.
 
 ### Typed `where`
 
@@ -357,7 +375,8 @@ counters.queueCreate({ uuid: "c2" });  // batched with other writes until persis
 `create` stores its record by itself: another call's writes neither fail with it nor fail it.
 `create` / `queueCreate` never overwrite an existing uuid: `onConflict: "fail"` (default) throws,
 `"ignore"` resolves `{ inserted: false }`, on every engine (`capabilities.insertOnly`; a
-`MultiWriteBackend` fan-out has no single answer and refuses them). A unique index's violation is a `UniqueConstraintError` on every engine too —
+`MultiWriteBackend` fan-out has no single answer and refuses them). The instance of one that gave way isn't the record's:
+saved later, it stores what has been changed on it since, and all it has where it was given a free uuid. A unique index's violation is a `UniqueConstraintError` on every engine too —
 `model` and `fields` name the index (`["uuid"]` for the primary key), the driver's error is its `cause` —
 exported from the core entry. Over a `SyncBackend`, the first of two creates of one uuid stands on every
 device, and any edit beats both.

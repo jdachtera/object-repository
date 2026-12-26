@@ -5,7 +5,9 @@ import { UniqueConstraintError } from "../backends/util/unique.ts";
 import { Batch, note, saveOf, together, type InstanceHolder, type QueuedWrite, type Removal, type TakenWrites } from "./batch.ts";
 import { StoreQueue, canSetApart, type Queueing } from "./storeQueue.ts";
 import { runningCommand, type RunningCommand } from "./commandScope.ts";
-import { HELD } from "./unitOfWork.ts";
+
+/** What a transaction's `persist()` answers that holds its writes until its end (`UnitOfWork`): nothing is stored yet. */
+export const HELD: PersistResult = Object.freeze({ saved: [], removed: [] });
 
 /** How many queued writes are set aside while others are queued that stand or fall together (`PendingWrites.together`). */
 const MOVED_WRITES = 1000;
@@ -40,22 +42,15 @@ export class PendingWrites {
   private readonly waiting = new Set<Batch>();
   /** What the flushes under way carry. */
   private readonly flying = new Set<Batch>();
-  /** In a transaction: what it has flushed (or holds, where it only does that at the end) and not committed. */
-  private uncommitted: TakenWrites = new Map();
   /**
    * What failed flushes carried, by the record it was to change as last known here, and for as long as that is all that is
    * known of it: a store that wasn't reached may have kept it queued (IndexedDB does), and one whose answer was lost may
-   * have stored it, whatever succeeds after it. All of one record as one write: a store can be down for long. (Shared with
-   * the transactions on the same repositories, whose commit can fail like that too.)
+   * have stored it, whatever succeeds after it. All of one record as one write: a store can be down for long.
    */
-  private failed = new WeakMap<JsonObject, QueuedWrite>();
+  private readonly failed = new WeakMap<JsonObject, QueuedWrite>();
   /** How many flushes have failed, and up to which of them one that succeeded has answered. */
   private failures = 0;
   private answered = 0;
-  /** The transactions open on the same repositories, which may hold writes of these instances too. */
-  private readonly transactions = new Set<PendingWrites>();
-  /** Puts back what a transaction has changed here ahead of its commit; run if its writes are dropped. */
-  private undo: Array<() => void> = [];
   /** The flushes of this queue that haven't settled (`exclusive`), and what settles, whatever they come to, once the last has. */
   private readonly flushes = new Set<Promise<unknown>>();
   private tail: Promise<unknown> = Promise.resolve();
@@ -65,12 +60,15 @@ export class PendingWrites {
   requeued?: { reason: unknown };
   /** The queue the writes are on; a transaction's is its own. */
   readonly store: StoreQueue;
+  readonly inTransaction: boolean;
   /** The client's command that the manager was made in and that alone writes with it: what it queues is that command's (`claim`). */
   command: RunningCommand | undefined = runningCommand();
   /** When what still runs of that command, since it has failed, wrote here last. */
   lateAt = 0;
 
-  constructor(backend?: Backend, readonly inTransaction = false) {
+  /** (None: a transaction's, whose queue is its own.) */
+  constructor(backend?: Backend) {
+    this.inTransaction = !backend;
     this.store = backend ? StoreQueue.of(backend) : new StoreQueue();
     if (backend) this.command?.queues.set(this.store, backend);
   }
@@ -86,10 +84,10 @@ export class PendingWrites {
     if (this.refused?.isOfCommand) this.refused = undefined; // nothing of the others'
   }
 
-  /** A hard removal of `model`'s `uuid` was queued. */
-  noteRemoval(model: string, uuid: Uuid): void {
-    this.current.removals.push({ model, uuid });
-    this.current.models.add(model);
+  /** A hard removal of the record `uuid` of `holder`'s model was queued. */
+  noteRemoval(holder: InstanceHolder, uuid: Uuid): void {
+    this.current.removals.push({ model: holder.model, uuid, holder });
+    this.current.models.add(holder.model);
     this.store.writers.add(this);
   }
 
@@ -143,15 +141,12 @@ export class PendingWrites {
 
   /** What isn't stored yet, for all this process knows, in the order it was queued. */
   private unstored(): TakenWrites[] {
-    return [this.uncommitted, ...[...this.flying, ...this.waiting, ...this.asides, this.current].map((batch) => batch.writes)];
+    return [...this.flying, ...this.waiting, ...this.asides, this.current].map((batch) => batch.writes);
   }
 
-  /**
-   * The save of `model`'s `uuid` that goes to the store with `batch` (with all that is queued, and in a transaction with
-   * all it wrote, where none is given), if any does.
-   */
+  /** The save of `model`'s `uuid` that goes to the store with `batch` (with all that is queued, where none is given), if any does. */
   saving(model: string, uuid: Uuid, batch?: Batch): QueuedWrite | undefined {
-    const carried = batch ? [this.uncommitted, batch.writes] : this.unstored();
+    const carried = batch ? [batch.writes] : this.unstored();
     let last: QueuedWrite | undefined;
     for (const writes of carried) for (const [holder, queued] of writes) if (holder.model === model) last = queued.get(uuid) ?? last;
     return last;
@@ -162,10 +157,18 @@ export class PendingWrites {
     return this.unstored().some((writes) => writes.get(holder)?.has(uuid) && !writes.get(holder)!.get(uuid)?.isStored);
   }
 
+  /** The saves of records of `model` that are queued and go to the store with `batch` (all of them, where none is given), by uuid. */
+  saves(model: string, batch?: Batch): Map<Uuid, QueuedWrite> {
+    const found = new Map<Uuid, QueuedWrite>();
+    for (const { writes } of batch ? [batch] : [...this.flying, ...this.waiting, ...this.asides, this.current]) {
+      for (const [holder, queued] of writes) if (holder.model === model) for (const [uuid, write] of queued) if (write) found.set(uuid, write);
+    }
+    return found;
+  }
+
   /** Whether a flush under way carries a write of `holder` to `uuid`. */
   carries(holder: InstanceHolder, uuid: Uuid): boolean {
-    if ([...this.flying].some((batch) => batch.writes.get(holder)?.has(uuid))) return true;
-    return [...this.transactions].some((tx) => tx.carries(holder, uuid));
+    return [...this.flying].some((batch) => batch.writes.get(holder)?.has(uuid));
   }
 
   /** The saves of `uuid` (or of its `instance` alone) the store may still take on top of `baseline`, the record it last said to hold. */
@@ -173,9 +176,7 @@ export class PendingWrites {
     const found = this.unstored().flatMap((writes) => writes.get(holder)?.get(uuid) ?? []).filter((write) => !write.isStored);
     const failed = this.failed.get(baseline);
     if (failed) found.push(failed);
-    const known = instance ? found.flatMap((write) => saveOf(instance, write) ?? []) : found;
-    for (const tx of this.transactions) known.push(...tx.outstanding(holder, uuid, baseline, instance));
-    return known;
+    return instance ? found.flatMap((write) => saveOf(instance, write) ?? []) : found;
   }
 
   /**
@@ -327,14 +328,10 @@ export class PendingWrites {
     this.store.flying.delete(batch);
   }
 
-  /** Take everything queued so far — in a transaction, everything it wrote — for the flush about to start (`launch`). */
+  /** Take everything queued so far for the flush about to start (`launch`). */
   take(): Batch {
     const batch = this.current;
     this.store.launch(batch);
-    for (const [holder, writes] of batch.writes) for (const [uuid, write] of writes) note(this.uncommitted, holder, uuid, write);
-    batch.writes.clear();
-    for (const [holder, writes] of this.uncommitted) batch.writes.set(holder, writes);
-    this.uncommitted = new Map();
     return batch;
   }
 
@@ -376,25 +373,16 @@ export class PendingWrites {
     while (this.flushes.size > 0) await Promise.all(this.flushes);
   }
 
-  /**
-   * The flush of `batch` succeeded with `result`: each instance takes what the store has made of it. In a transaction
-   * that waits for the commit (`committed`): all of it where the transaction only holds its writes, else that of the
-   * repositories outside of it.
-   */
-  settle(batch: Batch, result: PersistResult, committed = !this.inTransaction): void {
+  /** The flush of `batch` succeeded with `result`: each instance takes what the store has made of it. */
+  settle(batch: Batch, result: PersistResult): void {
     this.landed(batch);
-    if (committed) {
-      this.undo = [];
-      this.answered = Math.max(this.answered, batch.retried);
-    }
+    this.answered = Math.max(this.answered, batch.retried);
+    if (result === HELD) return; // by a transaction, for its end
     const stored = new Map<string, JsonObject | null>();
     for (const { model, record } of result.saved) stored.set(`${model}\0${String(record.uuid)}`, record);
     for (const { model, record } of result.removed) stored.set(`${model}\0${String(record.uuid)}`, null);
     for (const [holder, queued] of batch.writes) {
-      for (const [uuid, write] of queued) {
-        if (!committed && (result === HELD || !holder.scoped)) note(this.uncommitted, holder, uuid, write);
-        else if (write) holder.settle(uuid, write, stored.get(`${holder.model}\0${uuid}`));
-      }
+      for (const [uuid, write] of queued) if (write) holder.settle(uuid, write, stored.get(`${holder.model}\0${uuid}`));
     }
   }
 
@@ -402,12 +390,19 @@ export class PendingWrites {
   drop(batch: Batch, reason: unknown): void {
     this.landed(batch);
     const refused = reason instanceof UniqueConstraintError || reason instanceof ReferenceRestrictError;
-    if (!refused && batch.writes.size > 0) this.rememberFailed(batch.writes);
-    for (const [holder, queued] of batch.writes) for (const [uuid, write] of queued) if (!write?.isStored) holder.forget(uuid);
-    for (const undo of this.undo.splice(0).reverse()) undo();
+    if (!refused && batch.isLaunched && batch.writes.size > 0) this.rememberFailed(batch.writes);
+    const isTaken = reason instanceof UniqueConstraintError && reason.fields.length === 1 && reason.fields[0] === "uuid";
+    for (const [holder, queued] of batch.writes) {
+      // (The refusal says which model's uuid is taken, not which: of several new records it can't be told.)
+      const made = isTaken && holder.model === reason.model ? [...queued].filter(([, write]) => write?.insert === "fail") : [];
+      const gaveWay = made.length === 1 ? made[0]![0] : undefined;
+      for (const [uuid, write] of queued) if (!write?.isStored) holder.forget(uuid, write, uuid === gaveWay);
+    }
+    if (this.inTransaction) for (const { holder, uuid } of batch.removals) holder?.forget(uuid);
   }
 
-  private rememberFailed(writes: TakenWrites): void {
+  /** `writes` were sent to the store, and what became of them isn't known (`failed`). */
+  rememberFailed(writes: TakenWrites): void {
     this.failures++;
     for (const queued of writes.values()) {
       for (const write of queued.values()) {
@@ -416,24 +411,6 @@ export class PendingWrites {
         this.failed.set(write.baseline, before ? eitherOf(before, write) : write);
       }
     }
-  }
-
-  /** Have `undo` run if what is queued is dropped. */
-  onDrop(undo: () => void): void {
-    this.undo.push(undo);
-  }
-
-  /** The tracker of a transaction opened on these repositories, until `end`. */
-  begin(): PendingWrites {
-    const transaction = new PendingWrites(undefined, true);
-    transaction.failed = this.failed;
-    this.transactions.add(transaction);
-    return transaction;
-  }
-
-  /** `transaction` is committed, or rolled back. */
-  end(transaction: PendingWrites): void {
-    this.transactions.delete(transaction);
   }
 }
 

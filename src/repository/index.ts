@@ -7,7 +7,7 @@ export type { Model } from "./Repository.ts";
 export { RepositoryManager } from "./RepositoryManager.ts";
 export { Sequence, SEQUENCE_MODEL, type SequenceOptions } from "./sequence.ts";
 export { PatchContentionError } from "./returning.ts";
-export type { RepositoryManagerOptions, DefineConfig, TransactionScope } from "./RepositoryManager.ts";
+export type { RepositoryManagerOptions, DefineConfig, TransactionOptions, TransactionScope } from "./RepositoryManager.ts";
 export { QueryCollection, type GroupOptions } from "./QueryCollection.ts";
 export type { Queryable, Page, ReadOptions, GroupKey, GroupedRow, VectorKeys } from "./QueryCollection.ts";
 export type { NearestOptions } from "./nearest.ts";

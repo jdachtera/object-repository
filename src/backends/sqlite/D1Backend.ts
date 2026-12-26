@@ -24,9 +24,9 @@ export interface D1PreparedStatement {
  * backend (JSON storage, `json_extract` push-down, patches, aggregates, windows) runs unchanged on the
  * edge — the same class you use over `node:sqlite` on the server.
  *
- * Because D1 has no interactive transaction, `persist()` still commits atomically (one `batch`), but
- * `upsert()`'s read-then-write is not atomic against a concurrent writer — make the upsert key
- * `unique` so the store rejects a racing duplicate insert.
+ * D1 has no interactive transaction, but `persist()` commits atomically (one `batch`). An `upsert()` that finds no
+ * record can still insert one beside a concurrent writer's: match by `uuid`, or make the upsert key `unique` so that the
+ * store rejects the duplicate.
  *
  * D1 documents a limit of 100 bound parameters a statement. An IN list — a filter's, or the uuid list a
  * relation load or `getMany` builds — binds as a single JSON parameter however long it is, within D1's

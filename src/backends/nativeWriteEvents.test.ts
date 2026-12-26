@@ -78,3 +78,41 @@ onEveryEngine(engines, "patch, patchWhere, a conditional patch and upsert notify
     unsubscribe();
   }
 });
+
+onEveryEngine(engines, "a flush, and a transaction that is stored, tell of each record once, as they have left it", async (backend: Backend) => {
+  const orm = new RepositoryManager({ backend });
+  const items = define(orm);
+  await orm.ready();
+  for (const uuid of ["a", "b", "c", "d"]) items.save(items.createInstance({ uuid, tag: uuid, n: 0 }));
+  await items.persist();
+  let events: string[] = [];
+  const unsubscribe = backend.changes(({ kind, uuid, record }) => void events.push(`${kind} ${uuid} ${record?.tag} ${record?.n}`), SYSTEM_CONTEXT);
+  const told = () => events.splice(0).sort();
+  try {
+    // Of two callers, each with the other field as it was when it read the record.
+    backend.save("nwe_items", { uuid: "a", tag: "new", n: 0 }, SYSTEM_CONTEXT, ["tag"]);
+    backend.save("nwe_items", { uuid: "b", tag: "in between", n: 0 }, SYSTEM_CONTEXT, ["tag"]);
+    backend.save("nwe_items", { uuid: "a", tag: "a", n: 1 }, SYSTEM_CONTEXT, ["n"]);
+    backend.remove("nwe_items", { uuid: "b" }, SYSTEM_CONTEXT);
+    await backend.persist(SYSTEM_CONTEXT);
+    expect(told()).toEqual(["removed b undefined undefined", "saved a new 1"]);
+    await orm.transaction(async (tx) => {
+      const own = tx.repository<typeof items>("nwe_items");
+      const [a, d] = [(await own.get("a"))!, (await own.get("d"))!];
+      a.tag = "saved";
+      await own.save(a).persist();
+      await own.patch("a", { n: inc(1) });
+      a.tag = "saved again";
+      await own.save(a).persist();
+      await own.patch("d", { n: 5 });
+      await own.remove(d).persist();
+      await own.patch("c", { n: 6 });
+      await own.removeWhere(eq("uuid", "c"));
+      await own.create({ uuid: "c", tag: "made again", n: 7 });
+    });
+    expect(told()).toEqual(["removed d undefined undefined", "saved a saved again 2", "saved c made again 7"]);
+  } finally {
+    unsubscribe();
+    orm.dispose();
+  }
+});

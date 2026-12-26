@@ -16,6 +16,10 @@ export interface QueuedWrite {
   instance?: object;
   /** Of several saves as one (`together`): each of them. */
   saves?: QueuedWrite[];
+  /** The instance that the application saved, and what it had changed on it, where the write is made of another (`Repository.welcome`). */
+  guest?: { instance: object; edits: Pick<QueuedWrite, "record" | "dirty"> };
+  /** Of one made in a transaction: takes back what that has noted of it, where it isn't stored and the transaction goes on. */
+  undo?: () => void;
   /** Whether the store holds just that already, by the last change event of the record (`PendingWrites.confirm`). */
   isStored?: boolean;
 }
@@ -23,10 +27,11 @@ export interface QueuedWrite {
 /** An identity map the tracker keeps in step with its writes (one per repository). */
 export interface InstanceHolder {
   readonly model: string;
-  /** Whether it is of a transaction's own repositories, which read what the transaction wrote and end with it. */
-  readonly scoped: boolean;
-  /** Stop serving `uuid` from the identity map, so the next read goes to the store. */
-  forget(uuid: Uuid): void;
+  /**
+   * Stop serving `uuid` from the identity map, so the next read goes to the store: `write`, which was queued of it, isn't stored.
+   * `gaveWay`: for it was to be a new record, and there is one of that uuid.
+   */
+  forget(uuid: Uuid, write?: QueuedWrite, gaveWay?: boolean): void;
   /** `write` is stored: `stored` is the record as the flush says it is now (`null`: removed), if it says. */
   settle(uuid: Uuid, write: QueuedWrite, stored: JsonObject | null | undefined): void;
   /**
@@ -40,12 +45,14 @@ export interface InstanceHolder {
 export type TakenWrites = Map<InstanceHolder, Map<Uuid, QueuedWrite | undefined>>;
 
 /** Whether `write` names `field` among those it writes. */
-export const writes = (write: QueuedWrite, field: string): boolean => !write.dirty || write.dirty.includes(field);
+export const writes = (write: Pick<QueuedWrite, "dirty">, field: string): boolean => !write.dirty || write.dirty.includes(field);
 
 /** A hard removal, to be settled against the relations' `onDelete` before the flush that carries it. */
 export interface Removal {
   model: string;
   uuid: Uuid;
+  /** The repository it was queued with. */
+  holder?: InstanceHolder;
 }
 
 /** What one flush is to carry: the writes of one manager (`tracker`), and with them what others had on the queue (`carried`). */
