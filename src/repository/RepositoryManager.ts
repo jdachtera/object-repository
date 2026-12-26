@@ -568,7 +568,8 @@ export class RepositoryManager {
       // along with the flush of others isn't to be lost for this one.
       if (checks.length && !(alone && isChecking(backend))) await this.compare(checks);
       const queue = () => {
-        const known = (model: string, uuid: Uuid) => laterOf(this.registry.get(model)?.known(uuid), active.repositories.get(model)?.known(uuid));
+        const known = (model: string, uuid: Uuid) =>
+          laterOf(this.registry.get(model)?.known(uuid), active.repositories.get(model)?.known(uuid));
         // For those who hear of its writes (`StoreQueue.told`), they are the manager's: its repositories go on hearing of the records.
         // Each as it is sent (`replay`): by the fields it doesn't write, too, an event is known to be its own.
         for (const model of active.repositories.keys()) {

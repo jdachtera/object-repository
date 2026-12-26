@@ -249,7 +249,7 @@ describe("writing a record", () => {
     }
   });
 
-  on("just as a transaction ends that has written another field, before that was changed the last time: it is served as it is stored", async (backend) => {
+  on("just as a transaction ends that has written another field: it is served as it is stored", async (backend) => {
     const { fresh, stored } = await boot(backend);
     const [{ orm, items }, { items: others }] = [await fresh(), await fresh()];
     const outside = AsyncLocalStorage.snapshot() as <T>(run: () => T) => T;
@@ -640,8 +640,8 @@ describe("an upsert() of a record whose instance is held", () => {
 
 describe("what is changed while the store is asked", () => {
   /**
-   * Has something happen each time the store has found something of `model`, by a query, a join or a search, and hasn't told yet: `happens` with how
-   * many times before. `asked`: the filters it was asked by.
+   * Has something happen each time the store has found something of `model`, by a query, a join or a search, and hasn't told yet:
+   * `happens` with how many times before. `asked`: the filters it was asked by.
    */
   function meanwhile(backend: Backend, model: string, happens: (nth: number) => unknown): ExpressionNode[] {
     const asked: ExpressionNode[] = [];
@@ -679,7 +679,8 @@ describe("what is changed while the store is asked", () => {
   on("leaves a sorted list in its order, asked for at most once more", async (backend) => {
     const { others, items } = await numbered(backend);
     const once = meanwhile(backend, "cao_items", (nth) => nth === 0 && others.patch("r0", { n: 100 }));
-    expect((await items.all().sort("n").list()).map(({ uuid, n }) => [uuid, n])).toEqual([["r1", 1], ["r2", 2], ["r3", 3], ["r4", 4], ["r5", 5], ["r0", 100]]);
+    const moved = (await items.all().sort("n").list()).map(({ uuid, n }) => [uuid, n]);
+    expect(moved).toEqual([["r1", 1], ["r2", 2], ["r3", 3], ["r4", 4], ["r5", 5], ["r0", 100]]);
     expect(once).toHaveLength(2);
 
     const always = meanwhile(backend, "cao_items", (nth) => nth < 2 && others.patch("r3", { n: nth ? 200 : -200 }));
@@ -736,7 +737,8 @@ describe("what is changed while the store is asked", () => {
         const all = from.all().filter(eq("n", 1)).sort("uuid").filter(or(...["x", "y", "z"].map((uuid) => eq("uuid", uuid))));
         return left ? all.join(to.all(), { note: "uuid" }, { left: true }) : all.join(to.all(), { note: "uuid" });
       };
-      const pairs = await (inside ? orm.transaction((tx) => read(mine(tx), tx.repository<typeof people>("cao_people"))) : read(items, people));
+      const within = (tx: TransactionScope) => read(mine(tx), tx.repository<typeof people>("cao_people"));
+      const pairs = await (inside ? orm.transaction(within) : read(items, people));
       expect(asked.length).toBeGreaterThan(0);
       const expected = left ? [["x", "x"], ["y", undefined], ["z", "z"]] : [["x", "x"], ["z", "z"]];
       expect(pairs.map(([item, person]) => [item.uuid, person?.uuid])).toEqual(expected);

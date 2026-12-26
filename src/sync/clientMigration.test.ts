@@ -196,7 +196,11 @@ describe.each(MODES)("edits made offline before a migration [%s]", (mode) => {
       "transformed",
       [{ cents: integer(), note: text() }, { cents: integer(), note: text() }],
       { cents: 5 },
-      { name: "0001_cents", transforms: { cents: (row) => ({ ...row, cents: Number(row.cents) * 100 }) }, up: (m) => m.transform("Item", "cents", ["cents"]) },
+      {
+        name: "0001_cents",
+        transforms: { cents: (row) => ({ ...row, cents: Number(row.cents) * 100 }) },
+        up: (m) => m.transform("Item", "cents", ["cents"])
+      },
       { cents: 500 }
     ]
   ];

@@ -785,7 +785,10 @@ describe("an instance that isn't the manager's own any more", () => {
       await expect(items.persist()).rejects.toThrow(UniqueConstraintError);
       return item;
     },
-    "of a create() that gave way to it": async ({ items }, uuid) => (await items.create({ uuid, n: 0, m: 0 }, { onConflict: "ignore" })).instance
+    "of a create() that gave way to it": async ({ items }, uuid) => {
+      const { instance } = await items.create({ uuid, n: 0, m: 0 }, { onConflict: "ignore" });
+      return instance;
+    }
   };
   /** Boot with a record of its own for each of them. */
   const bootAll = async (backend: Backend) => {

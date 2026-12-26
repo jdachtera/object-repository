@@ -2943,8 +2943,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * What the store has answered is of one moment, and in the places it has given them: a sorted list, a page, which says where the next one
    * begins. A record that is by now to have another place takes none of these by itself, then: once, all of it is asked for again, and
    * after that such a record is served as it was found there. `hits`: of a query that isn't by a plan, and has been asked for again
-   * already (`foundIn`): the fields that a record is found and placed `by`, and where to put each one's instance `into`. `known`: others that
-   * need no asking.
+   * already (`foundIn`): the fields that a record is found and placed `by`, and where to put each one's instance `into`. `known`: others
+   * that need no asking.
    */
   private async upToDate(
     rows: JsonObject[], since: number, plan: QueryPlan,
@@ -2983,8 +2983,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   /**
-   * The store asked, after the event `since`, for the records of these `rows` that `plan` finds, by themselves. `undefined` where it doesn't
-   * take that: a filter may have as many values as a statement can, 100 on D1, without the one that names the records.
+   * The store asked, after the event `since`, for the records of these `rows` that `plan` finds, by themselves. `undefined` where it
+   * doesn't take that: a filter may have as many values as a statement can, 100 on D1, without the one that names the records.
    */
   private async askedAlone(rows: readonly JsonObject[], plan: QueryPlan, since: number): Promise<Map<string, JsonObject> | undefined> {
     const uuids = [...new Set(rows.map((row) => String(row.uuid)))];
@@ -3014,8 +3014,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (QueryCache.events === since) return rows;
     return this.stillThere(rows, (row) => row, since).map((row) => {
       const told = this.toldSince(String(row.uuid), since);
-      if (told) this.unread.add(String(row.uuid));
-      return told && !(hits && this.differs(row, told, hits.by)) ? told : row; // (told apart by that from one that has been read: `materialize`)
+      if (told) this.unread.add(String(row.uuid)); // (told apart by that from one that has been read: `materialize`)
+      return told && !(hits && this.differs(row, told, hits.by)) ? told : row;
     });
   }
 
@@ -3066,7 +3066,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const { backend } = this;
     const effective = await this.effectivePlan({ ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) });
     const searched = this.indexes.find(({ name }) => name === index)?.fields.map(({ path }) => path);
-    const hits = await this.foundIn(() => backend.textSearch(effective, index, query, this.ctx, search), searched && placedBy(effective, true, searched));
+    const by = searched && placedBy(effective, true, searched);
+    const hits = await this.foundIn(() => backend.textSearch(effective, index, query, this.ctx, search), by);
     return hits && hits.map(({ record, hit: { score } }) => ({ record, score }));
   }
 
@@ -3110,8 +3111,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const effective = await this.effectivePlan({ ...plan, where: this.liveWhere(plan.where, read?.includeDeleted), order: [], paging: { start: 0 } });
     const field = this.mirrors.get(property) ?? property;
     const { backend } = this;
+    const asked = { field, vector, metric, limit, exact, ...(options.candidates ? { candidates: options.candidates } : {}) };
     const search = async () =>
-      (isVectorSearching(backend) ? await backend.vectorSearch(effective, { field, vector, metric, limit, exact, ...(options.candidates ? { candidates: options.candidates } : {}) }, this.ctx) : null) ??
+      (isVectorSearching(backend) ? await backend.vectorSearch(effective, asked, this.ctx) : null) ??
       (await nearestRows(backend, this.ctx, this.modelName, effective.where, {
         field,
         // During a rename's window an older build writes only the old field: the copy can't be trusted.
@@ -3164,7 +3166,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const [byMine, byTheirs] = [placedBy(own, true, [keys.local]), placedBy(theirs, true, [keys.remote])];
     const answer = await askedOnceMore(
       () => backend.join(own, theirs, keys, left ? "left" : "inner", this.ctx),
-      (hit, since) => this.isToldOtherwise(hit.left, since, byMine) || (hit.right !== null && other.isToldOtherwise(hit.right, since, byTheirs))
+      (hit, since) => this.isToldOtherwise(hit.left, since, byMine) || (!!hit.right && other.isToldOtherwise(hit.right, since, byTheirs))
     );
     if (!answer) return null;
     const { found, since } = answer;
@@ -4566,7 +4568,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const uuid = instance.uuid as Uuid;
     const has = ({ cache, made }: Repository<P>) => cache.getInstance(uuid) === instance || made.get(uuid) === instance;
     if (has(this)) return false;
-    return !!this.looseHere(instance) || !!this.savedOf(instance) || this.outside().some((outer) => has(outer) || !!outer.savedOf(instance));
+    const isSaved = (repository: Repository<P>) => repository.savedOf(instance) !== undefined;
+    return !!this.looseHere(instance) || isSaved(this) || this.outside().some((outer) => has(outer) || isSaved(outer));
   }
 
   /**
@@ -5518,8 +5521,8 @@ function placedBy({ where, order }: QueryPlan, isCut: boolean, others: readonly 
 }
 
 /**
- * The top-level fields that a write goes by which is made where the filter `where` matches, and computes from the fields `read`. (A path may
- * be the name of a field, too.) `undefined`: that can't be told, and it may be any.
+ * The top-level fields that a write goes by which is made where the filter `where` matches, and computes from the fields `read`. (A path
+ * may be the name of a field, too.) `undefined`: that can't be told, and it may be any.
  */
 function fieldsGoneBy(where: unknown, read: readonly string[]): ReadonlySet<string> | undefined {
   if (hasNode(where, "related") || hasNode(where, "outer") || hasNode(where, "relatedAggregate")) return undefined;
