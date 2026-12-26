@@ -772,10 +772,7 @@ describe("an instance that isn't the manager's own any more", () => {
     "changed and saved in one": ({ orm }, uuid) =>
       orm.transaction(async (tx) => {
         const item = (await mine(tx).get(uuid))!;
-        item.m = 0;
-        mine(tx).save(Object.assign(item, { note: "x" }));
-        item.note = undefined;
-        mine(tx).save(item);
+        for (const m of [1, 0]) mine(tx).save(Object.assign(item, { m }));
         return item;
       }),
     "read in one that was taken back": async ({ orm }, uuid) => {

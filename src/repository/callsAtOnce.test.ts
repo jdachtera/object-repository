@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { useEngines, withD1, withReplicaSet, type Engine } from "../testing/engines.testutil.js";
 import { RepositoryManager, type TransactionScope } from "./RepositoryManager.js";
 import { integer, relationToMany, relationToOne, text, vector } from "../properties/factories.js";
-import { eq } from "../expressions/index.js";
+import { eq, or } from "../expressions/index.js";
 import { inc } from "./patch.js";
 import { HooksBackend } from "../backends/decorators/HooksBackend.js";
 import { PolicyBackend } from "../backends/decorators/PolicyBackend.js";
@@ -15,7 +15,8 @@ import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import { ValidationError } from "../properties/schema.js";
 import { UniqueConstraintError } from "../backends/util/unique.js";
 import { SYSTEM_CONTEXT, type JsonObject } from "../core/types.js";
-import type { Backend } from "../core/Backend.js";
+import type { Backend, JoiningBackend, TextSearchingBackend } from "../core/Backend.js";
+import type { ExpressionNode } from "../core/QueryPlan.js";
 
 const engines = useEngines("cao_");
 withD1(engines);
@@ -616,4 +617,156 @@ describe("an upsert() of a record whose instance is held", () => {
     }
     expect(await stored()).toMatchObject({ n: 1, m: 3 });
   });
+});
+
+describe("what is changed while the store is asked", () => {
+  /**
+   * Has something happen each time the store has found something of `model`, by a query, a join or a search, and hasn't told yet: `happens` with how
+   * many times before. `asked`: the filters it was asked by.
+   */
+  function meanwhile(backend: Backend, model: string, happens: (nth: number) => unknown): ExpressionNode[] {
+    const asked: ExpressionNode[] = [];
+    let isBusy = false; // (what happens asks, too)
+    const then = async <T>(found: Promise<T>, of: string, where: ExpressionNode): Promise<T> => {
+      if (isBusy || of !== model) return found;
+      isBusy = true;
+      const rows = await found;
+      await happens(asked.push(where) - 1);
+      isBusy = false;
+      return rows;
+    };
+    const query = backend.query.bind(backend);
+    backend.query = (plan, ctx) => then(query(plan, ctx), plan.model, plan.where);
+    const other = backend as Backend & Partial<JoiningBackend & TextSearchingBackend>;
+    const [join, search] = [other.join?.bind(backend), other.textSearch?.bind(backend)];
+    if (join) other.join = (left, ...rest) => then(join(left, ...rest), left.model, left.where);
+    if (search) other.textSearch = (plan, ...rest) => then(search(plan, ...rest), plan.model, plan.where);
+    return asked;
+  }
+  const inMemory: Engine[] = [{ name: "reference", open: async () => engines.reference() }];
+  const named = (...names: string[]) => engines.list.filter(({ name }) => names.includes(name));
+  const joining = named("SQLite", "D1", "Postgres", "MySQL");
+  const namesUuids = (where: ExpressionNode): boolean => JSON.stringify(where).includes('"in","property":"uuid"');
+
+  /** Items r0 to r5 with these n, and another manager's repository of them. */
+  async function numbered(backend: Backend) {
+    const { fresh } = await boot(backend);
+    const [{ items: others }, { items, orm }] = [await fresh(), await fresh()];
+    await others.removeWhere(eq("uuid", "a"));
+    for (let n = 0; n < 6; n++) await others.create({ uuid: `r${n}`, n, m: 0 });
+    return { others, items, orm };
+  }
+
+  on("leaves a sorted list in its order, asked for at most once more", async (backend) => {
+    const { others, items } = await numbered(backend);
+    const once = meanwhile(backend, "cao_items", (nth) => nth === 0 && others.patch("r0", { n: 100 }));
+    expect((await items.all().sort("n").list()).map(({ uuid, n }) => [uuid, n])).toEqual([["r1", 1], ["r2", 2], ["r3", 3], ["r4", 4], ["r5", 5], ["r0", 100]]);
+    expect(once).toHaveLength(2);
+
+    const always = meanwhile(backend, "cao_items", (nth) => nth < 2 && others.patch("r3", { n: nth ? 200 : -200 }));
+    const list = (await items.all().filter(eq("m", 0)).sort("n").list()).map(({ n }) => n!);
+    expect(list).toEqual([...list].sort((a, b) => a - b));
+    expect(always).toHaveLength(2);
+    expect((await items.get("r3"))!.n).toBe(200); // (that is read again: it is known to be another by now)
+  }, inMemory);
+
+  on("has a page asked for once more where it moves a record, else that record alone", async (backend) => {
+    const { others, items } = await numbered(backend);
+    const moved = meanwhile(backend, "cao_items", (nth) => others.patch("r5", { n: 50 + nth }));
+    const { items: page } = await items.all().sort("n", true).page({ limit: 2 });
+    expect([page.map(({ uuid }) => uuid), moved.length]).toEqual([["r5", "r4"], 2]);
+
+    const counted = meanwhile(backend, "cao_items", (nth) => nth < 2 && others.patch("r1", { m: nth + 1 }));
+    const next = await items.all().sort("n").page({ limit: 2 });
+    expect(next.items.map(({ uuid, m }) => [uuid, m])).toEqual([["r0", 0], ["r1", 2]]);
+    expect(counted.map(namesUuids)).toEqual([false, true, true]);
+  }, inMemory);
+
+  on("is no matter to a filter of as many values as a statement takes", async (backend) => {
+    const { others, items } = await numbered(backend);
+    meanwhile(backend, "cao_items", (nth) => nth === 0 && others.patch("r0", { m: 7 }));
+    const list = await items.all().filter(or(...Array.from({ length: 100 }, (_, n) => eq("n", n)))).list();
+    expect(list.map(({ uuid, m }) => [uuid, m]).sort()).toEqual([["r0", 7], ["r1", 0], ["r2", 0], ["r3", 0], ["r4", 0], ["r5", 0]]);
+  }, named("D1"));
+
+  on("leaves no pair in a join whose records don't belong together", async (backend) => {
+    const { fresh } = await boot(backend);
+    const [{ items: others }, { items, people }] = [await fresh(), await fresh()];
+    await others.patch("a", { note: "p" });
+    for (const always of [false, true]) {
+      meanwhile(backend, "cao_items", (nth) => (always || nth === 0) && others.patch("a", { note: nth % 2 ? "p" : "q" }));
+      const pairs = await items.all().join(people.all(), { note: "uuid" });
+      expect(pairs.map(([item, person]) => item.note === person.uuid)).toEqual([true]);
+      if (!always) expect(pairs[0]![1].uuid).toBe("q");
+    }
+  }, joining);
+
+  on("nor pairs one with the next one's where a record is removed, in a transaction either", async (backend) => {
+    const { fresh } = await boot(backend);
+    const { items: others, people: theirs } = await fresh();
+    for (const inside of [false, true]) for (const left of [false, true]) {
+      const { orm, items, people } = await fresh();
+      for (const uuid of ["x", "y", "z"]) {
+        await theirs.upsert(eq("uuid", uuid), { set: { name: uuid } });
+        await others.upsert(eq("uuid", uuid), { set: { n: 1, note: uuid } });
+      }
+      // The people are asked for beside the join for what the items reference.
+      await others.patch("x", { owner: (await theirs.get("p"))! });
+      const asked = meanwhile(backend, "cao_people", (nth) => nth === 0 && theirs.removeWhere(eq("uuid", "y")));
+      const read = (from: Items, to: typeof people) => {
+        const all = from.all().filter(eq("n", 1)).sort("uuid").filter(or(...["x", "y", "z"].map((uuid) => eq("uuid", uuid))));
+        return left ? all.join(to.all(), { note: "uuid" }, { left: true }) : all.join(to.all(), { note: "uuid" });
+      };
+      const pairs = await (inside ? orm.transaction((tx) => read(mine(tx), tx.repository<typeof people>("cao_people"))) : read(items, people));
+      expect(asked.length).toBeGreaterThan(0);
+      const expected = left ? [["x", "x"], ["y", undefined], ["z", "z"]] : [["x", "x"], ["z", "z"]];
+      expect(pairs.map(([item, person]) => [item.uuid, person?.uuid])).toEqual(expected);
+    }
+  }, named("SQLite", "D1"));
+
+  on("of all that a join has found has those asked for by their uuids, not the table", async (backend) => {
+    const { fresh } = await boot(backend);
+    const [{ items: others }, { items, people }] = [await fresh(), await fresh()];
+    for (let n = 0; n < 600; n++) others.save(others.createInstance({ uuid: `i${n}`, n: 1, note: "p" }));
+    await others.persist();
+    const asked = meanwhile(backend, "cao_items", (nth) => nth === 0 && others.patchWhere(eq("note", "p"), { m: inc(1) }));
+    const pairs = await items.all().filter(eq("n", 1)).join(people.all(), { note: "uuid" });
+    expect(new Set(pairs.map(([item, person]) => `${item.m} ${person.uuid}`))).toEqual(new Set(["1 p"]));
+    expect([pairs.length, asked.length, asked.slice(1).every(namesUuids)]).toEqual([600, 3, true]);
+  }, named("SQLite", "D1"));
+
+  on("leaves nothing in a search that isn't found any more", async (backend) => {
+    const define = () => new RepositoryManager({ backend }).define({
+      name: "cao_words",
+      properties: { note: text(), n: integer() },
+      indexes: [{ name: "words", fields: ["note"], text: true, portable: true }]
+    });
+    const [others, words] = [define(), define()];
+    for (const uuid of ["kept", "unfiltered", "unworded"]) await others.create({ uuid, note: "a word", n: 1 });
+    meanwhile(backend, "cao_words", async (nth) => {
+      if (nth !== 0) return;
+      await others.patch("unfiltered", { n: 2 });
+      await others.patch("unworded", { note: "nothing" });
+    });
+    const found = await words.all().filter(eq("n", 1)).search("word", { fields: ["note"], index: "words" });
+    expect(found.map(({ record }) => record.uuid)).toEqual(["kept"]);
+  }, [...inMemory, ...named("SQLite", "D1", "IndexedDB")]);
+
+  on("doesn't keep an upsert() waiting that finds its record as it is to be", async (backend) => {
+    const { fresh } = await boot(backend);
+    const [{ orm, items: others }, { items, orm: here }] = [await fresh(), await fresh()];
+    await orm.transaction(async (tx) => {
+      await mine(tx).patch("a", { m: 2 }); // (which locks the row until this is over)
+      const within = (tx: TransactionScope) => mine(tx).upsert(eq("uuid", "a"), { set: { n: 1 } });
+      for (const make of [
+        () => items.upsert(eq("uuid", "a"), { set: {}, setOnInsert: { n: 9 } }),
+        () => items.upsert(eq("n", 1), { set: { n: 1 } }),
+        () => here.transaction(within)
+      ]) {
+        const answered = await Promise.race([make(), new Promise<"waits">((resolve) => setTimeout(resolve, 2_000, "waits"))]);
+        expect(answered === "waits" ? answered : [answered.uuid, answered.n]).toEqual(["a", 1]);
+      }
+    });
+    expect((await others.get("a"))!.m).toBe(2);
+  }, named("Postgres", "MySQL"));
 });

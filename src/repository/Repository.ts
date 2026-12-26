@@ -2331,6 +2331,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * `upsert` where the store computes a record in the write itself (`queueRewrite`): the one that is found takes `set` as it stands by
    * then, if it still matches. So of two that want the same (`and(eq("uuid", id), eq("state", "free"))`) one gets it, and one that has been
    * removed isn't brought back with its old values. Where it doesn't match any more, the next that does is taken, or a new one made.
+   *
+   * One that is found with all of `set` is answered as it was read, and not written: on Postgres and MySQL a write locks the row, in a
+   * transaction until that ends, and those that only make sure of the same records, each in another order, would lock each other out.
    */
   private async upsertAsStored(
     backend: Backend & RewritingBackend, plan: QueryPlan, set: Partial<InferModel<P>>, insertData: Record_
@@ -2360,12 +2363,22 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     for (let attempt = 1; attempt <= CHECKED_ATTEMPTS; attempt++) {
       // (A MySQL transaction goes on being shown a record as it was when that began.)
       const where = passed.length ? and(filter, notInList("uuid", passed)).serialize() : plan.where;
-      const [found] = await this.backend.queryUuids({ ...plan, where }, this.ctx);
-      if (found !== undefined) {
-        const taken = await take(String(found));
-        if (taken) return { uuid: String(found), stored: taken };
-        passed.push(String(found));
-        if (String(found) === given) isGone = taken === undefined;
+      const since = QueryCache.events;
+      const [found] = await this.backend.query({ ...plan, where }, this.ctx);
+      if (found) {
+        const uuid = String(found.uuid);
+        if (this.isUnchanged(found, this.patchRow({ ...found }, ops), dirty)) {
+          const showSet = this.overEdits(uuid, set);
+          const its: QueryPlan = { ...plan, where: and(filter, eq("uuid", uuid)).serialize(), paging: { start: 0 } };
+          const [instance] = await Reading.of((reading) => this.upToDate([found], since, its, { reading }));
+          if (!instance) continue; // (it doesn't match any more)
+          showSet();
+          return { uuid, record: instance as Record_, stored: found };
+        }
+        const taken = await take(uuid);
+        if (taken) return { uuid, stored: taken };
+        passed.push(uuid);
+        if (uuid === given) isGone = taken === undefined;
         continue;
       }
       if (!isGone) await this.refuseTaken(given, plan, (stored) => this.backend.query(stored, this.ctx));
@@ -2926,43 +2939,82 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * has told of a change isn't from before that. A few times: more often, the record is written without a pause, and is served as it was
    * read last, for the next that asks for it to read it again (`materialize`).
    *
-   * A page is asked for whole: how many there are of it, and which is the last, say where the next one begins. `isAll`: the caller
-   * goes by each of them, also by one that isn't there any more. `known`: others that need no asking.
+   * What the store has answered is of one moment, and in the places it has given them: a sorted list, a page, which says where the next one
+   * begins. A record that is by now to have another place takes none of these by itself, then: once, all of it is asked for again, and
+   * after that such a record is served as it was found there. `hits`: of a query that isn't by a plan, and has been asked for again
+   * already (`foundIn`): the fields that a record is found and placed `by`, and where to put each one's instance `into`. `known`: others that
+   * need no asking.
    */
   private async upToDate(
     rows: JsonObject[], since: number, plan: QueryPlan,
-    { reading, from, known = [], isAll = false }: { reading: Reading; from?: Repository<P>; known?: JsonObject[]; isAll?: boolean }
+    { reading, from, known = [], hits }: { reading: Reading; from?: Repository<P>; known?: JsonObject[]; hits?: Hits<InferModel<P>> }
   ): Promise<InferModel<P>[]> {
     const { unit } = this.active ?? {};
     const isPage = plan.paging.start > 0 || plan.paging.end !== undefined;
     let last = since;
+    let isWhole = hits !== undefined;
     for (let attempt = 1; !unit && attempt < QUERIED_ATTEMPTS && QueryCache.events !== last; attempt++) {
-      const behind = new Set(rows.filter((row) => this.isBehind(row, last)).map((row) => String(row.uuid)));
-      if (!behind.size) break;
+      const behind = rows.filter((row) => this.isBehind(row, last));
+      if (!behind.length) break;
+      const by = hits ? hits.by : placedBy(plan, isPage);
+      /** Whether a record that is so by `now`, or isn't there, is to have another place than `row`. (A list may as well leave one out.) */
+      const isMoved = (row: JsonObject, now: JsonObject | undefined) => (now ? this.differs(row, now, by) : isPage);
+      const still = behind.filter((row) => !isMoved(row, this.toldSince(String(row.uuid), last)));
       last = QueryCache.events;
-      const isWhole = isPage || behind.size > RELOAD_CHUNK;
-      const those: ExpressionNode = { type: "in", property: "uuid", values: [...behind] };
-      const where: ExpressionNode = plan.where.type === "all" ? those : { type: "and", expressions: [plan.where, those] };
-      const found = await this.backend.query(isWhole ? plan : { ...plan, where, order: [] }, this.ctx);
-      for (const row of found) QueryCache.askedFor(row, last);
-      const again = new Map(found.map((row) => [String(row.uuid), row]));
-      const asItIs = (row: JsonObject) => (behind.has(String(row.uuid)) ? (again.get(String(row.uuid)) ?? (isAll ? row : undefined)) : row);
-      rows = isPage ? found : rows.map(asItIs).filter((row) => row !== undefined);
+      if (isWhole || (still.length === behind.length && behind.length <= RELOAD_CHUNK)) {
+        const again = await this.askedAlone(still, plan, last);
+        const asked = new Set(again && still);
+        if (isWhole || (again && !still.some((row) => isMoved(row, again.get(String(row.uuid)))))) {
+          rows = rows.flatMap((row) => {
+            const now = asked.has(row) ? again!.get(String(row.uuid)) : row;
+            return now && !isMoved(row, now) ? [now] : now || isPage ? [row] : [];
+          });
+          continue;
+        }
+        last = QueryCache.events;
+      }
+      isWhole = true;
+      rows = await this.backend.query(plan, this.ctx);
+      for (const row of rows) QueryCache.askedFor(row, last);
     }
     // (In this turn: in the next one, something may be told of again.)
-    return this.instancesOf([...(unit ? this.toldLast(rows, since) : rows), ...known], from, reading, since);
+    return this.instancesOf([...(unit ? this.toldLast(rows, since, hits) : rows), ...known], from, reading, since, hits?.into);
+  }
+
+  /**
+   * The store asked, after the event `since`, for the records of these `rows` that `plan` finds, by themselves. `undefined` where it doesn't
+   * take that: a filter may have as many values as a statement can, 100 on D1, without the one that names the records.
+   */
+  private async askedAlone(rows: readonly JsonObject[], plan: QueryPlan, since: number): Promise<Map<string, JsonObject> | undefined> {
+    const uuids = [...new Set(rows.map((row) => String(row.uuid)))];
+    const found = new Map<string, JsonObject>();
+    for (let at = 0; at < uuids.length; at += RELOAD_CHUNK) {
+      const those: ExpressionNode = { type: "in", property: "uuid", values: uuids.slice(at, at + RELOAD_CHUNK) };
+      const isAll = plan.where.type === "all";
+      const where: ExpressionNode = isAll ? those : { type: "and", expressions: [plan.where, those] };
+      try {
+        for (const row of await this.backend.query({ ...plan, where, order: [], paging: { start: 0 } }, this.ctx)) {
+          QueryCache.askedFor(row, since);
+          found.set(String(row.uuid), row);
+        }
+      } catch (error) {
+        if (isAll) throw error;
+        return undefined;
+      }
+    }
+    return found;
   }
 
   /**
    * For a write-batching transaction, which has asked the store again already (`queried`): `rows` without those that are removed since, and
-   * each as it was told of last.
+   * each as it was told of last. (But for one of `hits` that it wouldn't be then.)
    */
-  private toldLast(rows: JsonObject[], since: number): JsonObject[] {
+  private toldLast(rows: JsonObject[], since: number, hits?: Hits<InferModel<P>>): JsonObject[] {
     if (QueryCache.events === since) return rows;
     return this.stillThere(rows, (row) => row, since).map((row) => {
       const told = this.toldSince(String(row.uuid), since);
       if (told) this.unread.add(String(row.uuid));
-      return told ?? row; // (told apart by that from one that has been read: `materialize`)
+      return told && !(hits && this.differs(row, told, hits.by)) ? told : row; // (told apart by that from one that has been read: `materialize`)
     });
   }
 
@@ -2977,6 +3029,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const uuid = String(row.uuid);
     const told = this.toldSince(uuid, since);
     return told ? !this.isSame(told, row) : this.cache.wasRemovedSince(uuid, since);
+  }
+
+  /** Whether two stored records differ in one of these fields (`undefined`: in any). */
+  private differs(a: JsonObject, b: JsonObject, by: ReadonlySet<string> | undefined): boolean {
+    return by ? [...by].some((name) => !this.sameValueStored(name, a[name], b[name])) : !this.isSame(a, b);
   }
 
   /** Whether two stored records hold the same in every field of the model. */
@@ -3005,13 +3062,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const there = this.there("reading");
     if (there) return this.handOutAll(there, await there.runTextSearch(plan, index, query, options, search));
     if (!isTextSearching(this.backend) || (search?.match === "any" && !this.backend.textMatchesAny)) return null;
-    plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) };
-    const since = QueryCache.events;
-    const found = await this.backend.textSearch(await this.effectivePlan(plan), index, query, this.ctx, search);
-    if (!found) return null;
-    const hits = this.stillThere(found, (hit) => hit.row, since);
-    const records = await this.hydrate(hits.map((hit) => hit.row), since);
-    return records.map((record, i) => ({ record, score: hits[i]!.score }));
+    const { backend } = this;
+    const effective = await this.effectivePlan({ ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) });
+    const searched = this.indexes.find(({ name }) => name === index)?.fields.map(({ path }) => path);
+    const hits = await this.foundIn(() => backend.textSearch(effective, index, query, this.ctx, search), searched && placedBy(effective, true, searched));
+    return hits && hits.map(({ record, hit: { score } }) => ({ record, score }));
   }
 
   /** The portable search of a `portable` text index, among the records of `plan` (`wordSearchRows`). */
@@ -3021,10 +3076,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     this.guardOrder(plan.order);
     const [where, order] = [this.liveWhere(plan.where, options?.includeDeleted), await this.resolveOrder(plan.order)];
     const effective = await this.effectivePlan({ ...plan, where, order });
-    const since = QueryCache.events;
-    const hits = this.stillThere(await wordSearchRows(this.backend, this.ctx, effective, search), (hit) => hit.row, since);
-    const records = await this.hydrate(hits.map((hit) => hit.row), since);
-    const found = records.map((record, i) => ({ record, score: hits[i]!.score }));
+    const searched = Array.isArray(search.fields) ? (search.fields as readonly string[]) : Object.keys(search.fields);
+    const hits = await this.foundIn(() => wordSearchRows(this.backend, this.ctx, effective, search), placedBy(effective, true, searched));
+    const found = (hits ?? []).map(({ record, hit: { score } }) => ({ record, score }));
     // As `runQuery` has it: one removed here and not persisted yet is still live in the store.
     if (!(this.readThrough || this.active) || !this.softDelete || options?.includeDeleted) return found;
     return found.filter(({ record }) => (record as Record_)[this.softDelete!.field] == null);
@@ -3054,11 +3108,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (this.mirrors.size > 0) await this.windows?.ready;
     const effective = await this.effectivePlan({ ...plan, where: this.liveWhere(plan.where, read?.includeDeleted), order: [], paging: { start: 0 } });
     const field = this.mirrors.get(property) ?? property;
-    const since = QueryCache.events;
-    const native = isVectorSearching(this.backend) ? await this.backend.vectorSearch(effective, { field, vector, metric, limit, exact, ...(options.candidates ? { candidates: options.candidates } : {}) }, this.ctx) : null;
-    const hits = this.stillThere(
-      native ??
-      (await nearestRows(this.backend, this.ctx, this.modelName, effective.where, {
+    const { backend } = this;
+    const search = async () =>
+      (isVectorSearching(backend) ? await backend.vectorSearch(effective, { field, vector, metric, limit, exact, ...(options.candidates ? { candidates: options.candidates } : {}) }, this.ctx) : null) ??
+      (await nearestRows(backend, this.ctx, this.modelName, effective.where, {
         field,
         // During a rename's window an older build writes only the old field: the copy can't be trusted.
         compact: exact || !index?.vector?.portable || field !== property ? null : compactName(property),
@@ -3067,12 +3120,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         limit,
         candidates: options.candidates ?? Math.max(200, limit * 20),
         maxScan: options.maxScan
-      })),
-      (hit) => hit.row,
-      since
-    );
-    const records = await this.hydrate(hits.map((hit) => hit.row), since);
-    return records.map((record, i) => ({ record, score: hits[i]!.score }));
+      }));
+    const hits = await this.foundIn(search, placedBy(effective, true, [field]));
+    return (hits ?? []).map(({ record, hit: { score } }) => ({ record, score }));
   }
 
   /**
@@ -3108,30 +3158,26 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       where: other.liveWhere(otherPlan.where, otherOptions?.includeDeleted),
       order: await other.resolveOrder(otherPlan.order)
     });
-    const since = QueryCache.events;
-    const found = await this.backend.join(
-      own,
-      theirs,
-      { local: this.mirrors.get(on.local) ?? on.local, remote: other.mirrors.get(on.remote) ?? on.remote },
-      left ? "left" : "inner",
-      this.ctx
+    const { backend } = this;
+    const keys = { local: this.mirrors.get(on.local) ?? on.local, remote: other.mirrors.get(on.remote) ?? on.remote };
+    const [byMine, byTheirs] = [placedBy(own, true, [keys.local]), placedBy(theirs, true, [keys.remote])];
+    const answer = await askedOnceMore(
+      () => backend.join(own, theirs, keys, left ? "left" : "inner", this.ctx),
+      (hit, since) => this.isToldOtherwise(hit.left, since, byMine) || (hit.right !== null && other.isToldOtherwise(hit.right, since, byTheirs))
     );
-    if (!found) return null;
-    const mine = this.stillThere(found, (hit) => hit.left, since);
-    const pairs = new Set(other.stillThere(mine.filter((hit) => hit.right), (hit) => hit.right!, since));
-    const paired = new Set([...pairs].map((hit) => hit.left.uuid));
-    // (With `left`, one whose others have all been removed is there once, by itself.)
-    const hits = mine.flatMap((hit) => {
-      if (pairs.has(hit)) return [hit];
-      if (!left || paired.has(hit.left.uuid)) return [];
-      paired.add(hit.left.uuid);
-      return [{ ...hit, right: null }];
+    if (!answer) return null;
+    const { found, since } = answer;
+    const mine = await this.hydrate(found.map((hit) => hit.left), since, byMine);
+    const others = await other.hydrate(found.flatMap((hit) => (hit.right ? [hit.right] : [])), since, byTheirs);
+    const rightOf = (hit: (typeof found)[number]): unknown => hit.right && others.get(String(hit.right.uuid));
+    const paired = new Set(found.filter(rightOf).map((hit) => hit.left.uuid));
+    return found.flatMap((hit): Array<[InferModel<P>, unknown]> => {
+      const [record, right] = [mine.get(String(hit.left.uuid)), rightOf(hit)];
+      if (record && right) return [[record, right]];
+      if (!record || !left || paired.has(hit.left.uuid)) return [];
+      paired.add(hit.left.uuid); // (with `left`, one whose others have all been removed is there once, by itself)
+      return [[record, null]];
     });
-    const lefts = await this.hydrate(hits.map((hit) => hit.left), since);
-    const matched = hits.flatMap((hit) => (hit.right ? [hit.right] : []));
-    const rights = await other.hydrate(matched, since);
-    let at = 0;
-    return hits.map((hit, i) => [lefts[i]!, hit.right ? rights[at++]! : null]);
   }
 
   /**
@@ -3151,16 +3197,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) };
     const start = await this.effectivePlan(plan);
     const where = (await this.effectivePlan({ ...plan, where: this.liveWhere(step.where, options?.includeDeleted) })).where;
-    const since = QueryCache.events;
-    const found = await this.backend.recurse(
-      start,
-      { local: this.mirrors.get(step.local) ?? step.local, remote: this.mirrors.get(step.remote) ?? step.remote, where, maxDepth: step.maxDepth },
-      this.ctx
-    );
-    if (!found) return null;
-    const hits = this.stillThere(found, (hit) => hit.row, since);
-    const records = await this.hydrate(hits.map((hit) => hit.row), since);
-    return records.map((record, i) => ({ record, depth: hits[i]!.depth }));
+    const { backend } = this;
+    const keys = { local: this.mirrors.get(step.local) ?? step.local, remote: this.mirrors.get(step.remote) ?? step.remote };
+    const by = placedBy({ ...start, where: { type: "and", expressions: [start.where, where] } }, true, [keys.local, keys.remote]);
+    const hits = await this.foundIn(() => backend.recurse(start, { ...keys, where, maxDepth: step.maxDepth }, this.ctx), by);
+    return hits && hits.map(({ record, hit: { depth } }) => ({ record, depth }));
   }
 
   /**
@@ -3174,17 +3215,45 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return found.filter((hit) => !isGone(String(rowOf(hit).uuid)));
   }
 
-  /** Stored rows as tracked instances, their relations loaded: those that are `stillThere`, each as it is by now. */
-  private async hydrate(rows: JsonObject[], since: number): Promise<InferModel<P>[]> {
-    const all: QueryPlan = { model: this.modelName, where: { type: "all" }, order: [], paging: { start: 0 } };
-    return Reading.of((reading) => this.upToDate(this.asWritten(rows, since), since, all, { reading, isAll: true }));
+  /** Whether it was told after the event `since` that the record is another than `row` in one of these fields (`undefined`: in any). */
+  private isToldOtherwise(row: JsonObject, since: number, by: ReadonlySet<string> | undefined): boolean {
+    const told = this.toldSince(String(row.uuid), since);
+    return told !== undefined && this.differs(row, told, by);
   }
 
-  /** (`reading`: the read that they are part of, if they aren't one by themselves. `since`: the event after which it asked for them.) */
+  /** What `ask` has the store find, each hit with its record's instance. `by`: the fields that a record is found and placed by. */
+  private async foundIn<Hit extends { row: JsonObject }>(
+    ask: () => Promise<readonly Hit[] | null>, by: ReadonlySet<string> | undefined
+  ): Promise<Array<{ record: InferModel<P>; hit: Hit }> | null> {
+    const answer = await askedOnceMore(ask, (hit, since) => this.isToldOtherwise(hit.row, since, by));
+    if (!answer) return null;
+    const records = await this.hydrate(answer.found.map((hit) => hit.row), answer.since, by);
+    return answer.found.flatMap((hit) => {
+      const record = records.get(String(hit.row.uuid));
+      return record ? [{ record, hit }] : [];
+    });
+  }
+
+  /**
+   * Stored rows as tracked instances, their relations loaded, by uuid: those that are `stillThere`, each as it is by now, or as it was
+   * found where it wouldn't be `by` these fields.
+   */
+  private async hydrate(rows: JsonObject[], since: number, by: ReadonlySet<string> | undefined): Promise<Map<string, InferModel<P>>> {
+    const all: QueryPlan = { model: this.modelName, where: { type: "all" }, order: [], paging: { start: 0 } };
+    const into = new Map<string, InferModel<P>>();
+    const there = this.asWritten(this.stillThere(rows, (row) => row, since), since);
+    await Reading.of((reading) => this.upToDate(there, since, all, { reading, hits: { by, into } }));
+    return into;
+  }
+
+  /**
+   * (`reading`: the read that they are part of, if they aren't one by themselves. `since`: the event after which it asked for them. `into`:
+   * where to put each of them by its uuid, too.)
+   */
   private async instancesOf(
-    rows: JsonObject[], from?: Repository<P>, reading?: Reading, since: number = QueryCache.events
+    rows: JsonObject[], from?: Repository<P>, reading?: Reading, since: number = QueryCache.events, into?: Map<string, InferModel<P>>
   ): Promise<InferModel<P>[]> {
-    if (!reading) return Reading.of((own) => this.instancesOf(rows, from, own, since));
+    if (!reading) return Reading.of((own) => this.instancesOf(rows, from, own, since, into));
     // Two phases so every result is in the identity map before any relation loading begins —
     // that is what makes the eager cross-repository loading below cycle-safe.
     rows = this.withOwn(rows);
@@ -3203,6 +3272,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const isRestored = instance[marker!] != null && this.cache.getInstance(String(uuid)) !== instance && known && known[marker!] == null;
       if (isRestored) instances[i] = (await this.instancesOf([known], from, reading))[0] as Record_;
     }
+    for (const [i, { uuid }] of into ? rows.entries() : []) into!.set(String(uuid), instances[i] as InferModel<P>);
     return instances as InferModel<P>[];
   }
 
@@ -5408,11 +5478,42 @@ function resultMatcher(where: ExpressionNode): Expression | null {
   }
 }
 
+/** Of a query that isn't by a plan (a search, a join): see `Repository.upToDate`. */
+interface Hits<T> {
+  readonly by: ReadonlySet<string> | undefined;
+  readonly into: Map<string, T>;
+}
+
 /**
- * The top-level fields that a write goes by which is made where `where` matches, and computes from the fields `read`. (A path may
+ * What `ask` has the store find, and the event after which it was asked: once more where one of the hits is told of meanwhile as it
+ * wouldn't be found, or would be in another place (`isMoved`).
+ */
+async function askedOnceMore<Hit>(
+  ask: () => Promise<readonly Hit[] | null>, isMoved: (hit: Hit, since: number) => boolean
+): Promise<{ found: readonly Hit[]; since: number } | null> {
+  let since = QueryCache.events;
+  let found = await ask();
+  if (found && QueryCache.events !== since && found.some((hit) => isMoved(hit, since))) {
+    since = QueryCache.events;
+    found = await ask();
+  }
+  return found && { found, since };
+}
+
+/**
+ * The top-level fields that give a record its place in what `plan` finds: those of its order and, `isCut`, of its filter, where one that
+ * comes or goes moves the others in or out. And these `others`. (`undefined`: see `fieldsGoneBy`.)
+ */
+function placedBy({ where, order }: QueryPlan, isCut: boolean, others: readonly string[] = []): ReadonlySet<string> | undefined {
+  const computed = order.flatMap(({ expr }) => (expr ? [expr] : []));
+  return fieldsGoneBy([isCut ? where : null, computed], [...order.flatMap(({ property, expr }) => (expr ? [] : [property])), ...others]);
+}
+
+/**
+ * The top-level fields that a write goes by which is made where the filter `where` matches, and computes from the fields `read`. (A path may
  * be the name of a field, too.) `undefined`: that can't be told, and it may be any.
  */
-function fieldsGoneBy(where: ExpressionNode, read: readonly string[]): ReadonlySet<string> | undefined {
+function fieldsGoneBy(where: unknown, read: readonly string[]): ReadonlySet<string> | undefined {
   if (hasNode(where, "related") || hasNode(where, "outer") || hasNode(where, "relatedAggregate")) return undefined;
   return new Set([...namedPaths(where), ...read].flatMap((path) => [path, path.split(".")[0]!]));
 }
