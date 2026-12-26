@@ -17,6 +17,7 @@ import type {
   PatchingBackend,
   RawQueryable,
   SchemaAwareBackend,
+  SerialPatchingBackend,
   TextSearchingBackend,
   VectorSearchingBackend,
   WindowingBackend,
@@ -216,7 +217,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         return rows && rows.map((row) => this.strip(row, hidden));
       };
     }
-    passOn(this, inner, ["textScoresSpanTable", "textMatchesAny", "migrationApplied"]);
+    passOn(this, inner, ["textScoresSpanTable", "textMatchesAny", "migrationApplied", "patchInTurn"]);
     // Judged as any save: where it settles a conflict, the record is written over the server's.
     if (inner.resave) {
       this.resave = (model, record, ctx) => {
@@ -262,6 +263,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   readonly migrationApplied?: MigrationObservingBackend["migrationApplied"];
   readonly resave?: NonNullable<Backend["resave"]>;
   readonly queueCheck?: CheckingBackend["queueCheck"];
+  readonly patchInTurn?: SerialPatchingBackend["patchInTurn"];
   readonly vectorSearch?: VectorSearchingBackend["vectorSearch"];
 
   /** Set when the wrapped store patches in place (`policedPatch`). */

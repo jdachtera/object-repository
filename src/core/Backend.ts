@@ -723,6 +723,27 @@ export interface CheckingBackend {
   queueCheck(model: string, uuid: Uuid, check: (stored: JsonObject | undefined) => void, ctx: Context): void;
 }
 
+/**
+ * Optional capability: have patches made one after the other. It is for a backend that takes a patch only as a read and a save,
+ * for what it makes of a save goes by more than the record (`SyncBackend` stamps each and queues it for the server, a hook
+ * above it is run), and that others write to beside the repository, as a pull does. A repository reads the records, computes
+ * them and saves them in one such step, held to what it has read where the backend can do that (`CheckingBackend`), and does so
+ * again where one of them was changed in between.
+ */
+export interface SerialPatchingBackend {
+  /**
+   * Run `step` once every step given before it has ended, whichever way, and resolve to what it does. A layer passes this on as
+   * it is, so that the patches made above it and those made beside it take turns. (It holds back patches alone: a save, a
+   * removal and a pull go on meanwhile, and `step` may persist.)
+   */
+  patchInTurn<T>(step: () => Promise<T>): Promise<T>;
+}
+
+/** Narrow a backend to the interface for patches made in turn. */
+export function isSerialPatching(backend: object): backend is SerialPatchingBackend {
+  return typeof (backend as Partial<SerialPatchingBackend>).patchInTurn === "function";
+}
+
 /** Narrow a backend to the checking interface. */
 export function isChecking(backend: object): backend is CheckingBackend {
   return typeof (backend as Partial<CheckingBackend>).queueCheck === "function";

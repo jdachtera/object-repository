@@ -1,9 +1,11 @@
 import type { Backend, ChangeListener, InsertMode, PendingQueue, PersistResult } from "../core/Backend.ts";
 import {
-  isAggregating, isCounting, isMultiPatching, isPatching, isJoining, isRecursing, isRelatedPushdown, isRewriting, isTextSearching,
-  isTransactional, isUpserting, isVectorSearching, isWindowing
+  isAggregating, isChecking, isCounting, isMultiPatching, isPatching, isJoining, isRecursing, isRelatedPushdown, isRewriting,
+  isSerialPatching, isTextSearching, isTransactional, isUpserting, isVectorSearching, isWindowing
 } from "../core/Backend.ts";
-import type { IndexSpec, MultiPatchingBackend, PatchOp, RewritingBackend, Rewritten, TextSearchOptions } from "../core/Backend.ts";
+import type {
+  IndexSpec, MultiPatchingBackend, PatchOp, RewritingBackend, Rewritten, SerialPatchingBackend, TextSearchOptions
+} from "../core/Backend.ts";
 import { applyDerived, compactName, derivedFields, derivedTouched, deriveOps, withDerivedDirty, type DerivedField } from "./derived.ts";
 import { nearestRows, type NearestOptions } from "./nearest.ts";
 import { wordSearchRows, type WordSearch } from "./wordSearch.ts";
@@ -51,7 +53,7 @@ import { PendingWrites } from "./pendingWrites.ts";
 import { Reading, setUnloaded, unloadedOf } from "./reading.ts";
 import { changesWhileHeld } from "./changesWhileHeld.ts";
 import { refuseBeside, refuseLeft, runningInside, txContext, type ActiveTransaction, type SavedEdits } from "./txContext.ts";
-import type { HeldRecord, UnitOfWork } from "./unitOfWork.ts";
+import { stands, type HeldRecord, type UnitOfWork } from "./unitOfWork.ts";
 
 /** The repositories with live queries on them that the change feed doesn't hold (`changesWhileHeld`), and perhaps nobody else. */
 const LISTENING = new Set<object>();
@@ -1434,8 +1436,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * concurrent callers can't both pass it (spend caps, revoke).
    *
    * All of that holds on every built-in store. A server (after the `handshake`) and a `PolicyBackend` write what is
-   * computed here only while the record still holds what was read, else it is tried again. A backend without
-   * `patchMany` (`SyncBackend`, `HooksBackend`, a remote one before its `handshake`, a custom one), and these for a patch
+   * computed here only while the record still holds what was read, else it is tried again. So does a `SyncBackend`, by itself or
+   * under hooks and rules, which makes its patches one after the other. Any other backend without `patchMany`
+   * (`HooksBackend`, a remote one before its `handshake`, a custom one), and a server or a policy for a patch
    * of a field the model doesn't declare, take it as read-then-write: correct, but what another writer changes in
    * between can be written over.
    */
@@ -1523,9 +1526,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       result = (await this.patchInTransaction(this.active.unit, node, ops, { everything: true }))[0] ?? null;
     } else {
       const seen = this.baselinesOf([uuid]);
-      result = isRewriting(this.backend)
-        ? ((await this.rewriteRows(this.backend, node, ops, (queue) => this.flushOwn(queue, { ahead: false }), { only: uuid }))[0] ?? null)
-        : await patchReturning(this.backend, this.ctx, this.modelName, node, (row) => this.patchRow(row, ops));
+      const { backend } = this;
+      if (isRewriting(backend)) {
+        const flush = (queue: () => void) => this.flushOwn(queue, { ahead: false });
+        result = (await this.rewriteRows(backend, node, ops, flush, { only: uuid }))[0] ?? null;
+      } else if (isSerialPatching(backend)) result = (await this.patchSerially(backend, node, ops))[0] ?? null;
+      else result = await patchReturning(backend, this.ctx, this.modelName, node, (row) => this.patchRow(row, ops));
       this.cache.invalidateResults();
       await this.catchUp(seen);
     }
@@ -1621,8 +1627,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * Every store of the library computes them on the record as it stands in the write itself (`rewriteRows`): concurrent
    * writers' `inc`s all count, a guard lets only as many through as it admits, and the records are written
    * together. What can only patch in place (a server, a policy, a backend from before 3.0.0) takes them a few at
-   * a time, each only while it still is as it was read (`patchAsRead`). Any other (and these, for a key the model
-   * doesn't declare, which only a whole-record write stores as the reference does) has them written back whole.
+   * a time, each only while it still is as it was read (`patchAsRead`). Over a `SyncBackend` they are saved, one patch after the
+   * other and as they were read too (`patchSerially`). Any other (and a server or a policy, for a key the model doesn't declare,
+   * which only a whole-record write stores as the reference does) has them written back whole.
    */
   private async patchChecked(
     where: ExpressionNode,
@@ -1658,6 +1665,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         throw error;
       });
     }
+    if (isSerialPatching(backend)) return (await this.patchSerially(backend, where, ops, seen)).length;
     await this.queuedFirst(); // the flush has it go ahead: read before that, the records would be told of as they were
     const rows = await this.rowsToPatch(backend, where);
     this.noteBaselines(rows.map((row) => String(row.uuid)), seen);
@@ -1668,6 +1676,52 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       });
     }
     return rows.length;
+  }
+
+  /**
+   * Patch the records matching `where` on a backend that has patches made one after the other (`SerialPatchingBackend`): read,
+   * computed here, and saved, all of them or none, with the fields that `ops` write. No other patch comes in between. Something
+   * else may (a pull, a save, another process), so the backend looks at each record once more as it writes. Where one isn't as it
+   * was read, in any of its fields (a hook computes from those it likes), all are read again. Resolves them before and after.
+   *
+   * One that `ops` leave as it is is treated as by a save that changes nothing (`Backend.resave`).
+   */
+  private async patchSerially(
+    backend: Backend & SerialPatchingBackend,
+    where: ExpressionNode,
+    ops: Record<string, PatchOp>,
+    seen?: Map<Uuid, JsonObject | undefined>
+  ): Promise<Array<{ before: JsonObject; after: JsonObject }>> {
+    await this.queuedFirst();
+    const written = this.patchedFields(ops);
+    const same = (field: string, a: JsonValue | undefined, b: JsonValue | undefined) => this.sameValueStored(field, a, b);
+    return backend.patchInTurn(async () => {
+      for (let attempt = 1; ; attempt++) {
+        const rows = await this.rowsToPatch(backend, where);
+        this.noteBaselines(rows.map((row) => String(row.uuid)), seen);
+        const patched = rows.map((before) => ({ before, after: this.patchRow(copyStored(before), ops) }));
+        if (patched.length === 0) return patched;
+        const moved = new PatchContentionError(this.modelName, attempt);
+        const queue = () => {
+          for (const { before, after } of patched) {
+            const as = { stored: before, fields: NOTHING, allBut: NOTHING, same };
+            const check = (now: JsonObject | undefined) => {
+              if (!stands(as, now)) throw moved;
+            };
+            if (isChecking(backend)) backend.queueCheck(this.modelName, String(before.uuid), check, this.ctx);
+            if (this.isUnchanged(before, after, written)) backend.resave?.(this.modelName, after, this.ctx);
+            else backend.save(this.modelName, after, this.ctx, dirtyHint(written));
+          }
+        };
+        try {
+          await this.flushOwn(queue);
+          return patched;
+        } catch (error) {
+          if (error !== moved || attempt === CHECKED_ATTEMPTS) throw error;
+          await backOff(attempt);
+        }
+      }
+    });
   }
 
   /** What `ops` make of a stored record, in place: computed (`applyOps`) and held to its fields' schemas (`checkComputed`). */

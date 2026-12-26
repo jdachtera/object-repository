@@ -197,8 +197,8 @@ Mongo, locked rows on Postgres and MySQL, one transaction on IndexedDB and in me
 compute itself is computed here, on the record as it stands in the write. A client of a server, or one behind a
 `PolicyBackend`, writes it only while the record is still as it was read, else tries again; there, and on D1, a
 `patchWhere` that fails part-way leaves the records before patched, and the error says how many (`patched`).
-Through a backend without `patchMany`, such as a `SyncBackend` or a `HooksBackend`, a patch is a read
-and a save.
+Over a `SyncBackend`, patches are made one after the other, and again where a pull came in between. Through any other
+backend without `patchMany`, such as a `HooksBackend`, a patch is a read and a save, and two at once can interleave.
 
 ### Typed `where`
 

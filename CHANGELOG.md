@@ -138,6 +138,7 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 - `SyncBackend` takes checks (`queueCheck`) where its local store does, so a transaction or a `PolicyBackend` over it can't be
   passed by between its read and its write. (By a second tab that syncs at that moment it can:
   [docs/sync.md](docs/sync.md#guarantees--limits).)
+- `patch(…, { returning: true })` over a `SyncBackend`, which refused it.
 - `RepositoryManager.dispose()`: for a manager made for one request or job outside a client's command, so that the backend
   forgets it.
 - `reconcile()` rejects with the code `NOT_STORED`, once a session, where the device's store can't take a record of the
@@ -178,7 +179,8 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 - For backends, decorators and sync targets of one's own, all optional: `Backend.resave()`, a condition on
   `Backend.remove()` (`where`, `unmet`, `RemovalConditionError`), `queueRewrite` (`RewritingBackend`: a
   queued write computed from the record as it stands when it is written), `queueCheck` (`CheckingBackend`: a look at
-  a stored record before the flush writes, which can take it back), `registeredAs`, `textMatchesAny`
+  a stored record before the flush writes, which can take it back), `patchInTurn` (`SerialPatchingBackend`: patches made
+  one after the other, over a `SyncBackend`), `registeredAs`, `textMatchesAny`
   (`TextSearchingBackend`: `textSearch` heeds `match`), `SyncTarget.standing()` and `SyncPullOptions.merged`.
 - `migrate(migrations, { settleContracts: ["0001_drop_nick"] })` gives up a contract an earlier run left
   owed: it is recorded as done and never run. `plan()` warns when a release would drop a field or model the
@@ -726,6 +728,10 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 - Sync without `fieldLevel`, in based mode as well: a save, a `patch()` or a transaction stored the whole record as its caller knew it.
   What a pull, another transaction or another tab had changed in other fields just before was undone, on every device. The
   fields that were changed are written into the record as it is stored by then.
+- Over a `SyncBackend`, patches made at about the same moment went by the same record: of 40 `inc(1)` one or two counted, and a
+  guard let too many through. One beside a pull undid what that had brought of the field. They are made one after the other
+  now, on the record as it is stored by then, through hooks and an access policy too. A patch that changes nothing is no longer
+  pushed, and runs no hook there.
 - Sync: a save made while the server answered a push or a pull, which then came to nothing (it changed nothing, didn't fit a unique
   index, was discarded, or the application ended first), kept a refused edit on the device for good, or a record the
   server no longer had. In based mode, an edit refused for its stamp alone (`VERSION_AHEAD`) never reached the server then.

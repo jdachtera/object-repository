@@ -15,6 +15,7 @@ import type {
   RecursingBackend,
   RelatedPushdownBackend,
   SchemaAwareBackend,
+  SerialPatchingBackend,
   TextSearchingBackend,
   UnmetRemoval,
   Unsubscribe, PendingQueue,
@@ -62,7 +63,8 @@ export interface Hooks {
  *
  * Hooks fire on the `save`/`remove` unit-of-work path. The store's own `patch`, `upsert` and `transaction`
  * would bypass them, so they aren't offered here: a patch or an upsert reads the record and saves it
- * through this decorator, and two at once can interleave. `raw()` reaches the store as it is.
+ * through this decorator, and two at once can interleave (not patches over a `SyncBackend`, which has them made in
+ * turn: `patchInTurn`). `raw()` reaches the store as it is.
  */
 export class HooksBackend implements Backend, SchemaAwareBackend, CountingBackend, MigrationTargeting {
   readonly capabilities: Capabilities;
@@ -77,7 +79,7 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
     this.capabilities = inner.capabilities;
     passOn(this, inner, OPTIONAL_READS.filter((name) => name !== "count"));
     // (No hook runs for a save that changes nothing, or for a look at what is stored.)
-    passOn(this, inner, ["migrationApplied", "resave", "queueCheck"]);
+    passOn(this, inner, ["migrationApplied", "resave", "queueCheck", "patchInTurn"]);
   }
 
   /** The store's optional reads, each set while the wrapped backend has it. */
@@ -95,6 +97,7 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
   readonly migrationApplied?: MigrationObservingBackend["migrationApplied"];
   readonly resave?: NonNullable<Backend["resave"]>;
   readonly queueCheck?: CheckingBackend["queueCheck"];
+  readonly patchInTurn?: SerialPatchingBackend["patchInTurn"];
 
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): void | Promise<void> {
     this.derived.set(model, derivedFields(indexes));

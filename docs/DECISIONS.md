@@ -254,7 +254,13 @@ patches can't deadlock) and apply the ops in JS with the reference's `applyPatch
   compare-and-set, while it still matches the filter and holds what was read, else read again. A server takes some
   twenty-five in a request (its store may be a D1, which binds 100 values in a statement), a policy judges them one
   by one. A failure part-way leaves the earlier ones patched, and the error's message and its `patched` say how many.
-- A backend without `patchMany` reads, then writes, and guards nothing in between.
+- Over a `SyncBackend` a patch is read, computed by the repository and saved, one after the other (`patchInTurn`), and the
+  store looks at the record again as it writes (`queueCheck`): where a pull or a save came in between, the patch is made again.
+  It isn't computed in the write (`queueRewrite`): what is stamped, queued for the server, judged by a policy and seen by a hook is a
+  save, and a hook that writes a line of its own has that stored with it, which it can't once the write is under way. An `upsert()`
+  there goes on reading and saving: as `queueRewrite` has it, it would insert as `create()` does, and give way to what other
+  devices have. A patch that changes nothing is what a save is that changes nothing: neither pushed nor told to a hook.
+- Any other backend without `patchMany` (a `HooksBackend` over a store) reads, then writes, and guards nothing in between.
 
 ## 6d. How a vector is stored
 

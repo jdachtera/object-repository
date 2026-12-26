@@ -773,6 +773,8 @@ class Sequence
 interface SequenceOptions
   start?: number | undefined
   step?: number | undefined
+interface SerialPatchingBackend
+  patchInTurn<T>(step: () => Promise<T>) => Promise<T>
 class Size
   new(property: string, length: number) => Size
   readonly property: string
@@ -1088,6 +1090,7 @@ function isReservedModel(model: string) => boolean
 function isRewriting(backend: object) => backend is RewritingBackend
 function isSchemaAware(backend: object) => backend is SchemaAwareBackend
 function isSchemaRefusal(code: unknown) => code is SchemaRefusalCode
+function isSerialPatching(backend: object) => backend is SerialPatchingBackend
 function isTextSearching(backend: object) => backend is TextSearchingBackend
 function isTransactional(backend: object) => backend is TransactionalBackend
 function isUpserting(backend: object) => backend is UpsertingBackend
@@ -1738,6 +1741,7 @@ class HooksBackend
   readonly migrationApplied?: ((ops: MigrationOp[], ctx: Context) => Promise<void>) | undefined
   readonly resave?: ((model: string, record: JsonObject, ctx: Context) => void) | undefined
   readonly queueCheck?: ((model: string, uuid: string, check: (stored: JsonObject | undefined) => void, ctx: Context) => void) | undefined
+  readonly patchInTurn?: (<T>(step: () => Promise<T>) => Promise<T>) | undefined
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[] | undefined) => void | Promise<void>
   migrationTarget() => Backend<JsonObject>
   query(plan: QueryPlan, ctx: Context) => Promise<JsonObject[]>
@@ -1778,6 +1782,7 @@ class PolicyBackend
   readonly migrationApplied?: ((ops: MigrationOp[], ctx: Context) => Promise<void>) | undefined
   readonly resave?: ((model: string, record: JsonObject, ctx: Context) => void) | undefined
   readonly queueCheck?: ((model: string, uuid: string, check: (stored: JsonObject | undefined) => void, ctx: Context) => void) | undefined
+  readonly patchInTurn?: (<T>(step: () => Promise<T>) => Promise<T>) | undefined
   readonly vectorSearch?: ((plan: QueryPlan, search: VectorSearch, ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>) | undefined
   readonly patchMany?: ((model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context, written?: string[] | undefined) => Promise<number>) | undefined
   readonly patch?: ((model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<number | void>) | undefined
@@ -2183,6 +2188,7 @@ class SyncBackend
   save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
   resave(model: string, record: JsonObject, ctx: Context) => void
   remove(model: string, record: JsonObject, ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
+  patchInTurn<T>(step: () => Promise<T>) => Promise<T>
   persist(ctx: Context) => Promise<PersistResult>
   discardPending() => void
   takePending() => PendingQueue
@@ -3355,6 +3361,8 @@ class Sequence
 interface SequenceOptions
   start?: number | undefined
   step?: number | undefined
+interface SerialPatchingBackend
+  patchInTurn<T>(step: () => Promise<T>) => Promise<T>
 class Size
   new(property: string, length: number) => Size
   readonly property: string
@@ -3658,6 +3666,7 @@ function isReservedModel(model: string) => boolean
 function isRewriting(backend: object) => backend is RewritingBackend
 function isSchemaAware(backend: object) => backend is SchemaAwareBackend
 function isSchemaRefusal(code: unknown) => code is SchemaRefusalCode
+function isSerialPatching(backend: object) => backend is SerialPatchingBackend
 function isTextSearching(backend: object) => backend is TextSearchingBackend
 function isTransactional(backend: object) => backend is TransactionalBackend
 function isUpserting(backend: object) => backend is UpsertingBackend

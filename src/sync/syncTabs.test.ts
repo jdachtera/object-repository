@@ -176,7 +176,7 @@ describe.each(MODES)("two tabs over one local store [%s]", (mode) => {
           await tab.notes.patch("n1", { title: refused === "second" ? "bad" : "one" });
           return persist(c);
         };
-        await other.notes.patch("n1", { body: "two" });
+        await other.edit("n1", { body: "two" }); // (a patch would be made again, on the record as the first tab has left it)
         if (refused === "third") await other.edit("n1", { tag: "bad" });
       } finally {
         Date.now = real;
@@ -208,7 +208,7 @@ describe.each(MODES)("two tabs over one local store [%s]", (mode) => {
       await expect(tab.sync()).rejects.toThrow("answer lost");
       return stored(c);
     };
-    await other.notes.patch("n1", { body: "two" });
+    await other.edit("n1", { body: "two" });
     await settle([tab, other, b]);
     const last = [{ uuid: "n1", title: "one", body: "two", tag: "one" }];
     expect([await tab.rows(), await other.rows(), await b.rows()]).toEqual([last, last, last]);

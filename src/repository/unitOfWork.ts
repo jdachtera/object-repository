@@ -81,8 +81,9 @@ function over(before: HeldRecord | null | undefined, then: HeldRecord | null | u
   return before && then ? asOne([before, then]) : then === undefined ? before : then;
 }
 
-/** Whether `now` is still what the transaction went by. */
-function stands({ stored, fields, allBut, same }: Relied, now: JsonObject | undefined): boolean {
+/** Whether `now` is still what the transaction went by, or a patch that is stored by itself (`Repository.patchSerially`). */
+export function stands(by: Omit<Reliance, "model" | "uuid" | "ctx">, now: JsonObject | undefined): boolean {
+  const { stored, fields, allBut, same } = by;
   if (!stored || !now) return stored === now;
   const names = new Set(fields);
   if (allBut) for (const name of [...Object.keys(stored), ...Object.keys(now)]) if (!allBut.has(name) && !isKeptBeneath(name)) names.add(name);

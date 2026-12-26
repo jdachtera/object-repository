@@ -13,6 +13,7 @@ import type {
   PendingQueue,
   PersistResult,
   SchemaAwareBackend,
+  SerialPatchingBackend,
   TextSearchingBackend,
   UnmetRemoval,
   Unsubscribe,
@@ -370,7 +371,9 @@ export interface SyncBackendOptions {
  * Removals are stored as versioned tombstones, so a remove-vs-edit conflict is arbitrated by version
  * like any other.
  */
-export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend, MigrationTargeting, MigrationObservingBackend {
+export class SyncBackend
+  implements Backend, SchemaAwareBackend, CountingBackend, MigrationTargeting, MigrationObservingBackend, SerialPatchingBackend
+{
   readonly capabilities: Capabilities;
   /** The local store's own aggregates, windows and searches, over the records that aren't removed; set where it has them. */
   readonly aggregate?: AggregatingBackend["aggregate"];
@@ -410,6 +413,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   private readonly unsettled = new Map<string, Set<Write>>();
   /** The last step that reads and changes the local store, which the next one waits for (`exclusive`). */
   private turn: Promise<unknown> = Promise.resolve();
+  /** The last patch, which the next one waits for (`patchInTurn`). What it reads and stores takes its `turn` among the steps above. */
+  private patching: Promise<unknown> = Promise.resolve();
 
   /** The record each outbox entry is of, and its version, as far as they were read here (`readUnknown`). */
   private readonly entryOf = new Map<string, { key: string; version: string }>();
@@ -674,6 +679,16 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       others?.delete(write);
       if (others?.size === 0) this.unsettled.delete(key);
     }
+  }
+
+  /**
+   * A patch is read, computed and saved by the repository: only a save is stamped and queued with the fields it changed, by the hooks
+   * and rules of the layers above it too. Of two at once, both would go by the same record.
+   */
+  patchInTurn<T>(step: () => Promise<T>): Promise<T> {
+    const run = this.patching.then(step);
+    this.patching = run.catch(() => undefined);
+    return run;
   }
 
   persist(ctx: Context): Promise<PersistResult> {

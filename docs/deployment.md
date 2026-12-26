@@ -122,7 +122,7 @@ Everything a client can do goes through the backend the adapter serves, so wrap 
   transaction, and where another client has changed it since the rules were asked, they are asked again; so a lock,
   a hidden flag or a new owner set meanwhile holds. Every built-in store does that, and passes through `observe()`,
   `HooksBackend` and `multiWriteBackend` too. A backend of your own needs `queueCheck` (`CheckingBackend`) for it:
-  without, or behind a `SyncBackend` or a `RemoteBackend`, a write lands on whatever has come in between.
+  without, or behind a `RemoteBackend`, a write lands on whatever has come in between.
 - A rule answers at once. An `async` one (its promise would pass for a yes), a `read` that returns nothing where it
   means `null`, and a `hide` that returns a string, or a path into a field (`"profile.phone"`: hide all of `profile`),
   are errors: the request fails with `BACKEND_ERROR`, and `onError` is told which rule it was. What a rule has to look

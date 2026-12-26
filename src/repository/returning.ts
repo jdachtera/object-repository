@@ -1,7 +1,7 @@
 /**
  * Increment-and-return: patch one record and learn the values *this* write read and left, atomically —
  * the portable `UPDATE … RETURNING` (`RepositoryManager.sequence`, and `Repository.patch(…, { returning: true })`
- * where the backend has no `queueRewrite`, which computes the record in the write itself).
+ * where the backend has no `queueRewrite`, which computes the record in the write itself, nor `patchInTurn`).
  *
  * It is a compare-and-set over the guarded `patchMany` every engine runs atomically per record (a
  * native set-update, rows locked for the write, one readwrite transaction, one step): read the record,

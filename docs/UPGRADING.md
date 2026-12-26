@@ -73,10 +73,11 @@ Node 20.16 or later. MySQL 8.0.17 or later (MariaDB is not supported).
   Persist pending writes first.
 - **Patches** are atomic on every engine: native where the store can compute them, else computed on the
   record as it stands in the write. A client of a server, or one behind a `PolicyBackend`, writes only while
-  the record is as it was read, and tries again. Through `SyncBackend`, `HooksBackend` or a remote backend
-  before its `handshake` they are read-then-write. `patchWhere` returns the number of records changed; one
-  that fails part-way on D1, through a server or behind a policy leaves the records before it patched, and
-  the error's `patched` says how many. `upsert()` seeds a new record with the match's equality fields.
+  the record is as it was read, and tries again. So does a `SyncBackend`, one patch after the other. Through
+  `HooksBackend` over another store, or a remote backend before its `handshake`, they are read-then-write.
+  `patchWhere` returns the number of records changed; one that fails part-way on D1, through a server or
+  behind a policy leaves the records before it patched, and the error's `patched` says how many. `upsert()`
+  seeds a new record with the match's equality fields.
 - **Reads** go through to the store on Postgres, MySQL and Mongo (`readThrough: false` turns it off).
 - **`PolicyBackend`** checks the stored row behind each uuid at `persist` (it must be visible to and
   writable by the context); a refusal drops the batch and surfaces at `persist()`. `write` judges a removal
@@ -617,6 +618,9 @@ list says so.
   between, and what it throws takes the persist back. Without it, a write in flight can still undo what someone else has just
   set, and a transaction's guards are compared just before its flush, with a gap of moments. A decorator passes it on,
   and hands over the queued records themselves, not copies: the check may bring one up to date.
+- `patchInTurn(step)` (`SerialPatchingBackend`) is what a `SyncBackend` has patches made one after the other by. A decorator of
+  your own over one forwards it, with `queueCheck`: without them, two patches at once can go by the same record. A backend of
+  your own needs it only where it can neither patch in place (`patchMany`) nor compute a queued write (`queueRewrite`).
 - A `SyncTarget` of your own, or a subclass that overrides `push`, works as before: the adapter judges its pushes one after
   the other. To have them judged where they are stored, set `judges` and ask `options.judge` about each change.
 - `textSearch` has a fifth argument, `{ match }`. A backend that heeds it, and a decorator that passes it on, says so

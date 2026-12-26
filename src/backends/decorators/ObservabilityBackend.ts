@@ -114,7 +114,7 @@ export function observe(backend: Backend, options: ObservabilityOptions = {}): B
   }
   // Optional capabilities: each is there exactly while the inner backend has it, so push-down is preserved.
   passOn(wrapped, backend, [
-    "resave", "queueCheck", "queueRewrite", "rewritesPerPersist", "rewritesApart", "compilesRelated", "textScoresSpanTable",
+    "resave", "queueCheck", "patchInTurn", "queueRewrite", "rewritesPerPersist", "rewritesApart", "compilesRelated", "textScoresSpanTable",
     "textMatchesAny", "hiddenFields", "migrationApplied"
   ]);
   passOn(wrapped, backend, Object.keys(TIMED) as (keyof typeof TIMED)[], (name, method) => (...args: unknown[]) => {

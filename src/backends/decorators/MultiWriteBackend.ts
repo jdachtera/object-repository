@@ -195,7 +195,7 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
   passOn(wrapped, primary, OPTIONAL_READS);
   // What a `resave` changes, if anything, is between the primary and its server; and a flush the primary refuses for a check
   // reaches no secondary.
-  passOn(wrapped, primary, ["resave", "queueCheck"]);
+  passOn(wrapped, primary, ["resave", "queueCheck", "patchInTurn"]);
 
   // Write capabilities fan out — expose each only when *all* stores support it, so a fanned write can
   // never leave one store patched and another untouched (the Repository otherwise falls back to
