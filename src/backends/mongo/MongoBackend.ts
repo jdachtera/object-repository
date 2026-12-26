@@ -2064,6 +2064,9 @@ export class MongoBackend
     } catch (error) {
       throw this.uniqueViolation(error) ?? error;
     }
+    // (Nothing of a record that was there is written without a `set`: there is nothing to tell of.)
+    const uuid = found && its && field in its ? this.identityFor(model).decode(found[field]) : undefined;
+    if (uuid !== undefined && !update.$set && !update.$unset && this.identityFor(model).decode(its![field]) === uuid) return uuid;
     return its && (await this.emitWritten(model, its))[0];
   }
 

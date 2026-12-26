@@ -82,6 +82,25 @@ describe("upsert() inserts the same record on every engine", () => {
         expect(await stored(backend)).toEqual([{ uuid: "kv:1", key: null, value: "two", n: 0, tag: "dflt" }]);
       });
 
+      it("tells nobody of a record that is there and has all of it", async (context) => {
+        const backend = await open(() => context.skip());
+        const orm = new RepositoryManager({ backend });
+        const { options } = define(orm);
+        await orm.ready();
+        await options.upsert(eq("key", "a"), { set: { value: "first" } });
+        const told: string[] = [];
+        const stop = backend.changes((event) => void told.push(event.uuid), SYSTEM_CONTEXT);
+        const makeSure = (its: typeof options) => its.upsert(eq("key", "a"), { set: {}, setOnInsert: { value: "second" } });
+        const again = (its: typeof options) => its.upsert(eq("key", "a"), { set: { value: "first" } });
+        expect((await makeSure(options)).value).toBe("first");
+        for (const write of [makeSure, again]) {
+          const answered = await orm.transaction((tx) => write(tx.repository<typeof options>("ups_options")));
+          expect(answered.value).toBe("first");
+        }
+        expect(told).toEqual([]);
+        stop();
+      });
+
       it("seeds the new row with the match's equality fields, so a repeated upsert updates it", async (context) => {
         const backend = await open(() => context.skip());
         const { options } = await boot(backend);

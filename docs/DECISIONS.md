@@ -156,7 +156,9 @@ An `upsert()` and a `removeWhere()` read the records only after that, so they fi
 On Postgres, MySQL and Mongo, `list()` and `get()` read through to the database by default, keeping
 object identity and unsaved edits. IndexedDB, SQLite and in-memory keep caching: what the caches hold is served from
 them, and a query that does go to the store updates the cached instances, keeping unsaved edits there too.
-`readThrough` on the manager overrides the default either way.
+`readThrough` on the manager overrides the default either way. Where a change of a record is told of while a query is under
+way that has found it, and says something else, the store is asked for that record again (for a page, all of it): neither the
+query's answer nor the event is known to be the later one.
 
 - Reason: other processes write to a shared database, so a cache there serves stale reads.
 - For users: a second process's writes are seen. Caching on shared engines may return later as an

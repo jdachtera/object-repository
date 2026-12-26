@@ -578,15 +578,19 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   relations there, and the next save of any field cleared the stored references.
 - Beside a `create()` that was refused, or left a record alone that was there (`"ignore"`), `get()` answered the new object, and saving
   that wrote its values over the record's. Several `upsert()` calls at once that made one record, also in several processes, were
-  answered such an object too, and saving it deleted fields.
+  answered such an object too, and saving it deleted fields. After a `queueCreate()` of a uuid that was taken, saving its instance wrote
+  over the whole record. It stores what has been changed on it since.
 - An instance whose reference had been moved, by another writer or a transaction, to a record that wasn't loaded in its manager put the old
   one back with its next save.
 - A record that a save came to by two relations with a `remoteProperty` was stored without the entry of one of them.
 - An `upsert()` that was refused through a `PolicyBackend`, `HooksBackend` or `SyncBackend` left its values on the instance, and the next
   save stored them.
 - A read under way while a write of the record was told of put the older record back into the repository, and a save of an
-  old value then wrote nothing. So did a write on D1 that was answered after a later one of the same record. A live query wasn't
-  told of a change that a read had seen first.
+  old value then wrote nothing. So did a write on D1 that was answered after a later one of the same record. The store is asked for such
+  a record again. A live query wasn't told of a change that a read had seen first.
+- A patch that writes nothing (`patch(uuid, {})`), in a transaction on SQLite, D1, IndexedDB, Mongo and in memory, stored the whole record
+  as the transaction had read it, over what others had written since. On Mongo, an `upsert()` that found its record and had nothing in
+  `set` was told of as a change.
 - A record that one flush or transaction wrote several times was told of to `changes()` each time. An instance held elsewhere could go on
   to show a reference that was only there in between. It is told of once now, as it is stored.
 - In a transaction on SQLite, D1, IndexedDB, Mongo and in memory, a commit of somebody else to another field of a record made the

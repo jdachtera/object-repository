@@ -183,6 +183,7 @@ describe("transactions at once", () => {
 /** A write of the transaction, one of somebody else's between that and the commit, and what becomes of the record. */
 type Case = [title: string, mine: (accounts: Accounts) => unknown, theirs: (accounts: Accounts) => unknown, left: Record<string, unknown> | null];
 const patch = (spec: Record<string, unknown>, options?: object) => (accounts: Accounts) => accounts.patch("a", spec as never, options as never);
+const makeSure = (accounts: Accounts) => accounts.upsert(eq("uuid", "a"), { set: {}, setOnInsert: { n: 1 } });
 
 const REFUSED: Case[] = [
   ["the number it adds to", patch({ n: inc(1) }), patch({ n: 5 }), { n: 5 }],
@@ -203,9 +204,11 @@ const REFUSED: Case[] = [
   ["any field, for one that is given the record", patch({ n: 1 }, { returning: true }), patch({ rate: 0.2 }), { n: 0, rate: 0.2 }],
   ["a field that is cleared, for the same", patch({ n: 1 }, { returning: true }), patch({ meta: unset() }), { n: 0 }],
   ["that the record is there", patch({ n: 1 }), (accounts) => accounts.removeWhere(eq("uuid", "a")), null],
-  ["that it is there, for one that computes nothing of it", (accounts) => accounts.patchWhere(all(), { n: 1 }), (accounts) => accounts.removeWhere(eq("uuid", "a")), null]
+  ["that it is there, for one that computes nothing of it", (accounts) => accounts.patchWhere(all(), { n: 1 }), (accounts) => accounts.removeWhere(eq("uuid", "a")), null],
+  ["that it is there, for an upsert that only makes sure of that", makeSure, (accounts) => accounts.removeWhere(eq("uuid", "a")), null]
 ];
 
+const THEIRS = { n: 5, name: "theirs" };
 const GOES_ON: Case[] = [
   ["a field it sets as a whole", patch({ n: 1, tags: ["x"], info: { q: 1 } }), patch({ n: 5, tags: [], info: { r: 2 } }), { n: 1, tags: ["x"], info: { q: 1 } }],
   ["a field it takes away", patch({ rate: unset() }), patch({ rate: 0.3 }), { rate: null }],
@@ -219,6 +222,9 @@ const GOES_ON: Case[] = [
     const { meta, info, ...rest } = FIRST;
     await accounts.patch("a", { ...structuredClone(rest), nick: "Nick a", meta: { a: meta.a, b: [1, { a: null, z: 1 }] }, info: { 2: { x: [1, 2], y: 1 }, 10: 2, b: info.b } } as never);
   }, { n: 1, meta: { b: [1, { z: 1, a: null }], a: "x" } }],
+  ["anything of it, for an upsert that only makes sure that it is there", makeSure, patch(THEIRS), THEIRS],
+  ["anything of it, for a patch that changes nothing", patch({}), patch(THEIRS), THEIRS],
+  ["the same, for one by a filter", (accounts) => accounts.patchWhere(eq("uuid", "a"), {}), patch(THEIRS), THEIRS],
   ["another record", patch({ n: inc(1) }), (accounts) => accounts.patchWhere(inList("uuid", ["b", "c"]), { n: 7, name: "theirs" }), { n: 1 }]
 ];
 

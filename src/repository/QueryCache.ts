@@ -22,6 +22,16 @@ export interface ResultMatcher {
   match(record: JsonObject): boolean;
 }
 
+/** What is known of a record as it is stored. */
+export interface Known {
+  readonly record: JsonObject;
+  /**
+   * At which change event the record was so (`QueryCache.events`): that which told of it, or the last one before the store was asked for
+   * it. (Not before it answered: a read that has begun later, and is over, knows better.)
+   */
+  readonly since: number;
+}
+
 interface CachedResult<T> {
   items: T[];
   uuids: Set<Uuid>;
@@ -51,13 +61,13 @@ const MAX_HASH = 20_000;
  * everything else that changes the store under the cache clears every result.
  */
 export class QueryCache<T> {
-  /** How many change events all the repositories have heard: which of two things they know is the later one (`knownSince`). */
+  /** How many change events all the repositories have heard: which of two things they know is the later one (`Known`). */
   static events = 0;
-  /** The write baselines, each with how many that were as it was read, or told of. */
-  private static readonly known = new WeakMap<JsonObject, number>();
+  /** Rows that a read has asked for again, each with how many that were then. */
+  private static readonly asked = new WeakMap<JsonObject, number>();
   private readonly instances = new Map<Uuid, T>();
   private readonly results = new Map<string, CachedResult<T>>();
-  private readonly baseline = new Map<Uuid, JsonObject>();
+  private readonly baseline = new Map<Uuid, Known>();
   /** The baselines of records that are only heard of, the longest ago first, each with its length; and of all of them. */
   private readonly heard = new Map<Uuid, number>();
   private heardLength = 0;
@@ -126,21 +136,31 @@ export class QueryCache<T> {
   }
 
   getBaseline(uuid: Uuid): JsonObject | undefined {
-    return this.baseline.get(uuid);
+    return this.baseline.get(uuid)?.record;
   }
   /**
    * Copied one level deep: what is nested is shared with `record`, never with an instance, which holds copies of
-   * its own (`ScalarProperty.decode`).
+   * its own (`ScalarProperty.decode`). `since`: see `Known`.
    */
-  setBaseline(uuid: Uuid, record: JsonObject): void {
+  setBaseline(uuid: Uuid, record: JsonObject, since: number = QueryCache.events): void {
     this.unhear(uuid);
-    const baseline = { ...record };
-    this.baseline.set(uuid, baseline);
-    QueryCache.known.set(baseline, QueryCache.events);
+    this.baseline.set(uuid, { record: { ...record }, since });
   }
-  /** At which event `baseline`, a write baseline of any repository, was that its record was: it was read then, or told of. */
-  static knownSince(baseline: JsonObject): number {
-    return QueryCache.known.get(baseline) ?? 0;
+  /** The write baseline, and since when it is known. */
+  known(uuid: Uuid): Known | undefined {
+    return this.baseline.get(uuid);
+  }
+  /** At which event the record was as its write baseline says (`Known`); 0 where there is none. */
+  knownSince(uuid: Uuid): number {
+    return this.baseline.get(uuid)?.since ?? 0;
+  }
+  /** `row`, a stored record, was asked for after the event `since`, whatever else has been in the same read. */
+  static askedFor(row: JsonObject, since: number): void {
+    QueryCache.asked.set(row, since);
+  }
+  /** After which event it was, where that was said. */
+  static askedSince(row: JsonObject): number | undefined {
+    return QueryCache.asked.get(row);
   }
   /**
    * `setBaseline` for a record a change event tells of. One that nobody has loaded here is kept only among the last such:
@@ -181,12 +201,13 @@ export class QueryCache<T> {
     return (this.forgotten[bit >> 3]! & (1 << (bit & 7))) !== 0;
   }
   private unhear(uuid: Uuid): void {
+    if (this.heard.size === 0) return;
     this.heardLength -= this.heard.get(uuid) ?? 0;
     this.heard.delete(uuid);
   }
   /** Apply an out-of-band change of the stored shape to every baseline (a migration dropped a field). */
   editBaselines(edit: (record: JsonObject) => void): void {
-    for (const record of this.baseline.values()) edit(record);
+    for (const { record } of this.baseline.values()) edit(record);
   }
   /** The uuids that have a write baseline. */
   baselineUuids(): Uuid[] {

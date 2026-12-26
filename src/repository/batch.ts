@@ -27,8 +27,11 @@ export interface QueuedWrite {
 /** An identity map the tracker keeps in step with its writes (one per repository). */
 export interface InstanceHolder {
   readonly model: string;
-  /** Stop serving `uuid` from the identity map, so the next read goes to the store: `write`, which was queued of it, isn't stored. */
-  forget(uuid: Uuid, write?: QueuedWrite): void;
+  /**
+   * Stop serving `uuid` from the identity map, so the next read goes to the store: `write`, which was queued of it, isn't stored.
+   * `gaveWay`: for it was to be a new record, and there is one of that uuid.
+   */
+  forget(uuid: Uuid, write?: QueuedWrite, gaveWay?: boolean): void;
   /** `write` is stored: `stored` is the record as the flush says it is now (`null`: removed), if it says. */
   settle(uuid: Uuid, write: QueuedWrite, stored: JsonObject | null | undefined): void;
   /**

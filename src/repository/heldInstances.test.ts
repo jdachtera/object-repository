@@ -616,6 +616,32 @@ describe("the relations of an instance that is saved in a transaction", () => {
     }
   });
 
+  on("leave the application's own list as it is, which may be a frozen one", async (backend) => {
+    const { tags, posts, orm } = await seed(backend);
+    const p = (await posts.get("p"))!;
+    for (const isStored of [true, false]) {
+      for (const isFrozen of [false, true]) {
+        const list = await tags.getMany(["x", "z"]);
+        const given = [...list];
+        if (isFrozen) Object.freeze(list);
+        await orm.transaction(async (tx) => {
+          const own = (await its(tx).get("p"))!;
+          own.tags = list as never;
+          its(tx).save(own).save(its(tx).createInstance({ title: "made", tags: list as never }));
+          p.tags = list as never;
+          await posts.save(p).persist();
+          if (!isStored) throw new Error("taken back");
+        }).catch((error: Error) => expect(error.message).toBe("taken back"));
+        posts.save(posts.createInstance({ title: "made", tags: list as never }));
+        await posts.persist();
+        const label = `${isStored} ${isFrozen}`;
+        await tags.patch("z", { label });
+        expect(list.map((tag, i) => tag === given[i])).toEqual([true, true]);
+        expect([list[1] === (await tags.get("z")), list[1]!.label]).toEqual([true, label]);
+      }
+    }
+  });
+
   on("are never those that a transaction has only had in between", async (backend) => {
     const writing = await seed(backend);
     const reading = withRelations(backend); // (which goes on to know x and y, not z)

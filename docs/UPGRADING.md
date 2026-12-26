@@ -135,6 +135,8 @@ What an application on 3.0.0-rc.9 meets:
   refused and took these writes along: they had been lost without a word.
 - **Saves in memory and on IndexedDB** write only the fields that changed. Code that relied on a save to put back the
   whole record has to set the fields.
+- **A `create()` or `queueCreate()` that gave way** to a record that was there leaves an instance whose later save stores only what
+  has been changed on it since. It wrote over the whole record. To have that, read the record, set all of its fields and save it.
 - **Two managers over one store:** `create()`, `upsert()` and `removeWhere()` of one no longer store what another has saved
   and not persisted. Call `persist()` on the manager that saved it.
 - **A removal that a `write` rule refuses** is told by `persist()`, not by `remove()`: the rule is asked about the stored

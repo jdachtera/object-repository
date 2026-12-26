@@ -26,7 +26,7 @@ import {
   type TransactionState
 } from "./Repository.ts";
 import { PendingWrites } from "./pendingWrites.ts";
-import { QueryCache } from "./QueryCache.ts";
+import type { Known } from "./QueryCache.ts";
 import { Batch } from "./batch.ts";
 import { canSetApart, flushAlone, rejected } from "./storeQueue.ts";
 import { UnitOfWork, type Check } from "./unitOfWork.ts";
@@ -244,8 +244,8 @@ const isKnown = (error: unknown): boolean =>
   (error instanceof ObjectRepositoryError && !(error instanceof RemoteError)) || isLostToAnother(error);
 
 /** The one of two write baselines that is what the record was the last time it was read, or told of. */
-const laterOf = (a: JsonObject | undefined, b: JsonObject | undefined): JsonObject | undefined =>
-  a && b ? (QueryCache.knownSince(a) > QueryCache.knownSince(b) ? a : b) : (a ?? b);
+const laterOf = (a: Known | undefined, b: Known | undefined): JsonObject | undefined =>
+  (a && b && a.since > b.since ? a : (b ?? a))?.record;
 
 /**
  * Entry point for defining models (ARCHITECTURE.md §5).

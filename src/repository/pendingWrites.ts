@@ -391,7 +391,13 @@ export class PendingWrites {
     this.landed(batch);
     const refused = reason instanceof UniqueConstraintError || reason instanceof ReferenceRestrictError;
     if (!refused && batch.isLaunched && batch.writes.size > 0) this.rememberFailed(batch.writes);
-    for (const [holder, queued] of batch.writes) for (const [uuid, write] of queued) if (!write?.isStored) holder.forget(uuid, write);
+    const isTaken = reason instanceof UniqueConstraintError && reason.fields.length === 1 && reason.fields[0] === "uuid";
+    for (const [holder, queued] of batch.writes) {
+      // (The refusal says which model's uuid is taken, not which: of several new records it can't be told.)
+      const made = isTaken && holder.model === reason.model ? [...queued].filter(([, write]) => write?.insert === "fail") : [];
+      const gaveWay = made.length === 1 ? made[0]![0] : undefined;
+      for (const [uuid, write] of queued) if (!write?.isStored) holder.forget(uuid, write, uuid === gaveWay);
+    }
     if (this.inTransaction) for (const { holder, uuid } of batch.removals) holder?.forget(uuid);
   }
 

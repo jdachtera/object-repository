@@ -454,7 +454,9 @@ class QueryCache<T>
   invalidateResults(affected?: ResultAffected | undefined) => void
   resultCount: number
   getBaseline(uuid: string) => JsonObject | undefined
-  setBaseline(uuid: string, record: JsonObject) => void
+  setBaseline(uuid: string, record: JsonObject, since?: number) => void
+  known(uuid: string) => Known | undefined
+  knownSince(uuid: string) => number
   hearBaseline(uuid: string, record: JsonObject) => void
   hearRemoval(uuid: string) => void
   wasRemovedSince(uuid: string, since: number) => boolean
@@ -464,7 +466,8 @@ class QueryCache<T>
   clearBaselines() => void
   deleteBaseline(uuid: string) => void
   static events: number
-  static knownSince: (baseline: JsonObject) => number
+  static askedFor: (row: JsonObject, since: number) => void
+  static askedSince: (row: JsonObject) => number | undefined
 class QueryCollection<T>
   new<T>(source: Queryable<T>, expression?: Expression, order?: readonly SortKey[], paging?: Paging, includeDeletedFlag?: boolean) => QueryCollection<T>
   filter(expression: Expression) => QueryCollection<T>
@@ -655,7 +658,7 @@ class Repository<P extends PropertyMap>
   giveBack(outer: Repository<P>) => void
   readAgain(uuids: Iterable<string>) => Promise<void>
   rememberSaves(outer: Repository<P>) => void
-  known(uuid: string) => JsonObject | undefined
+  known(uuid: string) => Known | undefined
   noteCommitted(flush: Batch, uuid: string, { record, dirty }: HeldRecord) => void
   settleRemovals() => Promise<void>
 class RepositoryManager
@@ -2990,7 +2993,9 @@ class QueryCache<T>
   invalidateResults(affected?: ResultAffected | undefined) => void
   resultCount: number
   getBaseline(uuid: string) => JsonObject | undefined
-  setBaseline(uuid: string, record: JsonObject) => void
+  setBaseline(uuid: string, record: JsonObject, since?: number) => void
+  known(uuid: string) => Known | undefined
+  knownSince(uuid: string) => number
   hearBaseline(uuid: string, record: JsonObject) => void
   hearRemoval(uuid: string) => void
   wasRemovedSince(uuid: string, since: number) => boolean
@@ -3000,7 +3005,8 @@ class QueryCache<T>
   clearBaselines() => void
   deleteBaseline(uuid: string) => void
   static events: number
-  static knownSince: (baseline: JsonObject) => number
+  static askedFor: (row: JsonObject, since: number) => void
+  static askedSince: (row: JsonObject) => number | undefined
 class QueryCollection<T>
   new<T>(source: Queryable<T>, expression?: Expression, order?: readonly SortKey[], paging?: Paging, includeDeletedFlag?: boolean) => QueryCollection<T>
   filter(expression: Expression) => QueryCollection<T>
@@ -3191,7 +3197,7 @@ class Repository<P extends PropertyMap>
   giveBack(outer: Repository<P>) => void
   readAgain(uuids: Iterable<string>) => Promise<void>
   rememberSaves(outer: Repository<P>) => void
-  known(uuid: string) => JsonObject | undefined
+  known(uuid: string) => Known | undefined
   noteCommitted(flush: Batch, uuid: string, { record, dirty }: HeldRecord) => void
   settleRemovals() => Promise<void>
 class RepositoryManager

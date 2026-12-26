@@ -375,7 +375,8 @@ counters.queueCreate({ uuid: "c2" });  // batched with other writes until persis
 `create` stores its record by itself: another call's writes neither fail with it nor fail it.
 `create` / `queueCreate` never overwrite an existing uuid: `onConflict: "fail"` (default) throws,
 `"ignore"` resolves `{ inserted: false }`, on every engine (`capabilities.insertOnly`; a
-`MultiWriteBackend` fan-out has no single answer and refuses them). A unique index's violation is a `UniqueConstraintError` on every engine too —
+`MultiWriteBackend` fan-out has no single answer and refuses them). The instance of one that gave way isn't the record's:
+saved later, it stores what has been changed on it since. A unique index's violation is a `UniqueConstraintError` on every engine too —
 `model` and `fields` name the index (`["uuid"]` for the primary key), the driver's error is its `cause` —
 exported from the core entry. Over a `SyncBackend`, the first of two creates of one uuid stands on every
 device, and any edit beats both.

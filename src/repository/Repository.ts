@@ -40,7 +40,7 @@ import { getPath } from "../expressions/path.ts";
 import { columnTakes } from "../core/columnTakes.ts";
 import { vectorType } from "../core/vector.ts";
 import { orderKind, type OrderKind } from "../expressions/order.ts";
-import { QueryCache } from "./QueryCache.ts";
+import { QueryCache, type Known } from "./QueryCache.ts";
 import { QueryCollection, warnIfUnbounded, type GroupedRow, type Queryable, type ReadOptions } from "./QueryCollection.ts";
 import { authoritative, storedPath, substitutePlan, substituteAggregate, substituteWindow, substituteNode, substituteValue, type Mirrors } from "./mirror.ts";
 import type { WindowState } from "./windowState.ts";
@@ -48,7 +48,7 @@ import type { FieldHiding } from "../backends/decorators/passOn.ts";
 import type { MigrationOp } from "../migrations/types.ts";
 import { note, writes, type Batch, type InstanceHolder, type QueuedWrite, type Removal } from "./batch.ts";
 import { PendingWrites } from "./pendingWrites.ts";
-import { Reading } from "./reading.ts";
+import { Reading, setUnloaded, unloadedOf } from "./reading.ts";
 import { changesWhileHeld } from "./changesWhileHeld.ts";
 import { refuseBeside, refuseLeft, runningInside, txContext, type ActiveTransaction, type SavedEdits } from "./txContext.ts";
 import type { HeldRecord, UnitOfWork } from "./unitOfWork.ts";
@@ -75,11 +75,6 @@ const EMBEDDED = new WeakMap<object, JsonObject>();
  * here), or haven't been loaded yet. What each shows, for what is stored: as long as it shows that, it is unchanged.
  */
 const UNRESOLVED = new WeakMap<object, Map<string, { shown: JsonValue; stored: JsonValue }>>();
-/**
- * The instances that have just been made and whose relations are being loaded, each with the stored record: where they show none, that is
- * why.
- */
-const UNLOADED = new WeakMap<object, JsonObject>();
 const isNone = (related: unknown): boolean => !related || (Array.isArray(related) && related.length === 0);
 
 /**
@@ -204,6 +199,12 @@ export interface TransactionState {
 /** Instances are plain objects at runtime; this is their internal, untyped view. */
 type Record_ = Record<string, unknown>;
 
+/** Stored rows, and the event after which the store was asked for them. */
+interface Asked {
+  rows: JsonObject[];
+  since: number;
+}
+
 /** A row as a write-batching transaction sees it. */
 interface TransactionRow {
   row: JsonObject;
@@ -320,6 +321,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private readonly holder: InstanceHolder;
   /** The last instances made under a uuid they were given, until one is saved or the store tells of that uuid (`createInstance`). */
   private readonly made = new Map<Uuid, Record_>();
+  /** The instances that are being stored as new records, each with what is stored of it (`insertNow`). */
+  private readonly making = new Map<Uuid, { instance: Record_; record?: JsonObject }>();
   /**
    * Per instance with a save on its way: the stored values it has taken since (`adoptCommitted`). That it holds one and not
    * what was saved is none of the application's doing.
@@ -402,7 +405,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     this.pending = txGuard?.pending ?? new PendingWrites(backend);
     this.holder = {
       model: modelName,
-      forget: (uuid, write) => this.forget(uuid, write),
+      forget: (uuid, write, gaveWay) => this.forget(uuid, write, gaveWay),
       settle: (uuid, write, stored) => this.settleWrite(uuid, write, stored),
       asStored: (uuid, write, record, known) => this.asStored(uuid, write, record, known)
     };
@@ -469,6 +472,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         // moves the baseline below; the cached instance has to move with it, or `get()` serves the old
         // values and the next save of it diffs them as edits against the new baseline — writing them
         // back over the committed ones. The instance's own echo is a no-op here (see `adoptCommitted`).
+        this.serveMade(event.uuid, next);
         const cached = this.cache.getInstance(event.uuid) as Record_ | undefined;
         if (cached && previous) this.adoptCommitted(cached, previous, next);
         // An instance never stored before whose values aren't what was stored lost to another write of its
@@ -590,7 +594,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (baseline === write.baseline) {
       // The change feed hasn't told, which it does before the flush is done: go by the answer, or failing
       // that by what was sent.
-      if (stored === undefined && write.insert) return this.forget(uuid, write); // gave way to the record that is there
+      if (stored === undefined && write.insert) return this.forget(uuid, write, true); // gave way to the record that is there
       now = stored === undefined ? baseline && write.record : (stored ?? undefined);
       if (now) this.cache.setBaseline(uuid, now);
       else if (stored === null) this.cache.deleteBaseline(uuid);
@@ -657,7 +661,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const shown = this.shownRelation(instance, name, property);
     const gap = UNRESOLVED.get(instance)?.get(name);
     if (gap && sameValue(gap.shown, shown)) return gap.stored;
-    return (isNone(instance[name]) && UNLOADED.get(instance)?.[name]) || shown;
+    return (isNone(instance[name]) && unloadedOf(instance)?.[name]) || shown;
   }
 
   /** What the instance shows of it, whatever that stands for. */
@@ -751,8 +755,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     }
     const gaps = UNRESOLVED.get(instance);
     if (gaps?.delete(name) && gaps.size === 0) UNRESOLVED.delete(instance);
-    const row = UNLOADED.get(instance);
-    if (row && isNone(related) && !isNone(row[name])) UNLOADED.set(instance, { ...row, [name]: null }); // (that is it, by now)
+    const row = isNone(related) ? unloadedOf(instance) : undefined;
+    if (row && !isNone(row[name])) setUnloaded(instance, { ...row, [name]: null }); // (that is it, by now)
   }
 
   /** What `instance` shows of a relation stands for what is `stored` of it (`UNRESOLVED`). */
@@ -1009,12 +1013,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       return ((await this.loadMany([uuid], { refresh, includeDeleted: options?.includeDeleted, from }))[0] ?? null) as InferModel<P> | null;
     }
     const cached = this.served(uuid);
-    const loading = cached && Reading.loading(cached);
-    if (loading) {
-      await loading.over(); // (somebody else's read has made it, and it hasn't its relations yet)
-      return this.getHere(uuid, options, from);
-    }
-    if (cached) {
+    if (cached && !Reading.isLoading(cached)) {
       // A cached instance may be soft-deleted (materialized via an `includeDeleted` read) — exclude it
       // from a default `get`, consistent with `list()`.
       if (this.softDelete && (cached as Record_)[this.softDelete.field] != null) return null;
@@ -1131,26 +1130,42 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   /**
    * Store `instance` as a new record, and resolve whether it is. Until then it isn't served: it isn't the record's if it gives way to one
    * that is there, and whoever asks for that is to have that one's values. (One that the application has made of the record, and not saved
-   * yet, goes on to be that.)
+   * yet, goes on to be that.) It is served from the moment on in which the store tells of it, or answers with it, so that whoever reads it
+   * then has the same instance as the caller (`serveMade`).
    */
   private async insertNow(instance: Record_, insert: InsertMode): Promise<boolean> {
-    const { cache } = this;
+    const { cache, making } = this;
     const uuid = String(instance.uuid);
     const { result } = await this.flushOwn(() => {
       const [before, made] = [cache.getInstance(uuid), this.made.get(uuid)];
+      making.set(uuid, { instance });
       this.enqueueSave(instance, { insert, isMade: true });
       if (before) cache.setInstance(uuid, before);
       else cache.deleteInstance(uuid);
       if (made) this.made.set(uuid, made);
-    });
+    }).finally(() => making.delete(uuid));
     const inserted = result.saved.some((change) => change.model === this.modelName && String(change.record.uuid) === uuid);
     if (!inserted) return false;
-    if (cache.getInstance(uuid) !== instance) this.letGo(uuid); // (one that was read just after it was stored)
-    cache.setInstance(uuid, instance as InferModel<P>);
+    if (cache.getInstance(uuid) !== instance) {
+      // One that was read just after it was stored, of what a layer has made of it.
+      this.letGo(uuid);
+      cache.invalidateResults((_, uuids) => uuids.has(uuid));
+      cache.setInstance(uuid, instance as InferModel<P>);
+    }
     return true;
   }
 
-  /** Queue an insert-only write for the next `persist()` (see `create`); returns the new instance. */
+  /** `row` is stored, of a record that wasn't known here: where that is what is being stored as a new one, its instance is served. */
+  private serveMade(uuid: Uuid, row: JsonObject): void {
+    const making = this.making.get(uuid);
+    if (!making?.record || this.cache.getBaseline(uuid) || !this.isSame(making.record, row)) return;
+    if (this.cache.getInstance(uuid) !== making.instance) this.cache.setInstance(uuid, making.instance as InferModel<P>);
+  }
+
+  /**
+   * Queue an insert-only write for the next `persist()` (see `create`); returns the new instance. If that gives way to a record that is
+   * there, a later save of it stores what has been changed on it since, and nothing else.
+   */
   queueCreate(data: Partial<InferModel<P>> = {}, options?: { onConflict?: InsertMode }): InferModel<P> {
     this.assertInsertOnly();
     const there = this.there("queueCreate()");
@@ -1505,7 +1520,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const node = substituteNode(pre.node, this.mirrors);
     let result: { before: JsonObject; after: JsonObject } | null;
     if (this.active?.unit) {
-      result = (await this.patchInTransaction(this.active.unit, node, ops, true))[0] ?? null;
+      result = (await this.patchInTransaction(this.active.unit, node, ops, { everything: true }))[0] ?? null;
     } else {
       const seen = this.baselinesOf([uuid]);
       result = isRewriting(this.backend)
@@ -2138,7 +2153,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const upserting = isUpserting(this.backend) ? this.backend : null;
     const native = upserting && this.scalarOnly(set) && this.scalarOnly(setOnInsert) ? this.nativeUpsertHalves(set, insertData) : null;
     /** The record that was written, and what it was then: by the time it is read again another writer may have removed it. */
-    let written: { uuid?: Uuid; record?: Record_ };
+    let written: { uuid?: Uuid; record?: Record_; stored?: JsonObject };
     if (upserting && native) {
       const named = uuidsNamed(pre.node);
       const showSet = this.overEdits(named?.length === 1 ? named[0] : undefined, set);
@@ -2168,7 +2183,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       written.uuid === undefined
         ? await this.runQuery(plan)
         : await this.loadMany([written.uuid], { refresh: this.readThrough, includeDeleted: true });
-    return (result ?? written.record) as InferModel<P>;
+    return (result ?? written.record ?? (written.stored && this.decodeScalars(written.stored))) as InferModel<P>;
   }
 
   /**
@@ -2197,7 +2212,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     });
     if (!found.row) {
       if (found.made) return found.made;
-      await this.refuseTaken(insertData.uuid, plan, (stored) => this.rowsInTransaction(unit, stored));
+      await this.refuseTaken(insertData.uuid, plan, async (stored) => (await this.askedInTransaction(unit, stored)).rows);
       const made = await this.readInTransaction(unit, plan, ([other]) => (other ? undefined : insert()));
       return made ?? this.upsertNow(match, set, setOnInsert); // (another call of the transaction has made one meanwhile)
     }
@@ -2210,7 +2225,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     }
     const uuid = String(found.row.uuid);
     const showSet = this.overEdits(uuid, set);
-    const [patched] = await this.patchInTransaction(unit, and(parse(plan.where), eq("uuid", uuid)).serialize(), this.upsertOps(set));
+    const its = and(parse(plan.where), eq("uuid", uuid)).serialize();
+    const [patched] = await this.patchInTransaction(unit, its, this.upsertOps(set), { onlyChanges: true });
     showSet();
     // (None: another of its calls has come first.)
     return patched ? (await this.instancesOf([patched.shown]))[0]! : this.upsertNow(match, set, setOnInsert);
@@ -2243,10 +2259,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   private async upsertAsStored(
     backend: Backend & RewritingBackend, plan: QueryPlan, set: Partial<InferModel<P>>, insertData: Record_
-  ): Promise<{ uuid: Uuid; record: Record_ }> {
+  ): Promise<{ uuid: Uuid; record?: Record_; stored?: JsonObject }> {
     const filter = parse(plan.where);
     const ops = this.upsertOps(set);
-    const dirty = dirtyHint(this.patchedFields(ops));
+    const dirty = this.patchedFields(ops);
     const given = typeof insertData.uuid === "string" && insertData.uuid.length > 0 ? insertData.uuid : undefined;
     /** What the store makes of the record: `undefined` where there is none, `null` where it doesn't match. */
     const take = async (uuid: Uuid): Promise<JsonObject | null | undefined> => {
@@ -2256,8 +2272,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       await this.flushOwn(() => backend.queueRewrite(this.modelName, uuid, (stored) => {
         taken = null; // (called again where the store has to start over)
         if (!filter.match(stored)) return null;
-        taken = this.patchRow(copyStored(stored), ops);
-        return dirty && dirty.every((name) => this.sameStored(name, stored[name], (taken as JsonObject)[name])) ? null : { save: taken, dirty };
+        taken = this.patchRow({ ...stored }, ops); // (which replaces fields, whole)
+        return this.isUnchanged(stored, taken, dirty) ? null : { save: taken, dirty };
       }, this.ctx), { ahead: false });
       this.cache.invalidateResults();
       if (taken) await this.catchUp(seen);
@@ -2272,7 +2288,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const [found] = await this.backend.queryUuids({ ...plan, where }, this.ctx);
       if (found !== undefined) {
         const taken = await take(String(found));
-        if (taken) return { uuid: String(found), record: this.decodeScalars(taken) };
+        if (taken) return { uuid: String(found), stored: taken };
         passed.push(String(found));
         if (String(found) === given) isGone = taken === undefined;
         continue;
@@ -2284,7 +2300,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (given === undefined || (await this.insertNow(instance, "ignore"))) return { uuid, record: instance };
       // Another writer has made one of that uuid since.
       const taken = await take(given);
-      if (taken) return { uuid: given, record: this.decodeScalars(taken) };
+      if (taken) return { uuid: given, stored: taken };
       if (taken === null) throw new UniqueConstraintError(this.modelName, ["uuid"]);
       isGone = true;
     }
@@ -2822,16 +2838,51 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private async execute(plan: QueryPlan): Promise<InferModel<P>[]> {
     if (this.mirrors.size > 0) await this.windows?.ready; // registered, and decoding the right fields
     return Reading.of(async (reading) => {
-      const rows = await this.queried(plan);
-      return this.instancesOf(this.latest(this.asWritten(rows), reading.since), undefined, reading);
+      const { rows, since } = await this.queried(plan);
+      return this.upToDate(this.asWritten(rows), since, plan, { reading });
     });
   }
 
   /**
-   * `rows` as far as nothing later is known of them: a record that has been told of since they were asked for is what that says, and is
-   * read again by the next that asks for it. (Both may be so: the store may have been asked before the change, or after a later one.)
+   * `rows`, with which the store has answered `plan`, asked after the event `since`, as instances (`instancesOf`), and none of them older
+   * than what is known of its record: a change may have been told of while the store was asked, or a read that has begun later may be over.
+   * Where that says something else than the row does, either can be the older one. (An event may be late, and has the fields that a save
+   * hasn't written as they were known to who saved it.) So the store is asked for those again, by the same filter: what it answers after it
+   * has told of a change isn't from before that. A few times: more often, the record is written without a pause, and is served as it was
+   * read last, for the next that asks for it to read it again (`materialize`).
+   *
+   * A page is asked for whole: how many there are of it, and which is the last, say where the next one begins. `isAll`: the caller
+   * goes by each of them, also by one that isn't there any more. `known`: others that need no asking.
    */
-  private latest(rows: JsonObject[], since: number): JsonObject[] {
+  private async upToDate(
+    rows: JsonObject[], since: number, plan: QueryPlan,
+    { reading, from, known = [], isAll = false }: { reading: Reading; from?: Repository<P>; known?: JsonObject[]; isAll?: boolean }
+  ): Promise<InferModel<P>[]> {
+    const { unit } = this.active ?? {};
+    const isPage = plan.paging.start > 0 || plan.paging.end !== undefined;
+    let last = since;
+    for (let attempt = 1; !unit && attempt < QUERIED_ATTEMPTS && QueryCache.events !== last; attempt++) {
+      const behind = new Set(rows.filter((row) => this.isBehind(row, last)).map((row) => String(row.uuid)));
+      if (!behind.size) break;
+      last = QueryCache.events;
+      const isWhole = isPage || behind.size > RELOAD_CHUNK;
+      const those: ExpressionNode = { type: "in", property: "uuid", values: [...behind] };
+      const where: ExpressionNode = plan.where.type === "all" ? those : { type: "and", expressions: [plan.where, those] };
+      const found = await this.backend.query(isWhole ? plan : { ...plan, where, order: [] }, this.ctx);
+      for (const row of found) QueryCache.askedFor(row, last);
+      const again = new Map(found.map((row) => [String(row.uuid), row]));
+      const asItIs = (row: JsonObject) => (behind.has(String(row.uuid)) ? (again.get(String(row.uuid)) ?? (isAll ? row : undefined)) : row);
+      rows = isPage ? found : rows.map(asItIs).filter((row) => row !== undefined);
+    }
+    // (In this turn: in the next one, something may be told of again.)
+    return this.instancesOf([...(unit ? this.toldLast(rows, since) : rows), ...known], from, reading, since);
+  }
+
+  /**
+   * For a write-batching transaction, which has asked the store again already (`queried`): `rows` without those that are removed since, and
+   * each as it was told of last.
+   */
+  private toldLast(rows: JsonObject[], since: number): JsonObject[] {
     if (QueryCache.events === since) return rows;
     return this.stillThere(rows, (row) => row, since).map((row) => {
       const told = this.toldSince(String(row.uuid), since);
@@ -2842,8 +2893,23 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /** What is known of the record that is later than the event `since`, if anything is. */
   private toldSince(uuid: Uuid, since: number): JsonObject | undefined {
-    const known = this.cache.getBaseline(uuid);
-    return known && QueryCache.knownSince(known) > since ? known : undefined;
+    const known = this.cache.known(uuid);
+    return known && known.since > since ? known.record : undefined;
+  }
+
+  /** Whether something else is known of the record than `row`, for which the store was asked after the event `since`, and known later. */
+  private isBehind(row: JsonObject, since: number): boolean {
+    const uuid = String(row.uuid);
+    const told = this.toldSince(uuid, since);
+    return told ? !this.isSame(told, row) : this.cache.wasRemovedSince(uuid, since);
+  }
+
+  /** Whether two stored records hold the same in every field of the model. */
+  private isSame(a: JsonObject, b: JsonObject): boolean {
+    return Object.keys(this.properties).every((name) => {
+      const kind = (this.properties[name] as AnyProperty).kind;
+      return kind === "computed" || this.sameValueStored(name, this.storedValue(a, name), this.storedValue(b, name));
+    });
   }
 
   /**
@@ -3033,18 +3099,21 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return found.filter((hit) => !isGone(String(rowOf(hit).uuid)));
   }
 
-  /** Stored rows as tracked instances, their relations loaded: those that are `stillThere`, each as it was known last. */
+  /** Stored rows as tracked instances, their relations loaded: those that are `stillThere`, each as it is by now. */
   private async hydrate(rows: JsonObject[], since: number): Promise<InferModel<P>[]> {
-    return this.instancesOf(this.latest(this.asWritten(rows, since), since));
+    const all: QueryPlan = { model: this.modelName, where: { type: "all" }, order: [], paging: { start: 0 } };
+    return Reading.of((reading) => this.upToDate(this.asWritten(rows, since), since, all, { reading, isAll: true }));
   }
 
-  /** (`reading`: the read that they are part of, if they aren't one by themselves.) */
-  private async instancesOf(rows: JsonObject[], from?: Repository<P>, reading?: Reading): Promise<InferModel<P>[]> {
-    if (!reading) return Reading.of((own) => this.instancesOf(rows, from, own));
+  /** (`reading`: the read that they are part of, if they aren't one by themselves. `since`: the event after which it asked for them.) */
+  private async instancesOf(
+    rows: JsonObject[], from?: Repository<P>, reading?: Reading, since: number = QueryCache.events
+  ): Promise<InferModel<P>[]> {
+    if (!reading) return Reading.of((own) => this.instancesOf(rows, from, own, since));
     // Two phases so every result is in the identity map before any relation loading begins —
     // that is what makes the eager cross-repository loading below cycle-safe.
     rows = this.withOwn(rows);
-    const instances = rows.map((row) => this.materialize(row, reading));
+    const instances = rows.map((row) => this.materialize(row, reading, since));
     try {
       await this.loadRelationsForBatch(instances, rows, reading, from);
     } catch (error) {
@@ -3090,7 +3159,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // has to be mapped through the mirror too — otherwise a windowed field would be projected under
     // the name the store doesn't hold it under and come back empty.
     const project = neededFields(selection).map((field) => this.mirrors.get(field) ?? field);
-    const rows = this.asWritten(await this.queried({ ...effective, project }));
+    const rows = this.asWritten((await this.queried({ ...effective, project })).rows);
     return this.loadProjectedBatch(rows, selection);
   }
 
@@ -3147,7 +3216,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (this.mirrors.size > 0) await this.windows?.ready;
     const project = neededFields(selection).map((field) => this.mirrors.get(field) ?? field);
     const plan = { model: this.modelName, where, order: [] as SortKey[], paging: { start: 0 }, project };
-    const rows = this.asWritten(await this.queried(plan));
+    const rows = this.asWritten((await this.queried(plan)).rows);
     const loaded = await this.loadProjectedBatch(rows, selection);
     return new Map(loaded.map((instance) => [String(instance.uuid), instance]));
   }
@@ -3579,6 +3648,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const unit = this.active?.unit;
     const from = unit && !refresh ? options.from : undefined;
     const known: JsonObject[] = [];
+    const joined: Record_[] = [];
     for (const uuid of uuids) {
       const cached = this.served(uuid) as Record_ | undefined;
       // A read through asks the store, except for an instance with a write queued here and not yet
@@ -3586,30 +3656,35 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (cached && refresh && (unit || !this.hasQueuedWrite(uuid))) {
         missing.push(uuid);
       } else if (!cached && from?.served(uuid) && from.cache.getBaseline(uuid)) {
-        known.push(from.cache.getBaseline(uuid)!);
+        const { record, since } = from.cache.known(uuid)!;
+        QueryCache.askedFor(record, since);
+        known.push(record);
       } else if (cached) {
         if (this.softDelete && !includeDeleted && cached[this.softDelete.field] != null) continue; // deleted → excluded
-        reading.meets(cached);
+        if (reading.joins(cached)) joined.push(cached);
         resolved.set(uuid, cached);
       } else missing.push(uuid);
     }
+    if (joined.length) await this.loadRelationsOf(joined, reading, from);
 
     if (missing.length > 0 || known.length > 0) {
       if (this.mirrors.size > 0) await this.windows?.ready;
       const where = this.liveWhere(inList("uuid", missing).serialize(), includeDeleted);
       const plan: QueryPlan = { model: this.modelName, where, order: [], paging: { start: 0 } };
-      const read = !missing.length ? [] : unit ? await this.rowsInTransaction(unit, plan) : await this.backend.query(plan, this.ctx);
-      const rows = [...this.latest(read, reading.since), ...this.asWritten(known)];
-      const created = (await this.instancesOf(rows, from, reading)) as Record_[];
+      let since = QueryCache.events;
+      let read: JsonObject[] = [];
+      if (missing.length && unit) ({ rows: read, since } = await this.askedInTransaction(unit, plan));
+      else if (missing.length) read = await this.backend.query(plan, this.ctx);
+      const created = (await this.upToDate(read, since, plan, { reading, from, known: this.asWritten(known) })) as Record_[];
       for (const instance of created) {
         // Removed here and not yet persisted (a soft delete stamps the marker): not served.
         if (this.softDelete && !includeDeleted && instance[this.softDelete.field] != null) continue;
         resolved.set(String(instance.uuid), instance);
       }
       // One that is read again and the store no longer returns (removed, or soft-deleted, elsewhere) isn't served.
-      const found = new Set(rows.map((row) => String(row.uuid)));
+      const found = new Set(created.map((instance) => String(instance.uuid)));
       for (const uuid of missing) {
-        if (found.has(uuid) || this.toldSince(uuid, reading.since)) continue; // (or it has been made since)
+        if (found.has(uuid) || this.toldSince(uuid, since)) continue; // (or it has been made since)
         if (refresh || (this.unread.has(uuid) && !this.hasQueuedWrite(uuid))) this.evict(uuid);
         this.unread.delete(uuid);
       }
@@ -3627,15 +3702,19 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * Read again into a cached instance, a field edited here and not yet saved keeps the edit, as for a write
    * committed elsewhere (`adoptCommitted`): it no longer holds what the store held when last read (the
    * baseline). Every other field takes the stored value. `row` may be the write baseline itself, where that is later than what was
-   * read (`latest`). `reading`: the read that goes on to load the relations.
+   * read (`toldLast`). `reading`: the read that goes on to load the relations. `since`: the event after which it has asked for
+   * the row. Where something else has been told of the record after that all the same, the next that asks for it reads it again.
    */
-  private materialize(row: JsonObject, reading: Reading): Record_ {
+  private materialize(row: JsonObject, reading: Reading, since: number): Record_ {
     const uuid = String(row.uuid);
+    if (this.making.size) this.serveMade(uuid, row);
     const known = this.cache.getBaseline(uuid);
     let instance = this.cache.getInstance(uuid) as Record_ | undefined;
     const was = instance && known;
     const isNew = !instance;
     let isOvertaken = false;
+    /** Whether it has relations that don't show what is stored, and that nobody has looked for yet. */
+    let isBehind = this.unread.has(uuid) && instance !== undefined && !!UNRESOLVED.get(instance)?.size;
     if (!instance) {
       instance = { uuid };
       this.cache.setInstance(uuid, instance as InferModel<P>);
@@ -3647,8 +3726,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // A freshly-loaded row is confirmed backend truth — record it as the write baseline (§12) even
     // when no change event fired for it (e.g. its first-ever load in this process).
     if (row !== known) {
-      this.cache.setBaseline(uuid, row);
-      this.unread.delete(uuid);
+      let asked = QueryCache.askedSince(row) ?? since;
+      if (QueryCache.events !== asked && this.isBehind(row, asked)) this.unread.add(uuid);
+      else {
+        this.unread.delete(uuid);
+        if (known) asked = Math.max(asked, this.cache.knownSince(uuid)); // (told of just that, if later)
+      }
+      this.cache.setBaseline(uuid, row, asked);
     }
 
     for (const name of Object.keys(this.properties)) {
@@ -3675,18 +3759,22 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         const stored = row[name] ?? none;
         if (isNew) {
           instance[name] = none;
-          if (!isNone(stored)) UNLOADED.set(instance, row);
-        } else if (!was) this.standFor(instance, name, property, stored);
-        else if (!this.sameStored(name, was[name] ?? none, stored)) {
-          isOvertaken = true;
+          isBehind ||= !isNone(stored);
+        } else if (!was) {
+          this.standFor(instance, name, property, stored);
+          isBehind = true;
+        } else if (!this.sameStored(name, was[name] ?? none, stored)) {
+          isOvertaken = isBehind = true;
           if (!this.editedSince(instance, was, name, property)) this.standFor(instance, name, property, stored);
         }
       }
     }
+    if (isNew) {
+      if (isBehind) reading.loads(instance, row);
+    } else if (isBehind || unloadedOf(instance)) reading.loads(instance);
+    else reading.reads(instance);
     const isGoneBy = this.liveListeners.size > 0 || this.cache.resultCount > 0;
     if (isOvertaken && isGoneBy && row !== known && !this.overtaken.has(uuid)) this.overtaken.set(uuid, known!);
-    if (UNLOADED.has(instance) || UNRESOLVED.get(instance)?.size) reading.loads(instance);
-    else if (!isNew) reading.meets(instance);
     this.applyComputed(instance);
     return instance;
   }
@@ -3918,9 +4006,14 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const load = ([name, property]: (typeof this.relations)[number]) =>
       this.loadRelationBatched(name, property, instances, rows, late, reading, from);
     await Promise.all(this.relations.map(load));
-    for (const instance of instances) UNLOADED.delete(instance);
+    for (const instance of instances) setUnloaded(instance);
     // (Those that reference others by now than when the rows were read: they show the rest of that already.)
-    const known = [...late].flatMap((instance) => {
+    await this.loadRelationsOf([...late], reading, from);
+  }
+
+  /** `loadRelationsForBatch` for those of `instances` that are served, by what is known of their records. */
+  private async loadRelationsOf(instances: Record_[], reading: Reading, from?: Repository<P>): Promise<void> {
+    const known = instances.flatMap((instance) => {
       const now = this.knownOf(instance);
       return now ? [[instance, now] as const] : [];
     });
@@ -4010,8 +4103,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   private staysAsIs(instance: Record_, name: string, property: AnyProperty, row: JsonObject, late: Set<Record_>): boolean {
     const now = this.knownOf(instance);
-    if (!now) return !EMBEDDED.has(instance) && !UNLOADED.has(instance);
-    if (UNLOADED.has(instance) && now[name] === row[name] && isNone(instance[name])) return false; // (as nearly all are, read first)
+    if (!now) return !EMBEDDED.has(instance) && !unloadedOf(instance);
+    if (isNone(instance[name]) && now[name] === row[name] && unloadedOf(instance)) return false; // (as nearly all are, read first)
     const none: JsonValue = property.kind === "relationToMany" ? [] : null;
     if (this.editedSince(instance, now, name, property)) return true;
     if (this.sameStored(name, now[name] ?? none, row[name] ?? none)) return false;
@@ -4234,8 +4327,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private referTo(instance: Record_, name: string, related: Record_, own: Record_): void {
     const held = instance[name];
     if (related === own) return;
-    if (Array.isArray(held)) held.splice(held.indexOf(related), 1, own);
-    else instance[name] = own;
+    // (Another list: the one it holds is the application's own.)
+    instance[name] = Array.isArray(held) ? held.map((one) => (one === related ? own : one)) : own;
   }
 
   /**
@@ -4258,6 +4351,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // An insert is of the whole record: the one the baseline is of is gone.
     const changed = insert ? undefined : (dirty ?? undefined);
     const queued: QueuedWrite = { record: copyStored(record), dirty: changed, insert, baseline, instance, guest };
+    const making = this.making.get(uuid);
+    if (making?.instance === instance) making.record = queued.record;
     if (guest) this.outlived.delete(guest.instance);
     const since = isMade && !changed ? [] : undefined;
     if (active && guest) queued.undo = noteEdits(this.saves, guest.instance, guest.edits);
@@ -4507,12 +4602,17 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (this.active && !this.removed.has(uuid)) this.removed.set(uuid, false);
   }
 
-  /** What was queued of the record isn't stored: its instance has values the store doesn't, and isn't served any more. */
-  private forget(uuid: Uuid, write?: QueuedWrite): void {
+  /**
+   * What was queued of the record isn't stored: its instance has values the store doesn't, and isn't served any more. (`gaveWay`: it was to
+   * be a new one, and there is one of that uuid.)
+   */
+  private forget(uuid: Uuid, write?: QueuedWrite, gaveWay = false): void {
     const held = this.cache.getInstance(uuid) as Record_ | undefined;
     const instance = !write?.instance || write.instance === held ? held : undefined; // (another one hasn't those values: `insertNow`)
     if (instance) this.cache.deleteInstance(uuid);
     this.cache.invalidateResults();
+    // (The record that is there is somebody else's: what is changed on this one from now on is stored of it, and nothing else that it has.)
+    if (gaveWay && write?.instance && !this.active) LOOSE.set(write.instance, { shown: write.record });
     if (!this.active) return;
     for (const { undo } of [...(write?.saves ?? (write ? [write] : []))].reverse()) undo?.();
     if (instance && write?.baseline) LOOSE.set(instance, { shown: write.baseline }); // (what was saved of it is a change that isn't)
@@ -4582,7 +4682,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     }
     for (const [uuid, instance] of [...this.cache.instanceEntries()] as Array<[Uuid, Record_]>) {
       // (One that somebody else has removed while this was being stored is told of to `outer` alone.)
-      const isGone = cache.wasRemovedSince(uuid, QueryCache.knownSince(this.cache.getBaseline(uuid) ?? {}));
+      const isGone = cache.wasRemovedSince(uuid, this.cache.knownSince(uuid));
       if (!isGone && (outer.active || this.handed.has(instance))) this.moveTo(outer, instance);
       if (cache.getInstance(uuid) === instance) continue;
       this.letGo(uuid);
@@ -4632,7 +4732,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     LOOSE.delete(instance);
     this.referOver(outer, instance);
     // (The later of the two is what the record is by now.)
-    if (shown && known && QueryCache.knownSince(known) > QueryCache.knownSince(shown)) outer.adoptCommitted(instance, shown, known);
+    if (shown && known && outer.cache.knownSince(uuid) > this.cache.knownSince(uuid)) outer.adoptCommitted(instance, shown, known);
     else if (shown) outer.cache.setBaseline(uuid, shown);
     if (this.unread.has(uuid)) outer.unread.add(uuid);
     return instance;
@@ -4725,8 +4825,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   /** The last that is known here of the record as it is stored. */
-  known(uuid: Uuid): JsonObject | undefined {
-    return this.cache.getBaseline(uuid);
+  known(uuid: Uuid): Known | undefined {
+    return this.cache.known(uuid);
   }
 
   /** Note a write of a transaction that commits in what its flush carries, as a save of this repository's (`StoreQueue.told`). */
@@ -4890,8 +4990,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * the transaction, which commits it with the rest or drops it. What another writer changes between the read and the
    * commit is found out there: for what the patches went by of it, the unit keeps (`UnitOfWork.rely`).
    */
-  private async readInTransaction<T>(unit: UnitOfWork, plan: QueryPlan, use: (rows: TransactionRow[]) => T): Promise<T> {
-    const found = await this.queried({ ...plan, paging: { start: 0 } });
+  private async readInTransaction<T>(unit: UnitOfWork, plan: QueryPlan, use: (rows: TransactionRow[], since: number) => T): Promise<T> {
+    const { rows: found, since } = await this.queried({ ...plan, paging: { start: 0 } });
     const read = new Map<string, JsonObject | undefined>(found.map((row) => [String(row.uuid), row]));
     const uuids = uuidsNamed(plan.where);
     const named = uuids && new Set(uuids);
@@ -4910,7 +5010,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       for (const uuid of unread) read.set(uuid, undefined);
       for (let at = 0; at < unread.length; at += RELOAD_CHUNK) {
         const those: ExpressionNode = { type: "in", property: "uuid", values: unread.slice(at, at + RELOAD_CHUNK) };
-        const rows = await this.queried({ model: this.modelName, where: those, order: [], paging: { start: 0 } });
+        const { rows } = await this.queried({ model: this.modelName, where: those, order: [], paging: { start: 0 } });
         for (const row of rows) read.set(String(row.uuid), row);
       }
     }
@@ -4925,12 +5025,15 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const row = stored ? withFields(stored, write.record, write.dirty!) : write.record;
       if (where!.match(row)) rows.push({ row: copyStored(row), now, stored, own: stored && new Set(write.dirty) });
     }
-    return use(plan.paging.end !== undefined ? rows.slice(0, plan.paging.end) : rows);
+    return use(plan.paging.end !== undefined ? rows.slice(0, plan.paging.end) : rows, since);
   }
 
   /** The stored rows `plan` matches, as the transaction sees them (`readInTransaction`), and as they are now. */
-  private rowsInTransaction(unit: UnitOfWork, plan: QueryPlan): Promise<JsonObject[]> {
-    return this.readInTransaction(unit, plan, (rows) => rows.map(({ row, now }) => (now ? this.asWritten([now])[0]! : row)));
+  private askedInTransaction(unit: UnitOfWork, plan: QueryPlan): Promise<Asked> {
+    return this.readInTransaction(unit, plan, (rows, since) => ({
+      rows: rows.map(({ row, now }) => (now ? this.asWritten([now])[0]! : row)),
+      since
+    }));
   }
 
   /**
@@ -4938,13 +5041,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * of the records while it is asked, what it has found may be from before that, and it is asked again. (A few times: more often, the
    * record is written without a pause, and what is found is about as it is.)
    */
-  private async queried(plan: QueryPlan): Promise<JsonObject[]> {
+  private async queried(plan: QueryPlan): Promise<Asked> {
     for (let attempt = 1; ; attempt++) {
       const since = QueryCache.events;
       const rows = await this.backend.query(plan, this.ctx);
-      if (!this.active?.unit || QueryCache.events === since || attempt === QUERIED_ATTEMPTS) return rows;
+      if (!this.active?.unit || QueryCache.events === since || attempt === QUERIED_ATTEMPTS) return { rows, since };
       const isChanged = (uuid: Uuid) => this.toldSince(uuid, since) !== undefined || this.cache.wasRemovedSince(uuid, since);
-      if (!rows.some((row) => isChanged(String(row.uuid)))) return rows;
+      if (!rows.some((row) => isChanged(String(row.uuid)))) return { rows, since };
     }
   }
 
@@ -4977,18 +5080,20 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * and checked before any is queued, and queue them into it. Resolves the rows before and after, and as they are to be `shown`: with what
    * others have written of them since the transaction first read them. It goes by the fields that the
    * filter and the ops read, by `everything` where the caller is given the records: the commit holds the stored ones to that.
+   * (`onlyChanges`: a record that has all of it already isn't written.)
    */
   private patchInTransaction(
-    unit: UnitOfWork, where: ExpressionNode, ops: Record<string, PatchOp>, everything = false
+    unit: UnitOfWork, where: ExpressionNode, ops: Record<string, PatchOp>, { everything = false, onlyChanges = false } = {}
   ): Promise<Array<{ before: JsonObject; after: JsonObject; shown: JsonObject }>> {
-    const dirty = dirtyHint(this.patchedFields(ops));
+    const written = this.patchedFields(ops);
     const goneBy = everything ? undefined : fieldsGoneBy(where, this.computedFrom(ops));
     return this.readInTransaction(unit, { model: this.modelName, where, order: [], paging: { start: 0 } }, (rows) => {
       const patched = rows.map(({ row, now }) => ({ before: copyStored(row), after: this.patchRow(row, ops), shown: now ?? row }));
-      patched.forEach(({ after }, i) => {
+      patched.forEach(({ before, after }, i) => {
         this.relyOn(unit, rows[i]!, goneBy);
+        if (!written.length || (onlyChanges && this.isUnchanged(before, after, written))) return; // else the rest would be written back
         if (rows[i]!.now) this.stored.set(String(after.uuid), rows[i]!.now);
-        unit.atOnce(() => this.backend.save(this.modelName, after, this.ctx, dirty));
+        unit.atOnce(() => this.backend.save(this.modelName, after, this.ctx, written));
       });
       this.cache.invalidateResults();
       return patched;
@@ -5010,6 +5115,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       allBut: fields ? undefined : own,
       same: (field, a, b) => this.sameValueStored(field, a, b)
     });
+  }
+
+  /** Whether two stored records hold the same in these `fields`. */
+  private isUnchanged(a: JsonObject, b: JsonObject, fields: readonly string[]): boolean {
+    return fields.every((name) => this.sameStored(name, a[name], b[name]));
   }
 
   /** The top-level fields whose stored values `ops` compute from. (What a portable index keeps is computed from what they write.) */
