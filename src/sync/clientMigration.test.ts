@@ -79,8 +79,8 @@ describe.each(MODES)("edits made offline before a migration [%s]", (mode) => {
     ["SQLite", () => new SQLiteBackend(new DatabaseSync(":memory:"))]
   ];
 
-  /** A device edits "old" and makes "new" with the first schema, migrates, and syncs with a server of the second. */
-  async function upgraded(local: Backend, schemas: [PropertyMap, PropertyMap], first: JsonObject, edit: JsonObject, migration: Migration) {
+  /** Devices of one server, and what their `onRejected` heard. */
+  function fleet() {
     const target = new BackendSyncTarget(new InMemoryBackend(), { compareAndSet: mode === "based" });
     const heard: string[] = [];
     const device = async (nodeId: string, store: Backend, properties: PropertyMap, migrations: Migration[] = []) => {
@@ -100,6 +100,12 @@ describe.each(MODES)("edits made offline before a migration [%s]", (mode) => {
       };
       return { backend, items, rows, change, sync: () => backend.reconcile(ctx) };
     };
+    return { device, heard };
+  }
+
+  /** A device edits "old" and makes "new" with the first schema, migrates, and syncs with a server of the second. */
+  async function upgraded(local: Backend, schemas: [PropertyMap, PropertyMap], first: JsonObject, edit: JsonObject, migration: Migration) {
+    const { device, heard } = fleet();
     const before = await device("A", local, schemas[0]);
     await before.items.create({ uuid: "old", ...first } as never);
     await before.items.create({ uuid: "gone", ...first } as never);
@@ -170,4 +176,57 @@ describe.each(MODES)("edits made offline before a migration [%s]", (mode) => {
     const { heard, migrated, other } = await upgraded(store(), [properties, properties], { code: 7, name: "a" }, { code: 12 }, migration);
     expect({ heard, migrated, other }).toEqual({ heard: [], migrated: [], other: [{ uuid: "old", code: 7, name: "a" }] });
   });
+
+  const reshaped: Array<[string, [PropertyMap, PropertyMap], JsonObject, Migration, JsonObject]> = [
+    [
+      "a field renamed",
+      [{ name: text(), note: text() }, { fullName: text(), note: text() }],
+      { name: "Ada" },
+      { name: "0001_full_name", up: (m) => m.renameField("Item", "name", "fullName", "text") },
+      { fullName: "Ada" }
+    ],
+    [
+      "a field of another type",
+      [{ code: integer(), note: text() }, { code: text(), note: text() }],
+      { code: 7 },
+      { name: "0001_code", up: (m) => m.retypeField("Item", "code", "integer", "text") },
+      { code: "7" }
+    ],
+    [
+      "transformed",
+      [{ cents: integer(), note: text() }, { cents: integer(), note: text() }],
+      { cents: 5 },
+      { name: "0001_cents", transforms: { cents: (row) => ({ ...row, cents: Number(row.cents) * 100 }) }, up: (m) => m.transform("Item", "cents", ["cents"]) },
+      { cents: 500 }
+    ]
+  ];
+  it.each(stores.flatMap(([name, store]) => reshaped.map((one) => [one[0], name, store, ...one.slice(1)] as const)))(
+    "and a record that is synced and that nobody edits stays as the migration has made it (%s, %s)",
+    async (_what, _name, store, ...rest) => {
+      const [schemas, first, migration, made] = rest as unknown as [[PropertyMap, PropertyMap], JsonObject, Migration, JsonObject];
+      const { device, heard } = fleet();
+      const local = (store as () => Backend)();
+      const before = await device("A", local, schemas[0]);
+      await before.items.create({ uuid: "old", ...first, note: "n" } as never);
+      await before.sync();
+      await before.sync();
+      // The server's log has the record in its old shape, and each session's first pull reads that again.
+      for (let session = 0; session < 2; session++) {
+        const after = await device("A", local, schemas[1], [migration]);
+        expect(await after.rows()).toEqual([{ uuid: "old", ...made, note: "n" }]);
+        await after.sync();
+        expect(await after.rows()).toEqual([{ uuid: "old", ...made, note: "n" }]);
+      }
+      const last = await device("A", local, schemas[1], [migration]);
+      await last.sync();
+      await last.change("old", { note: "edited" });
+      await last.sync();
+      const edited = [{ uuid: "old", ...made, note: "edited" }];
+      expect([await last.rows(), heard]).toEqual([edited, []]);
+      if (mode === "field") return; // (only the note is pushed, and laid over what the log has)
+      const fresh = await device("C", new InMemoryBackend(), schemas[1]);
+      await fresh.sync();
+      expect(await fresh.rows()).toEqual(edited);
+    }
+  );
 });

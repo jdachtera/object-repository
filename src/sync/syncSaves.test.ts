@@ -16,7 +16,7 @@ import { RepositoryManager } from "../repository/RepositoryManager.js";
 import type { SyncMerge } from "./BackendSyncTarget.js";
 import { InMemorySyncTarget } from "./InMemorySyncTarget.js";
 import { SyncBackend, type SyncBackendOptions } from "./SyncBackend.js";
-import { MODES, NOTE, open, serve, settle } from "./replicas.testutil.js";
+import { MODES, NOTE, open, serve, settle, withClock } from "./replicas.testutil.js";
 
 let databases = 0;
 const STORES: Record<string, () => Backend> = {
@@ -214,3 +214,70 @@ describe("two tabs in one of which a transaction is committed", () => {
   });
 });
 
+describe.each(MODES)("an edit of two fields, one of which the server refuses [%s]", (mode) => {
+  const policy = { write: (_model: string, record: Record<string, unknown>) => record.body !== "bad" };
+  type Notes = ReturnType<typeof open>["notes"];
+  type Local = Record<string, unknown>;
+  /** What `onRejected` does with it at once: put all that the user had back, or only the refused field right. */
+  const corrections: Record<string, (notes: Notes, local: Local) => Promise<unknown>> = {
+    "a save of what the user had": async (notes, local) => {
+      const note = (await notes.get("n1"))!;
+      notes.save(Object.assign(note, { title: local.title, body: "good" }));
+      await notes.persist();
+    },
+    "a save of the refused field alone": async (notes) => {
+      const note = (await notes.get("n1"))!;
+      note.body = "good";
+      notes.save(note);
+      await notes.persist();
+    },
+    "a patch": (notes, local) => notes.patch("n1", { title: local.title as string, body: "good" })
+  };
+  const cases = Object.keys(STORES).flatMap((store) => Object.keys(corrections).map((how) => [how, store] as const));
+
+  it.each(cases)("is corrected by onRejected at once with %s (%s)", async (how, store) => {
+    const { remote } = serve(mode, { adapter: { policy } });
+    const corrected: Array<Promise<unknown>> = [];
+    const onRejected: SyncBackendOptions["onRejected"] = ({ local }) => void corrected.push(corrections[how]!(a.notes, local!));
+    const a = open(remote, "A", mode, { local: STORES[store]!(), sync: { onRejected } });
+    const b = open(remote, "B", mode);
+    await a.notes.create({ uuid: "n1", title: "0", body: "0", tag: "0" });
+    await settle([a, b], 1);
+    await a.edit("n1", { title: "mine", body: "bad" });
+    await a.sync();
+    await Promise.all(corrected);
+    await settle([a, b]);
+    expect(corrected).toHaveLength(1);
+    expect(await a.rows()).toEqual(await b.rows());
+    const [note] = await a.rows();
+    expect(note).toMatchObject({ body: "good", tag: "0" });
+    // Until what the server has is stored, the instance shows the refused edit: assigning the title again changes nothing there, and only
+    // the whole-record modes count it as changed. After that (in memory `get()` answers so late) it shows the server's.
+    const isLate = store === "in memory";
+    const isWhole = how === "a patch" || (how === "a save of what the user had" ? mode !== "field" || isLate : mode !== "field" && !isLate);
+    expect(note!.title).toBe(isWhole ? "mine" : "0");
+  });
+});
+
+describe.each(["plain", "based"] as const)("a device in %s mode beside one that syncs field by field", (mode) => {
+  it("keeps none of the versions its fields had, and goes by its own edit once it does so too", async () => {
+    const { remote } = serve(mode);
+    const old = open(remote, "A", mode);
+    const updated = open(remote, "B", "field");
+    await updated.notes.create({ uuid: "n1", title: "0", body: "0" });
+    await settle([updated, old]);
+    await updated.edit("n1", { body: "1" });
+    await settle([updated, old]);
+    // Both edit the title, this one last.
+    await updated.edit("n1", { title: "earlier" });
+    await withClock(1_000, () => old.edit("n1", { title: "later" }));
+    await settle([updated, old]);
+    const after = open(remote, "A", "field", { local: old.local });
+    const fresh = open(remote, "C", "field");
+    await settle([after, updated, fresh]);
+    await withClock(2_000, () => after.edit("n1", { body: "2" }));
+    await settle([after, updated, fresh]);
+    const expected = [{ uuid: "n1", title: "later", body: "2" }];
+    expect([await after.rows(), await updated.rows(), await fresh.rows()]).toEqual([expected, expected, expected]);
+  });
+});
