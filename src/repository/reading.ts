@@ -12,7 +12,8 @@ interface Loading {
 const LOADING = new WeakMap<object, Loading>();
 /**
  * How many may load them beside each other. A backend of one's own may ask for a record by the same manager while it is asked for what
- * that references: it is answered at some point.
+ * that references: it is answered at some point. (So, with more reads at once than that of what nobody has loaded yet, one can be answered
+ * an instance before its relations are there.)
  */
 const MOST_JOINED = 100;
 

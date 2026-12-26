@@ -2194,7 +2194,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * leaves out (`and(eq("uuid", id), eq("owner", me))`, and it is somebody else's), it is a `UniqueConstraintError`.
    *
    * On a backend with an atomic upsert (Mongo; a server, after the `handshake`) this is one store operation, for scalar fields.
-   * On the other built-in stores a record that is found takes `set` as it stands when that is written, if it still matches then.
+   * On the other built-in stores a record that is found takes `set` as it stands when that is written, if it still matches then. One
+   * that has all of it already isn't written, or locked, unless there is an `updatedAt` to set.
    * Two at once that find none both insert one, though: match by `uuid`, or make the key a `unique` field so that the
    * store rejects the duplicate. With a relation in `set`, and through a layer that can't have the store compute a write
    * (`SyncBackend`, `HooksBackend`, `PolicyBackend`), it is read-then-write.

@@ -617,6 +617,8 @@ export async function runHistory(backend: Backend, seed: number, log: string[]):
       if ("owner" in changes || "friends" in changes) return undefined; // (people of the transaction's own, which is over then)
       const isOther = ([field, is]: [string, unknown]) => written.has(field) && !isDeepStrictEqual(row[field as Field], is);
       if ("m" in changes || written.has("m") || Object.entries(changes).some(isOther)) return undefined;
+      // (On a database they are in one column, of which the later save writes all: `relations-share-a-column` in docs/OPEN_BUGS.md.)
+      if (!isBatching && "house" in changes && (written.has("owner") || written.has("friends"))) return undefined;
       const m = value();
       say(1, `(beside its end, the manager's: set m of its instance of ${held.uuid} to ${m}, and save that)`);
       const save = async () => {

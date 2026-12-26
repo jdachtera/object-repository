@@ -13,7 +13,7 @@ import { commandClient, isChangeDeliverable, type CommandClient, type CommandMap
 import type { Transport } from "../core/Transport.ts";
 import type { Expression } from "../expressions/Expression.ts";
 import type { ExpressionNode } from "../core/QueryPlan.ts";
-import type { Context, JsonObject, SchemaVersioning } from "../core/types.ts";
+import type { Context, JsonObject, SchemaVersioning, Uuid } from "../core/types.ts";
 import { RESERVED_RECORD_FIELDS, SYSTEM_CONTEXT } from "../core/types.ts";
 import type { AnyProperty, PropertyMap } from "../properties/infer.ts";
 import type { ScalarProperty } from "../properties/ScalarProperty.ts";
@@ -35,6 +35,7 @@ import {
 } from "./txContext.ts";
 import { ObjectRepositoryError, REMOVAL_CONDITION, RemoteError, RemovalConditionError, TransactionConflictError } from "../core/errors.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
+import { withFields } from "../backends/util/ontoStored.ts";
 import { foldMistypedFilter } from "./storedForm.ts";
 
 /**
@@ -567,13 +568,19 @@ export class RepositoryManager {
       // along with the flush of others isn't to be lost for this one.
       if (checks.length && !(alone && isChecking(backend))) await this.compare(checks);
       const queue = () => {
+        const known = (model: string, uuid: Uuid) => laterOf(this.registry.get(model)?.known(uuid), active.repositories.get(model)?.known(uuid));
         // For those who hear of its writes (`StoreQueue.told`), they are the manager's: its repositories go on hearing of the records.
+        // Each as it is sent (`replay`): by the fields it doesn't write, too, an event is known to be its own.
         for (const model of active.repositories.keys()) {
-          for (const [uuid, write] of unit.rows(model)) if (write) this.registry.get(model)!.noteCommitted(taken, uuid, write);
+          for (const [uuid, write] of unit.rows(model)) {
+            const stored = write?.dirty && known(model, uuid);
+            const sent = stored ? { ...write, record: withFields(stored, write.record, write.dirty!) } : write;
+            if (sent) this.registry.get(model)!.noteCommitted(taken, uuid, sent);
+          }
         }
         flying.add(taken);
         if (isChecking(backend)) for (const { model, uuid, check, ctx } of checks) backend.queueCheck(model, uuid, check, ctx);
-        unit.replay((model, uuid) => laterOf(this.registry.get(model)?.known(uuid), active.repositories.get(model)?.known(uuid)));
+        unit.replay(known);
         isSent = true;
       };
       await (alone ? flushAlone(backend, queue, this.ctx) : repository.persistWith(queue));

@@ -357,7 +357,11 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
   `rejected` with the server's current version of the record (once for each record); the rest of the push goes
   through. `SyncBackend` drops the refused change from its outbox, takes the server's version (or drops
   its copy if the server has none it may see), and calls `onRejected`, whose `local` is the refused record as the
-  user had it: the place to keep it for them. An edit that waits to be stored meanwhile is laid over that version. Earlier
+  user had it: the place to keep it for them. To store it again with what was wrong put right, name all of it in a patch,
+  `notes.patch(uuid, { title: local.title, body: corrected })`. While the hook is called, the record's instance still shows
+  the refused edit, so a `save()` made at once can't tell what differs from the server's version: without `fieldLevel` it is of
+  all the fields in which the refused record does, and with it only of those the hook changes on the instance.
+  An edit that waits to be stored meanwhile is laid over the server's version. Earlier
   edits of the record still queued stay on the device and go on their own (not in based mode, which pushes one change per
   record, nor where pushes are `atomic`: the device is then back at what the server has). A change refused only for its stamp
   (`VERSION_AHEAD`) keeps the edit and is pushed again under a new stamp. So are those queued of the record since, and before

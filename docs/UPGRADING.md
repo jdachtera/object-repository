@@ -138,6 +138,12 @@ What an application on 3.0.0-rc.9 meets:
   whole record has to set the fields.
 - **A `create()` or `queueCreate()` that gave way** to a record that was there leaves an instance whose later save stores only what
   has been changed on it since. It wrote over the whole record. To have that, read the record, set all of its fields and save it.
+  Given another uuid, or once that record is removed, it is stored whole.
+- **Saves over a `SyncBackend`** without `fieldLevel` write the fields they changed into the record as it is stored by then, from
+  3.0.0-rc.12 too, where they stored the whole record as its instance had it. One that `onRejected` makes at once is also of the
+  fields in which the refused record differs from the server's, as it was; one made later is of what it changes on the
+  server's version. To store what the user had with the refused field put right, name both in a `patch()`: that holds at any
+  time and in every mode ([sync.md](sync.md#guarantees--limits)).
 - **Two managers over one store:** `create()`, `upsert()` and `removeWhere()` of one no longer store what another has saved
   and not persisted. Call `persist()` on the manager that saved it.
 - **A removal that a `write` rule refuses** is told by `persist()`, not by `remove()`: the rule is asked about the stored

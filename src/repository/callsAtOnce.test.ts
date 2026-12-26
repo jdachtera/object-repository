@@ -18,6 +18,8 @@ import { SYSTEM_CONTEXT, type JsonObject } from "../core/types.js";
 import type { Backend, JoiningBackend, TextSearchingBackend } from "../core/Backend.js";
 import type { ExpressionNode } from "../core/QueryPlan.js";
 
+const { AsyncLocalStorage } = process.getBuiltinModule("node:async_hooks") as typeof import("node:async_hooks");
+
 const engines = useEngines("cao_");
 withD1(engines);
 withReplicaSet(engines);
@@ -246,6 +248,23 @@ describe("writing a record", () => {
       expect([n, m, await stored(uuid)]).toEqual([2, 2, { n: 2, m: 2, others: [] }]);
     }
   });
+
+  on("just as a transaction ends that has written another field, before that was changed the last time: it is served as it is stored", async (backend) => {
+    const { fresh, stored } = await boot(backend);
+    const [{ orm, items }, { items: others }] = [await fresh(), await fresh()];
+    const outside = AsyncLocalStorage.snapshot() as <T>(run: () => T) => T;
+    const held = [(await items.get("a"))!, (await others.get("a"))!];
+    let beside: Promise<unknown> | undefined;
+    await orm.transaction(async (tx) => {
+      await mine(tx).patch("a", { n: inc(1) });
+      await outside(() => others.patch("a", { m: 5 }));
+      held[0]!.m = 6;
+      beside = outside(() => items.save(held[0]!).persist());
+    });
+    await beside;
+    expect(await stored()).toMatchObject({ n: 2, m: 6 });
+    for (const [i, one] of [items, others].entries()) expect([(await one.get("a"))!.m, held[i]!.m, held[i]!.n]).toEqual([6, 6, 2]);
+  }, every.filter(({ name }) => name !== "Postgres" && name !== "MySQL")); // (there the transaction has the record locked)
 });
 
 describe("a read that takes its time", () => {

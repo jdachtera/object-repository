@@ -79,7 +79,9 @@ instead of evicting it.
 The fields that changed since the record was last read or stored. What else of the record has been written since, by
 another process or by a `patch()` made before the save was flushed, stays: the stores that keep whole records (in
 memory, IndexedDB), and a `SyncBackend` in every mode, put the fields into the record as it is by then. That goes for the saves
-of several managers that meet in one flush, too.
+of several managers that meet in one flush, too. On SQL, relations, embedded records and undeclared fields are one of those
+fields together, for they share a column: a save that changed one of them writes the others as it knew them, so where
+several processes change them, `patch()` them.
 When none did, `save()` writes nothing,
 and the related records it cascades to are held to the same. A store may keep something else than it was
 given (a `beforeSave` hook or a server normalized a value): the instance takes that when `persist()`
@@ -157,12 +159,16 @@ On Postgres, MySQL and Mongo, `list()` and `get()` read through to the database 
 object identity and unsaved edits. IndexedDB, SQLite and in-memory keep caching: what the caches hold is served from
 them, and a query that does go to the store updates the cached instances, keeping unsaved edits there too.
 `readThrough` on the manager overrides the default either way. Where a change of a record is told of while a query is under
-way that has found it, and says something else, the store is asked for that record again (for a page, all of it): neither the
-query's answer nor the event is known to be the later one.
+way that has found it, and says something else, the store is asked for that record again: neither the query's answer nor the
+event is known to be the later one. Where the change would move records, in a sorted list, a page, a join or a search, all of
+it is asked for again, once, and what moves after that is served as it was found: so the records are in order, and a page of the
+most viewed, read while views are counted, takes at most two queries.
 
 - Reason: other processes write to a shared database, so a cache there serves stale reads.
-- For users: a second process's writes are seen. Caching on shared engines may return later as an
-  opt-in driven by a cross-process feed (LISTEN/NOTIFY, change streams).
+- For users: a second process's writes are seen. The records of a list needn't be of one moment, though: one that
+  was changed while the list was read is as it was just after. Balances that others move amounts between add up in
+  `aggregate()`, not in a sum over `list()`. Caching on shared engines may return later as an opt-in driven by a
+  cross-process feed (LISTEN/NOTIFY, change streams).
 
 ## 4. The reference is the spec for values
 

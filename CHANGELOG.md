@@ -601,6 +601,7 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   with a `SyncBackend`, which also lost an edit where `save()` and `restore()` of one record met in a transaction.
 - `upsert()` on Postgres and MySQL read without a lock: of two that claimed one record by `match`, both did, and one that another
   transaction was removing came back with its old values. It resolved to nothing where `set` moved the record out of its own `match`.
+  One that finds its record with all of `set` still writes nothing, and takes no lock.
 - `patch()` of a record that another writer was just making, or had just removed, could resolve to that record although it had written
   nothing.
 - On D1, a `patch()` that isn't one statement (`push()`, a computed value) didn't notice a change to the field its guard names, or
