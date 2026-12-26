@@ -121,6 +121,26 @@ describe.each(MODES)("pushes a server takes [%s]", (mode) => {
     expect(reads[1]).toBe(reads[0]);
   });
 
+  it("nor does the first sync of a session read all that is queued more than once before it pushes", async () => {
+    const { remote } = serveNotes(mode);
+    const b = open(remote, "B", mode);
+    await b.notes.create({ uuid: "n0", title: "theirs" });
+    await b.sync();
+    const { local, notes, backend, outbox } = open(remote, "A", mode);
+    for (let i = 1; i <= 20; i++) notes.save(notes.createInstance({ uuid: `n${i}`, title: `${i}` }));
+    await notes.persist();
+    let read = 0;
+    const query = local.query.bind(local);
+    local.query = async (plan, c) => {
+      const rows = await query(plan, c);
+      if (plan.model === "_outbox") read += rows.length;
+      return rows;
+    };
+    await backend.reconcile(ctx);
+    expect(read).toBeLessThanOrEqual(20 * 2);
+    expect(await outbox()).toEqual([]);
+  });
+
   it("a record too large by itself stays queued, says so, and goes once the server takes it", async () => {
     const { target, backend, chunks, connect, waiting, stored } = await serve(mode, { maxBodyBytes: 60_000 });
     for (let i = 0; i < 10; i++) chunks.save(chunks.createInstance({ uuid: `c${i}`, content: i === 4 ? "long ".repeat(20_000) : `text ${i}` }));

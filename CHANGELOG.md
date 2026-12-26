@@ -722,7 +722,18 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   another device under its uuid waited for a value to be free and was then removed. After a refused edit, what the server has
   could wait in one tab while another one merged changes into the refused record, which the device then kept.
 - With a `SyncBackend` in each of two tabs and `fieldLevel`, edits of two fields of a record made at the same moment could reach the
-  server without one of them.
+  server without one of them. So could one that a tab stored while the other's push was under way, where that got no answer.
+- Sync without `fieldLevel`, in based mode as well: a save, a `patch()` or a transaction stored the whole record as its caller knew it.
+  What a pull, another transaction or another tab had changed in other fields just before was undone, on every device. The
+  fields that were changed are written into the record as it is stored by then.
+- Sync: a save made while the server answered a push or a pull, which then came to nothing (it changed nothing, didn't fit a unique
+  index, was discarded, or the application ended first), kept a refused edit on the device for good, or a record the
+  server no longer had. In based mode, an edit refused for its stamp alone (`VERSION_AHEAD`) never reached the server then.
+- Sync, a device whose clock ran ahead: once its edits of a record had been refused for their stamps, one that was refused for what it
+  said as well took the valid ones before it along, and a record made on the device with them. An edit that another tab made just
+  then was gone, too.
+- Based mode with a `stamp` hook: a record made with `create(…, { onConflict: "ignore" })` never got what the server had set on it, where
+  the answer to its push was lost, nor did an edited one where such a save was made during its push.
 - Sync: a record made on a device whose clock ran ahead went with an earlier one of its uuid that another device removed,
   once its stamp had been refused (`VERSION_AHEAD`). An edit made while that push was under way kept its stamp, and later
   undid the edits made since, on every device. A field-level edit refused for a `nodeId` that is too long was refused under

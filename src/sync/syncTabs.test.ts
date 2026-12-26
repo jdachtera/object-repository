@@ -6,10 +6,10 @@ import "fake-indexeddb/auto";
 import { describe, expect, it } from "vitest";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import type { SyncTarget } from "../core/SyncTarget.js";
-import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
+import { SYSTEM_CONTEXT as ctx, type JsonObject } from "../core/types.js";
 import type { SyncTargetAdapterOptions } from "../transport/SyncTargetAdapter.js";
 import type { SyncMerge } from "./BackendSyncTarget.js";
-import { MODES, breaksOff, interrupted, open, serve, settle, type Mode } from "./replicas.testutil.js";
+import { MODES, breaksOff, interrupted, open, serve, settle, withClock, type Mode } from "./replicas.testutil.js";
 
 let databases = 0;
 
@@ -160,29 +160,78 @@ describe.each(MODES)("two tabs over one local store [%s]", (mode) => {
 
   it("edits of two fields in both at the same moment, neither of which has read the other, both reach the server", async () => {
     if (mode !== "field") return; // one of two whole records counts
-    for (const [sameMillisecond, refused] of [[false, false], [true, false], [false, true]]) {
-      const { tab, other, b } = await devices(mode, false, { policy: { write: (_model, record) => record.tag !== "bad" } });
+    // (`later`: how many milliseconds after the first edit the second is made, and a third of the first tab's. `refused`: which is.)
+    const adapter = { policy: { write: (_model: string, record: JsonObject) => record.tag !== "bad" && record.title !== "bad" } };
+    for (const [later, refused] of [[1, "none"], [0, "none"], [1, "third"], [0, "third"], [1, "second"]] as const) {
+      const { tab, other, b } = await devices(mode, false, adapter);
       const real = Date.now;
-      const now = real() + 1_000;
-      if (sameMillisecond) Date.now = () => now;
+      let now = real() + 1_000;
+      Date.now = () => now;
       try {
         const persist = other.local.persist.bind(other.local);
         other.local.persist = async (c) => {
           other.local.persist = persist;
-          await tab.notes.patch("n1", { title: "one" }); // stored after that tab has read the record, and before it stores it
+          now += later;
+          // Stored once that tab has read the record, and before it stores it.
+          await tab.notes.patch("n1", { title: refused === "second" ? "bad" : "one" });
           return persist(c);
         };
         await other.notes.patch("n1", { body: "two" });
+        if (refused === "third") await other.edit("n1", { tag: "bad" });
       } finally {
         Date.now = real;
       }
-      if (refused) await other.edit("n1", { tag: "bad" }); // those go without it
       await settle([tab, other, b]);
-      const last = [{ uuid: "n1", title: "one", body: "two" }];
-      const where = { sameMillisecond, refused };
+      const last = [{ uuid: "n1", title: refused === "second" ? "0" : "one", body: "two" }]; // the others go without it
+      const where = { later, refused };
       for (const device of [tab, other, b]) expect([where, await device.rows()]).toEqual([where, last]);
       expect(await tab.outbox()).toEqual([]);
     }
+  });
+
+  it("nor is one with a lower stamp taken for pushed with those of the other, where that push got no answer", async () => {
+    if (mode !== "field") return; // one of two whole records counts
+    const { tab, other, b, during } = await devices(mode);
+    await withClock(60_000, () => b.edit("n1", { tag: "B's" })); // so the edits here are stamped just past that
+    await settle([b, tab, other], 1);
+    const persist = other.local.persist.bind(other.local);
+    other.local.persist = async (c) => {
+      other.local.persist = persist;
+      let stored = persist;
+      await tab.edit("n1", { tag: "one" });
+      await tab.edit("n1", { title: "one" });
+      during.push = async () => {
+        const result = await persist(c); // the push has read what there was
+        stored = async () => result;
+        throw new Error("answer lost");
+      };
+      await expect(tab.sync()).rejects.toThrow("answer lost");
+      return stored(c);
+    };
+    await other.notes.patch("n1", { body: "two" });
+    await settle([tab, other, b]);
+    const last = [{ uuid: "n1", title: "one", body: "two", tag: "one" }];
+    expect([await tab.rows(), await other.rows(), await b.rows()]).toEqual([last, last, last]);
+    expect(await tab.outbox()).toEqual([]);
+  });
+
+  it("nor is one dropped that is made as the other hears that its stamps are ahead of the server's clock", async () => {
+    const { tab, other, b, during } = await devices(mode);
+    await withClock(3_600_000, () => tab.edit("n1", { title: "one" }));
+    during.push = async () => {
+      const query = tab.local.query.bind(tab.local);
+      tab.local.query = async (plan, c) => {
+        const rows = await query(plan, c);
+        if (plan.model !== "Note") return rows;
+        tab.local.query = query;
+        await other.edit("n1", { body: "two" }); // once the record was read, and before the outbox is
+        return rows;
+      };
+    };
+    await settle([tab, other, b]);
+    const last = [{ uuid: "n1", title: "one", body: "two" }];
+    expect([await tab.rows(), await other.rows(), await b.rows()]).toEqual([last, last, last]);
+    expect(await tab.outbox()).toEqual([]);
   });
 
   it("one stored over by what the other tab has just pulled is back once it was pushed", async () => {
