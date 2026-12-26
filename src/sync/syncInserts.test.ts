@@ -261,6 +261,7 @@ describe.each(MODES)("create() over a SyncBackend [%s]", (mode) => {
       const { meanwhile, target } = interrupted(remote);
       const b = open(remote, "B", mode);
       let c = open(target, "C", mode);
+      const own = edited && !known ? { tag: "C's" } : {}; // a field both have: the other's shows until that is removed
       /** C pulls so many pages, is cut off, and so pushes nothing. */
       const pulls = (pages: number): void => {
         meanwhile.pulled = pages ? () => pulls(pages - 1) : breaksOff;
@@ -271,9 +272,9 @@ describe.each(MODES)("create() over a SyncBackend [%s]", (mode) => {
         await b.remove("day");
         await settle([b, c], 1);
       }
-      for (const uuid of ["day", "n1", "n2", "n3"]) await b.notes.create({ uuid, body: "B's" });
+      for (const uuid of ["day", "n1", "n2", "n3"]) await b.notes.create({ uuid, body: "B's", tag: "B's" });
       await b.sync();
-      await withClock(1_000, () => c.notes.create({ uuid: "day", title: "C's" }));
+      await withClock(1_000, () => c.notes.create({ uuid: "day", title: "C's", ...own }));
       pulls(1);
       await expect(c.sync()).rejects.toThrow("connection lost");
       if (restarted) {
@@ -281,7 +282,7 @@ describe.each(MODES)("create() over a SyncBackend [%s]", (mode) => {
         pulls(known ? 2 : 1);
         await expect(c.sync()).rejects.toThrow("connection lost");
       }
-      expect((await c.rows()).find(({ uuid }) => uuid === "day")).toMatchObject(mode === "field" ? { title: "C's", body: "B's" } : {});
+      expect((await c.rows()).find(({ uuid }) => uuid === "day")).toMatchObject(mode === "field" ? { title: "C's", body: "B's", tag: "B's" } : {});
       if (edited) await withClock(2_000, () => c.edit("day", { title: "C's, edited" }));
       const removal = async () => {
         await withClock(3_000, () => b.remove("day"));
@@ -292,7 +293,7 @@ describe.each(MODES)("create() over a SyncBackend [%s]", (mode) => {
       await settle([c, b]);
       // Whole records don't tell what of them is whose: one edited with the other's on the screen is that, edited.
       const mine = (await c.rows()).find(({ uuid }) => uuid === "day");
-      if (mode === "field") expect([known, edited, mine]).toEqual([known, edited, { uuid: "day", title: edited ? "C's, edited" : "C's" }]);
+      if (mode === "field") expect([known, edited, mine]).toEqual([known, edited, { uuid: "day", title: edited ? "C's, edited" : "C's", ...own }]);
       expect(await b.rows()).toEqual(await c.rows());
       expect(await c.outbox()).toEqual([]);
     }

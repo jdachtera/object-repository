@@ -158,6 +158,50 @@ describe.each(MODES)("two tabs over one local store [%s]", (mode) => {
     expect(await tab.outbox()).toEqual([]);
   });
 
+  it("edits of two fields in both at the same moment, neither of which has read the other, both reach the server", async () => {
+    if (mode !== "field") return; // one of two whole records counts
+    for (const [sameMillisecond, refused] of [[false, false], [true, false], [false, true]]) {
+      const { tab, other, b } = await devices(mode, false, { policy: { write: (_model, record) => record.tag !== "bad" } });
+      const real = Date.now;
+      const now = real() + 1_000;
+      if (sameMillisecond) Date.now = () => now;
+      try {
+        const persist = other.local.persist.bind(other.local);
+        other.local.persist = async (c) => {
+          other.local.persist = persist;
+          await tab.notes.patch("n1", { title: "one" }); // stored after that tab has read the record, and before it stores it
+          return persist(c);
+        };
+        await other.notes.patch("n1", { body: "two" });
+      } finally {
+        Date.now = real;
+      }
+      if (refused) await other.edit("n1", { tag: "bad" }); // those go without it
+      await settle([tab, other, b]);
+      const last = [{ uuid: "n1", title: "one", body: "two" }];
+      const where = { sameMillisecond, refused };
+      for (const device of [tab, other, b]) expect([where, await device.rows()]).toEqual([where, last]);
+      expect(await tab.outbox()).toEqual([]);
+    }
+  });
+
+  it("one stored over by what the other tab has just pulled is back once it was pushed", async () => {
+    if (mode === "based") return; // it counts as made from that (docs/OPEN_BUGS.md)
+    const { tab, other, b } = await devices(mode);
+    await b.edit("n1", { body: "B's" });
+    await b.sync();
+    const persist = tab.local.persist.bind(tab.local);
+    tab.local.persist = async (c) => {
+      tab.local.persist = persist;
+      await other.edit("n1", { title: "A's" });
+      return persist(c);
+    };
+    await settle([tab, other, b]);
+    const last = [{ uuid: "n1", title: "A's", body: mode === "plain" ? "0" : "B's" }];
+    for (const device of [tab, other, b]) expect(await device.rows()).toEqual(last);
+    expect(await tab.outbox()).toEqual([]);
+  });
+
   it("an answer that comes after the other tab has synced on undoes nothing of that", async () => {
     const { tab, other, b, during } = await devices(mode, true);
     await tab.edit("n1", { title: "A's" });
