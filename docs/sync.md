@@ -342,6 +342,7 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
   see. One whose hidden field the server's model requires is refused, for there is no stored value to keep. The edit counts with its
   time even where nothing of it is left: it can bring back a record removed before it, and without `fieldLevel` its other fields
   stand over an earlier edit the device hadn't pulled, as those of any edit do.
+  Where a unique index of the device leaves out the records that have the field, it may have to stay on the device.
   Before a field is shown to a user again who couldn't see it, have their devices pull: without `fieldLevel` a device that lacks the
   field pushes a record without it, which the server then takes for one that has none. `reconcile()` alone brings only records that
   changed since, so touch those on the server.

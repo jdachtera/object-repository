@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
+import type { AccessPolicy } from "../backends/decorators/PolicyBackend.js";
 import type { Backend } from "../core/Backend.js";
 import type { SyncChange, SyncTarget } from "../core/SyncTarget.js";
 import type { MigrationBuilder } from "../migrations/types.js";
@@ -162,7 +163,7 @@ describe.each(MODES)("a field hidden from a device that has it, in %s mode", (mo
     }
   });
 
-  it("an answer that got lost names it again", async () => {
+  it("goes where an answer got lost, too", async () => {
     const { device, ignored, meanwhile, hide } = await start(mode);
     await device.edit("n1", { tag: "mine", title: "edited" });
     hide();
@@ -170,10 +171,39 @@ describe.each(MODES)("a field hidden from a device that has it, in %s mode", (mo
     await expect(device.sync()).rejects.toThrow("connection lost");
     expect(ignored).toEqual([]);
     await device.sync();
+    // Of whole records, the log says that the server has the edit, so it doesn't go again. What was left out of it, the log doesn't say.
+    const isTold = mode !== "plain";
+    expect([device.heard, ignored.map(({ fields }) => fields), await device.outbox()]).toEqual([[], isTold ? [["tag"]] : [], []]);
+    expect((await device.rows())[0]!.tag).toBe(isTold ? undefined : "mine");
+    await device.edit("n1", { body: "more" });
     await device.sync();
-    expect(device.heard).toEqual([]);
-    expect(ignored.map(({ fields }) => fields)).toEqual([["tag"]]);
-    expect(await device.rows()).toEqual([{ uuid: "n1", title: "edited", body: "b" }]);
+    expect([device.heard, ignored.length]).toEqual([[], isTold ? 1 : 0]);
+    expect(await device.rows()).toEqual([{ uuid: "n1", title: "edited", body: "more" }]);
+  });
+
+  it("an edit the server has isn't pushed again after a lost answer, to be refused for what became of the record since", async () => {
+    for (const atomic of [false, true]) {
+      let hidden = false;
+      const policy: AccessPolicy = { hide: () => (hidden ? ["tag"] : null), write: (_model, record) => record.body !== "locked" };
+      const { remote, target } = serve("plain", { adapter: { policy }, target: { atomic: () => atomic } });
+      const { target: flaky, meanwhile } = interrupted(remote);
+      const [device, admin] = [open(flaky, "A", "plain"), open(target, "admin", "plain")];
+      for (const uuid of ["n1", "n2"]) await admin.notes.create({ ...NOTE, uuid });
+      await admin.sync();
+      await device.sync();
+      await device.edit("n1", { title: "edited" });
+      meanwhile.pushed = breaksOff;
+      await expect(device.sync()).rejects.toThrow("connection lost");
+      hidden = true;
+      await admin.sync();
+      await admin.edit("n1", { body: "locked" });
+      await admin.sync();
+      await device.edit("n2", { title: "an hour of work" });
+      await device.sync();
+      await admin.sync();
+      expect(device.heard).toEqual([]);
+      expect((await admin.rows()).map(({ title, body }) => [title, body])).toEqual([["edited", "locked"], ["an hour of work", "b"]]);
+    }
   });
 
   it("isn't told of with a value that came from another device", async () => {
@@ -307,6 +337,33 @@ describe.each(MODES)("a field hidden from a device that has it, in %s mode", (mo
     await device.edit("n9", { title: "edited" });
     await device.sync();
     expect(ignored).toEqual([{ uuid: "n9", fields: ["tag"], local: expect.objectContaining({ title: "edited", tag: "only here" }) }]);
+  });
+
+  it("goes along with the answer in one flush, and is tried again by itself where the store fails for a moment", async () => {
+    const { device, ignored, meanwhile, hide } = await start(mode);
+    for (const uuid of ["n2", "n3"]) await device.notes.create({ uuid, tag: "t" });
+    await device.sync();
+    for (const uuid of ["n1", "n2", "n3"]) await device.edit(uuid, { tag: "mine" });
+    const persist = device.local.persist.bind(device.local);
+    let [flushes, isBroken] = [0, false];
+    device.local.persist = async (c) => {
+      flushes++;
+      if (!isBroken) return persist(c);
+      isBroken = false;
+      device.local.discardPending!();
+      throw new Error("the disk is full");
+    };
+    hide();
+    meanwhile.pushed = () => void (flushes = 0);
+    await device.sync();
+    expect([ignored.length, (await device.rows()).some((row) => "tag" in row)]).toEqual([3, false]);
+    expect(flushes).toBeLessThan(6); // the answer, the bases in based mode, and what is noted of the pull
+    hide(false);
+    await device.edit("n1", { tag: "again" });
+    hide();
+    meanwhile.pushed = () => void (isBroken = true);
+    await device.sync();
+    expect([ignored.length, (await device.rows()).some((row) => "tag" in row), await device.outbox()]).toEqual([4, false, []]);
   });
 
   it("is told of once, after the answer is stored", async () => {
