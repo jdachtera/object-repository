@@ -5,6 +5,7 @@
 export { SyncBackend, SyncSchemaError } from "./SyncBackend.ts";
 export { lastWriteWins } from "./merge.ts";
 export type { SyncBackendOptions, SyncConflict, SyncRejectedChange, SyncUniqueConflict, SyncWatchOptions } from "./SyncBackend.ts";
+export type { SyncIgnoredFields } from "./SyncBackend.ts";
 export { InMemorySyncTarget } from "./InMemorySyncTarget.ts";
 export { BackendSyncTarget } from "./BackendSyncTarget.ts";
 export type { BackendSyncTargetOptions, CompactOptions, SyncMerge, SyncMergeInput, SyncStampInput } from "./BackendSyncTarget.ts";

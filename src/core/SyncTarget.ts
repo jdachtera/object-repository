@@ -220,6 +220,18 @@ export interface SyncPushResult {
    * change. Each names the version it was made from (`base`).
    */
   merged?: SyncChange[];
+  /**
+   * What the server left out of changes it took: the fields among them that are hidden from the client, each record once. They keep
+   * their stored values, and the client drops them from its copy.
+   */
+  ignored?: SyncIgnored[];
+}
+
+/** The fields of a pushed record that the server didn't take, for its access policy hides them from the client. The rest went through. */
+export interface SyncIgnored {
+  model: string;
+  uuid: Uuid;
+  fields: string[];
 }
 
 /** One change a server refused (see `SyncPushResult.rejected`). */

@@ -229,7 +229,11 @@ one persist is refused on every engine, the reference included.
 - **Field-level hiding is part of the access policy** (`AccessPolicy.hide`). It applies to reads, the
   change feed, persist results and sync. Filtering or sorting on a hidden field is refused (it would
   reveal the value), and so is writing one; a save without the field keeps its stored value.
-  Top-level fields only.
+  Top-level fields only. Sync is the exception for writes: an edit there is the whole record as its device had it, from before the
+  field was hidden perhaps. Refused, it took the user's other changes with it, so it is taken without the hidden fields, and
+  the answer names them. Whether the user had changed one is for the device to say: were it judged by the stored value, a client
+  could find that out by trying. Once edits name the fields they changed, a real change to a hidden one can be refused
+  again ([roadmap](PRODUCTION_ROADMAP.md)).
 - **Sync uses the same policy, checked against the stored record.** A push is judged by the record it
   replaces, so a client can't take over a record by its uuid. The target asks for that verdict itself,
   between reading the record and storing the change: a push under way can't undo what another has just

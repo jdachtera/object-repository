@@ -243,8 +243,7 @@ describe.each(targets)("an ownership policy over field-level sync, on %s", (_nam
       const { push, pull } = serve();
       await push(put({ owner: "alice", title: "t0", secret: "s0" }, { owner: 1, title: 1, secret: 1 }), admin);
       await push(removal(5), alice);
-      expect(await push(put({ owner: "alice", title: "t7", secret: "none" }, { title: 7 }), alice)).toEqual(["FORBIDDEN"]);
-      expect(await push(put({ owner: "alice", title: "t7" }, { title: 7 }), alice)).toEqual(["taken"]);
+      expect(await push(put({ owner: "alice", title: "t7", secret: "none" }, { title: 7, secret: 7 }), alice)).toEqual(["taken"]);
       expect((await pull(admin)).changes.at(-1)!.record).toMatchObject({ owner: "alice", title: "t7", secret: "s0" });
       expect((await pull(alice)).changes.at(-1)!.record).not.toHaveProperty("secret");
     });
@@ -302,16 +301,29 @@ describe.each(targets)("an ownership policy over field-level sync, on %s", (_nam
   });
 
   it("a refusal and a hidden field go by the record as it stands", async () => {
-    const { push, pull, adapter } = serve();
+    const { push, pull, adapter } = serve({ policy: { ...policy, write: (...args) => policy.write!(...args) && args[1].title !== "no" } });
     await push(put({ owner: "alice", title: "t0", secret: "s0" }, { owner: 1, title: 1, secret: 1 }), admin);
     await push(put({ owner: "alice", title: "t6" }, { owner: 1, title: 6 }), alice);
     await push(put({ owner: "alice", title: "t0", secret: "s5" }, { owner: 1, title: 1, secret: 5 }), admin);
     const [{ record }] = (await pull(admin)).changes.slice(-1) as [SyncChange];
     expect([record!.title, record!.secret]).toEqual([expect.any(String), "s5"]);
-    const response = await adapter.handle({ method: "push", params: { changes: [put({ owner: "alice", title: "t7", secret: "mine" }, { owner: 1, title: 7, secret: 7 })] } as never }, alice);
+    const response = await adapter.handle({ method: "push", params: { changes: [put({ owner: "alice", title: "no", secret: "mine" }, { owner: 1, title: 7, secret: 7 })] } as never }, alice);
     const [refused] = (response as { result: SyncPushResult }).result.rejected!;
     const { code, current } = refused!;
     expect([code, current!.record!.title, "secret" in current!.record!]).toEqual(["FORBIDDEN", "t6", false]);
+  });
+
+  it("a change is taken without the hidden fields it sets, and without its stamps of them", async () => {
+    const { push, pull, adapter } = serve();
+    await push(put({ owner: "alice", title: "t0", secret: "s0" }, { owner: 1, title: 1, secret: 1 }), admin);
+    const sent = [put({ owner: "alice", title: "t2", secret: "mine" }, { owner: 1, title: 2, secret: 3 }), put({ owner: "alice", title: "t2" }, { owner: 1, title: 2, secret: 4 })];
+    const { result } = (await adapter.handle({ method: "push", params: { changes: sent } as never }, alice)) as { result: SyncPushResult };
+    expect([result.acknowledged, result.ignored]).toEqual([["n1", "n1"], [{ model: "Note", uuid: "n1", fields: ["secret"] }]]);
+    // An older value of the admin's still counts: nobody's stamp of the field is later.
+    await push(put({ owner: "alice", title: "t0", secret: "s2" }, { owner: 1, title: 1, secret: 2 }), admin);
+    const { changes } = await pull(admin);
+    expect(changes.at(-1)!.record).toMatchObject({ title: "t2", secret: "s2" });
+    expect(changes.map(({ fieldVersions }) => fieldVersions!.secret).filter((at) => at! > v(2))).toEqual([]);
   });
 
   it("nothing of a removed record gets into the one that is made anew in its place, by a version ahead of the change's", async () => {

@@ -41,6 +41,10 @@ Node 20.16 or later. MySQL 8.0.17 or later (MariaDB is not supported).
   must be an HLC timestamp no more than `maxClockSkewMs` (default 5 minutes) ahead of the server's clock.
   A refused change comes back in `SyncPushResult.rejected` while the rest apply; `SyncBackend` takes the
   server's version (`onRejected`).
+- **A pushed edit with a field that `hide` names** goes through without it, from 3.0.0-rc.13 too, where it was refused
+  (`FORBIDDEN`) with all the user had changed. The field keeps its stored value. `SyncPushResult.ignored` names it, and
+  `SyncBackend` drops its copy and calls `onIgnored` if the user had changed it: tell them there. A `SyncTarget` wrapper of
+  your own that builds its answer anew passes `ignored` on. Update the server first or the clients, as you like.
 - **`SqlBackend.migrate()` / `rollback()` and the migration exports of `object-repository/sql` are
   gone.** Run migrations with `orm.migrate()` / `orm.rollback()` and `Migration` from
   `object-repository/migrations` ([MIGRATIONS.md](MIGRATIONS.md)). The builder has only the portable

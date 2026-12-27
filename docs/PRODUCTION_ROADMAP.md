@@ -49,7 +49,9 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
       change what a change carries, which the handshake's `features` can now announce.
 - [ ] **Send only an edit's changed fields (L).** Every pushed edit carries the whole record, a vector
       included. The server would have to complete the record before it is judged, and announce that as a
-      feature. Until then, a large value that rarely changes can live in a model of its own.
+      feature. Until then, a large value that rarely changes can live in a model of its own. An edit that then names a field
+      hidden from its user is one that changes it, and can be refused as a save online is. Until then it goes through without the field.
+      Nor would an edit erase what its device lacks (`shown-again-field-erased`).
 
 ### Migrations
 
@@ -85,7 +87,7 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 
 ### Release and packaging
 
-- [ ] **Publish 3.0.0 (S).** `3.0.0-rc.13` is on npm under `next`, published by `release.yml`. Once the
+- [ ] **Publish 3.0.0 (S).** `3.0.0-rc.14` is on npm under `next`, published by `release.yml`. Once the
       release candidates have been used in a real application, set the version to `3.0.0` and tag `v3.0.0`.
 - [ ] **TypeScript 7 (S–M).** The build stays on TypeScript 5.9: TypeScript 7 ships no compiler API,
       which tsup's declaration build and TypeDoc need. Move once they support it (Dependabot ignores

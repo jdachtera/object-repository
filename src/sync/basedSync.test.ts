@@ -283,7 +283,8 @@ describe("based sync (compare and set)", () => {
     it("can't say what the server says by a version of its own choosing", async () => {
       const { target, standing } = devices(true);
       const adapter = new SyncTargetAdapter({ target, models: null });
-      const at = (offset: number) => `${String(Date.now() + offset).padStart(15, "0")}:000000:x`;
+      const from = Date.now(); // a change's own stamp isn't to be a millisecond before that of a field
+      const at = (offset: number) => `${String(from + offset).padStart(15, "0")}:000000:x`;
       const push = async (version: string, record: JsonObject, fieldVersions: Record<string, string>, more: Partial<SyncChange> = {}) => {
         const change = { model: "Note", uuid: "n1", kind: "saved", version, record: { uuid: "n1", ...record }, fieldVersions, ...more };
         const answer = await adapter.handle({ method: "push", params: { changes: [change] } as never }, by);

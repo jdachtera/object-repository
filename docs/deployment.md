@@ -129,7 +129,8 @@ Everything a client can do goes through the backend the adapter serves, so wrap 
   up belongs in the context, or in a cache it can read.
 - `hide(model, ctx)` names fields a caller may not see: they are stripped from reads and the change
   feed, can't be filtered or sorted by, can't be written, and keep their stored values when a record
-  is saved back. Hide a field in every model that embeds it, too.
+  is saved back. Hide a field in every model that embeds it, too. An edit that comes by sync and still has a field
+  that is hidden by now goes through without it ([sync.md](sync.md#guarantees--limits)).
 - A patch (`patch`, `patchWhere`) touches only rows the caller can read and no hidden field. With a
   `write` rule, each row is judged as stored and as it would be after the patch, and written only while
   it is still as judged. The uuid can't be patched.

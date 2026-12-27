@@ -117,6 +117,7 @@ export type {
   SyncPullResult,
   SyncPushResult,
   SyncRejection,
+  SyncIgnored,
   SyncChangesListener,
   ConflictPolicy
 } from "./SyncTarget.ts";

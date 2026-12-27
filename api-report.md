@@ -809,6 +809,10 @@ interface SyncHandshake
   fingerprint?: string | undefined
   readonly schemaVersion?: number | undefined
   readonly minSupportedSchemaVersion?: number | undefined
+interface SyncIgnored
+  model: string
+  uuid: string
+  fields: string[]
 type SyncJudge = (change: SyncChange, logged: SyncLogged, as?: "merged" | "base") => SyncChange | Pick<SyncRejection, "code" | "message"> | null
 interface SyncLogged
   readonly saved: SyncChange | null
@@ -832,6 +836,7 @@ interface SyncPushResult
   conflicts: SyncChange[]
   rejected?: SyncRejection[] | undefined
   merged?: SyncChange[] | undefined
+  ignored?: SyncIgnored[] | undefined
 interface SyncRejection
   model: string
   uuid: string
@@ -2202,6 +2207,7 @@ interface SyncBackendOptions
   nodeId?: string | undefined
   conflict?: ConflictPolicy | undefined
   onRejected?: ((rejection: SyncRejectedChange) => void) | undefined
+  onIgnored?: ((ignored: SyncIgnoredFields) => void) | undefined
   fieldLevel?: boolean | undefined
   schema?: SchemaAdvertisement | undefined
   based?: boolean | undefined
@@ -2213,6 +2219,11 @@ interface SyncConflict
   uuid: string
   local: JsonObject | null
   theirs: SyncChange | null
+interface SyncIgnoredFields
+  local: JsonObject
+  model: string
+  uuid: string
+  fields: string[]
 type SyncMerge = (input: SyncMergeInput) => JsonObject | null | Promise<JsonObject | null>
 interface SyncMergeInput
   model: string
@@ -3404,6 +3415,10 @@ interface SyncHandshake
   fingerprint?: string | undefined
   readonly schemaVersion?: number | undefined
   readonly minSupportedSchemaVersion?: number | undefined
+interface SyncIgnored
+  model: string
+  uuid: string
+  fields: string[]
 type SyncJudge = (change: SyncChange, logged: SyncLogged, as?: "merged" | "base") => SyncChange | Pick<SyncRejection, "code" | "message"> | null
 interface SyncLogged
   readonly saved: SyncChange | null
@@ -3427,6 +3442,7 @@ interface SyncPushResult
   conflicts: SyncChange[]
   rejected?: SyncRejection[] | undefined
   merged?: SyncChange[] | undefined
+  ignored?: SyncIgnored[] | undefined
 interface SyncRejection
   model: string
   uuid: string
