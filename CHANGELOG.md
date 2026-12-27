@@ -126,6 +126,8 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 
 ### Added
 
+- `SyncBackend`'s `onIgnored`: called where the server took an edit but for fields that are hidden from its user by now and that the
+  user had changed. The push's answer names them (`SyncPushResult.ignored`).
 - Options for servers: `allowedOrigins` (`attachWebSocketServer`, `DurableObjectSocketHost`), `maxResultBytes`
   (`BackendAdapter`, 64 MiB), `maxConcurrentRequests` (32 of a WebSocket's or stream's requests run at a time),
   `maxFeedBacklogBytes` (every host, 16 MiB: a client further behind on the change feed is disconnected), and
@@ -376,6 +378,9 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 
 ### Changed
 
+- Sync: an edit goes through without the fields that the access policy hides from its user (`hide`), and they keep their stored values.
+  It was refused as a whole: once a policy began to hide a field, each device lost its next edit of every record it held.
+  The device drops its copy of such a field.
 - On SQLite, D1, IndexedDB, Mongo and in memory, `orm.transaction()` rejects with a `TransactionConflictError`
   (`TRANSACTION_CONFLICT`) and stores nothing where another writer has changed what its `patch()`, `patchWhere()`, `removeWhere()`,
   `upsert()` and `create()` went by: a guard's fields, an incremented one, or that the record is there, or isn't. Ten transactions that each spent the last ten credits

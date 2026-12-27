@@ -800,10 +800,12 @@ describe("a SyncTargetAdapter over a compare-and-set target", () => {
     await target.push([put("n1", "A's title", v(2), v(1), { body: "b", secret: "s2" })], ctx);
     // Not in the log: the version B pushed, and that was merged. Its hidden field is the stored one's, as in the change.
     const pushed = { ...put("n1", "t", v(4, "B"), v(3, "B"), { body: "B, continued" }), baseRecord: { uuid: "n1", title: "t", body: "B" } };
-    for (const [baseRecord, code] of [["text", "VALIDATION_FAILED"], [{ uuid: "n2", title: "t" }, "VALIDATION_FAILED"], [{ uuid: "n1", secret: "guess" }, "FORBIDDEN"]] as const) {
+    for (const [baseRecord, code] of [["text", "VALIDATION_FAILED"], [{ uuid: "n2", title: "t" }, "VALIDATION_FAILED"], [{ uuid: "n1", secret: "guess" }, "STALE_BASE"]] as const) {
       expect((await push(remote, { ...pushed, baseRecord: baseRecord as never })).rejected?.[0]?.code).toBe(code);
     }
     await target.push([put("n1", "A's title", v(3), v(2), { body: "B", secret: "s2" })], ctx);
+    // (A hidden field that it names says nothing there, either.)
+    pushed.baseRecord = { ...pushed.baseRecord, secret: "guess" } as never;
     expect((await push(remote, pushed)).merged?.map((c) => data(c.record))).toEqual([{ uuid: "n1", title: "A's title", body: "B, continued" }]);
     expect((await target.latest("Note", "n1", ctx))!.record).toMatchObject({ secret: "s2" });
   });

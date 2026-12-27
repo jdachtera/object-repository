@@ -111,14 +111,52 @@ describe("SyncTargetAdapter options form: pushes", () => {
     expect(refusals(await push(adapter, [{ ...change("x", { owner: "bob" }, "v1"), uuid: ["x"] }], bob))).toEqual(["VALIDATION_FAILED"]);
   });
 
-  it("refuses setting a hidden field, and keeps its stored value when a change leaves it out", async () => {
+  it("takes a change without the hidden fields it sets, names them, and keeps their stored values", async () => {
     const { target, adapter } = serve();
     const admin: Context = { identity: { id: "admin" } };
     // admin's policy: write requires owner === admin, so seed directly on the target
     await target.push([change("a1", { owner: "alice", text: "t", secret: "s" }, "v1")], admin);
-    expect(refusals(await push(adapter, [change("a1", { owner: "alice", text: "t", secret: "mine" }, "v2")], alice))).toEqual(["FORBIDDEN"]);
-    expect((await push(adapter, [change("a1", { owner: "alice", text: "edited" }, "v3")], alice)).ok).toBe(true);
-    expect((await target.latest!("Note", "a1", admin))!.record).toMatchObject({ text: "edited", secret: "s" });
+    const stored = async () => (await target.latest!("Note", "a1", admin))!.record;
+    const answer = await push(adapter, [change("a1", { owner: "alice", text: "one", secret: "mine" }, "v2")], alice);
+    expect(answer).toEqual({ ok: true, result: { acknowledged: ["a1"], conflicts: [], ignored: [{ model: "Note", uuid: "a1", fields: ["secret"] }] } });
+    expect(await stored()).toMatchObject({ text: "one", secret: "s" });
+    expect(await push(adapter, [change("a1", { owner: "alice", text: "two" }, "v3")], alice)).toEqual({ ok: true, result: { acknowledged: ["a1"], conflicts: [] } });
+    expect(await stored()).toMatchObject({ text: "two", secret: "s" });
+  });
+
+  it("answers the same whatever value a hidden field is sent with, also one its model refuses", async () => {
+    const answers = new Set<string>();
+    for (const secret of ["s", "guess", null, 7, { deep: "\u0000" }]) {
+      const { target, adapter } = serve();
+      await target.push([change("a1", { owner: "alice", text: "t", secret: "s" }, "v1")], alice);
+      answers.add(JSON.stringify(await push(adapter, [change("a1", { owner: "alice", text: "u", secret } as JsonObject, "v2")], alice)));
+      expect((await target.latest!("Note", "a1", alice))!.record).toMatchObject({ text: "u", secret: "s" });
+    }
+    expect(answers.size).toBe(1);
+  });
+
+  it("names no hidden field of a change that didn't go through", async () => {
+    const { target, adapter } = serve();
+    await target.push([change("a1", { owner: "alice", text: "new" }, "v5")], alice);
+    const pushed = [
+      change("a1", { owner: "alice", text: "older", secret: "x" }, "v2"),
+      change("a2", { owner: "bob", secret: "x" }, "v2"),
+      { model: "Note", uuid: "a3", kind: "removed", version: hlc("v2"), record: { uuid: "a3", secret: "x" } }
+    ];
+    const { result } = (await push(adapter, pushed, alice)) as { result: SyncPushResult };
+    expect([result.conflicts.map(({ uuid }) => uuid), result.rejected!.map(({ uuid }) => uuid), result.acknowledged]).toEqual([["a1"], ["a2"], ["a3"]]);
+    expect(result).not.toHaveProperty("ignored");
+  });
+
+  it("judges a change without them: a rule that goes by a hidden field is asked about the stored value", async () => {
+    const byRole: AccessPolicy = { write: (_model, record) => record.secret !== "locked", hide: () => ["secret"] };
+    const target = new InMemorySyncTarget();
+    const adapter = new SyncTargetAdapter({ target, models: models(), policy: byRole });
+    await target.push([change("a1", { owner: "alice", text: "t", secret: "locked" }, "v1")], alice);
+    expect(refusals(await push(adapter, [change("a1", { owner: "alice", text: "u", secret: "open" }, "v2")], alice))).toEqual(["FORBIDDEN"]);
+    // A new record has no such field, whatever was sent.
+    expect(refusals(await push(adapter, [change("a2", { owner: "alice", secret: "admin" }, "v2")], alice))).toEqual([]);
+    expect((await target.latest!("Note", "a2", alice))!.record).toEqual({ uuid: "a2", owner: "alice", _version: hlc("v2") });
   });
 
   it("judges a change by what a push that comes at the same time leaves", async () => {
@@ -363,7 +401,6 @@ describe("SyncTargetAdapter options form: pushes", () => {
       for (const [changes, code] of [
         [many("a1", { owner: "alice", text: "older" }), undefined], // each beaten by what is there
         [many("a1", { owner: "bob", text: "no longer hers" }, 600), "FORBIDDEN"],
-        [many("a1", { owner: "alice", secret: "hers to set?" }, 600), "FORBIDDEN"],
         [many("a1", { owner: "bob" }, 600).map(byField), "FORBIDDEN"],
         [many("a1", { owner: "alice", n: "seven" }, 600), "VALIDATION_FAILED"]
       ] as Array<[SyncChange[], string | undefined]>) {
@@ -376,6 +413,8 @@ describe("SyncTargetAdapter options form: pushes", () => {
       }
       const others = (await push(adapter, many("b1", { owner: "alice" }, 600), alice)) as { result: SyncPushResult };
       expect(others.result.rejected!.at(-1)).toMatchObject({ code: "FORBIDDEN", current: null });
+      const without = (await push(adapter, many("a1", { owner: "alice", text, secret: "hers to set?" }, 600), alice)) as { result: SyncPushResult };
+      expect(without.result.ignored).toEqual([{ model: "Note", uuid: "a1", fields: ["secret"] }]);
     }
   });
 
@@ -582,13 +621,13 @@ describe("SyncTargetAdapter options form: refusals are per change", () => {
     const heard: string[] = [];
     const device = new SyncBackend({ local: new InMemoryBackend(), remote, nodeId: "A", onRejected: (r) => heard.push(`${r.uuid}:${r.code}`) });
     await device.reconcile(alice);
-    // edits that the server will refuse: a hidden field, and a record handed to someone else
-    device.save("Note", { uuid: "a1", owner: "alice", text: "mine", secret: "x" }, alice);
+    // edits that the server will refuse: a value its model doesn't take, and a record handed to someone else
+    device.save("Note", { uuid: "a1", owner: "alice", text: "mine", n: "seven" }, alice);
     device.save("Note", { uuid: "n9", owner: "bob", text: "for bob" }, alice);
     device.save("Note", { uuid: "n1", owner: "alice", text: "fine" }, alice);
     await device.persist(alice);
     await device.reconcile(alice);
-    expect(heard.sort()).toEqual(["a1:FORBIDDEN", "n9:FORBIDDEN"]);
+    expect(heard.sort()).toEqual(["a1:VALIDATION_FAILED", "n9:FORBIDDEN"]);
     const rows = (await device.query(allNotes, alice)).map((r) => [r.uuid, r.text]).sort();
     expect(rows).toEqual([["a1", "server"], ["n1", "fine"]]);
     await device.reconcile(alice); // nothing left in the outbox to refuse again
@@ -685,9 +724,11 @@ describe.each([
   it("hides both halves of a hidden field, and takes neither from a client", async () => {
     const { target, adapter, pulled } = await setup();
     expect((await pulled(alice)).map((record) => Object.keys(record!).sort())).toEqual([["owner", "text", "user", "uuid"]]);
-    expect(refusals(await push(adapter, [change("n1", { owner: "alice", user: "alice", hash: "mine" }, "v2")], alice))).toEqual(["FORBIDDEN"]);
-    expect(refusals(await push(adapter, [change("n1", { owner: "alice", user: "alice", text: "new" }, "v3")], alice))).toEqual([]);
+    const answer = await push(adapter, [change("n1", { owner: "alice", user: "alice", text: "new", hash: "mine", secret: "mine" }, "v2")], alice);
+    expect(answer).toEqual({ ok: true, result: { acknowledged: ["n1"], conflicts: [], ignored: [{ model: "Note", uuid: "n1", fields: ["hash", "secret"] }] } });
     expect((await target.latest!("Note", "n1", alice))!.record).toMatchObject({ text: "new", secret: "hush", hash: "hush" });
+    expect(refusals(await push(adapter, [change("n1", { owner: "alice", user: "alice", text: "newer" }, "v3")], alice))).toEqual([]);
+    expect((await target.latest!("Note", "n1", alice))!.record).toMatchObject({ text: "newer", secret: "hush", hash: "hush" });
   });
 
   it("goes by the half that holds the value, and once the window has closed by the new one", async () => {

@@ -163,7 +163,7 @@ Sync is a stateful decorator implementing `Backend` (`SyncBackend`, `src/sync`).
 
 ```ts
 class SyncBackend implements Backend {
-  constructor(options: SyncBackendOptions) {}   // { local, remote, conflict?, nodeId?, fieldLevel?, onRejected?, onUniqueConflict?, … }
+  constructor(options: SyncBackendOptions) {}   // { local, remote, conflict?, nodeId?, fieldLevel?, onRejected?, onIgnored?, onUniqueConflict?, … }
   get capabilities() { return this.local.capabilities; }   // reads come from local
 
   query(plan, ctx) { return this.local.query(live(plan), ctx); }      // offline-first: read local, but no tombstones

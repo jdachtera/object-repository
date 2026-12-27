@@ -133,7 +133,8 @@ export interface AccessPolicy {
    * query results and the change feed — and the context can't use it to find records: a filter or
    * sort that names it is refused, since the result would reveal its value. Nor can the context write
    * it: a save that sets it is refused, and a save without it keeps the stored value (a client that
-   * never saw the field doesn't erase it by writing the rest of the record back).
+   * never saw the field doesn't erase it by writing the rest of the record back). An edit that comes by sync goes
+   * through without it instead (`SyncTargetAdapterOptions.policy`): it holds the whole record, as its device had it.
    *
    * Hiding covers the model's own top-level fields: a copy embedded in another model's records
    * (`storage: "embed"`) is part of that record, so hide it there too. Not applied to `raw()`, which
