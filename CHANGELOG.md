@@ -380,7 +380,7 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 
 - Sync: an edit goes through without the fields that the access policy hides from its user (`hide`), and they keep their stored values.
   It was refused as a whole: once a policy began to hide a field, each device lost its next edit of every record it held.
-  The device drops its copy of such a field.
+  The device drops its copy of such a field. A new record is still refused where the server's model requires the field.
 - On SQLite, D1, IndexedDB, Mongo and in memory, `orm.transaction()` rejects with a `TransactionConflictError`
   (`TRANSACTION_CONFLICT`) and stores nothing where another writer has changed what its `patch()`, `patchWhere()`, `removeWhere()`,
   `upsert()` and `create()` went by: a guard's fields, an incremented one, or that the record is there, or isn't. Ten transactions that each spent the last ten credits
@@ -746,6 +746,8 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 - Sync, a device whose clock ran ahead: once its edits of a record had been refused for their stamps, one that was refused for what it
   said as well took the valid ones before it along, and a record made on the device with them. An edit that another tab made just
   then was gone, too.
+- Based mode with a `stamp` hook: what the server had made of an edit, where that had to wait for a unique value on the device, was
+  dropped at the next try, and `onUniqueConflict` heard nothing of it.
 - Based mode with a `stamp` hook: a record made with `create(…, { onConflict: "ignore" })` never got what the server had set on it, where
   the answer to its push was lost, nor did an edited one where such a save was made during its push.
 - Sync: a record made on a device whose clock ran ahead went with an earlier one of its uuid that another device removed,

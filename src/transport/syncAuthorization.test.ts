@@ -148,6 +148,43 @@ describe("SyncTargetAdapter options form: pushes", () => {
     expect(result).not.toHaveProperty("ignored");
   });
 
+  it("refuses a new record whose model requires the hidden field it was sent with, and that one alone", async () => {
+    for (const table of [false, true]) {
+      const orm = new RepositoryManager({ backend: new InMemoryBackend() });
+      const notes = orm.define({ name: "Note", properties: { owner: text({ required: true }), text: text(), secret: text({ required: true }) } });
+      await orm.ready();
+      const beforeCommit = async (accepted: readonly SyncChange[]) => {
+        for (const { kind, record } of accepted) if (kind === "saved") notes.save(notes.createInstance(record as never));
+        await notes.persist();
+      };
+      const target = new BackendSyncTarget(new InMemoryBackend(), table ? { beforeCommit } : {});
+      const adapter = new SyncTargetAdapter({ target, models: orm, policy });
+      await target.push([change("a1", { owner: "alice", text: "t", secret: "s" }, "v1"), change("a3", { owner: "alice", secret: "s" }, "v1")], alice);
+      await target.push([{ model: "Note", uuid: "a3", kind: "removed", version: hlc("v2") }], alice);
+      const sent = [
+        change("a1", { owner: "alice", text: "edited", secret: "mine" }, "v3"),
+        change("a2", { owner: "alice", text: "new", secret: "mine" }, "v3"),
+        change("a3", { owner: "alice", text: "made anew by an edit", secret: "mine" }, "v3")
+      ];
+      const { result } = (await push(adapter, sent, alice)) as { result: SyncPushResult };
+      expect([result.acknowledged, result.rejected!.map(({ uuid, code }) => [uuid, code])]).toEqual([["a1"], [["a2", "FORBIDDEN"], ["a3", "FORBIDDEN"]]]);
+      expect(result.ignored).toEqual([{ model: "Note", uuid: "a1", fields: ["secret"] }]);
+      expect((await target.latest("Note", "a1", alice))!.record).toMatchObject({ text: "edited", secret: "s" });
+      expect(await target.latest("Note", "a2", alice)).toBeNull();
+    }
+  });
+
+  it("passes on what another server behind it left out, of what was sent", async () => {
+    const { target, remote } = serve();
+    const orm = new RepositoryManager();
+    orm.define({ name: "Note", properties: { owner: text(), text: text(), secret: text({ default: "from the one in front" }) } });
+    const front = new SyncTargetAdapter({ target: remote, models: orm });
+    const answer = async (each: SyncChange) => ((await push(front, [each], alice)) as { result: SyncPushResult }).result;
+    expect(await answer(change("a1", { owner: "alice", secret: "mine" }, "v1"))).toMatchObject({ acknowledged: ["a1"], ignored: [{ uuid: "a1", fields: ["secret"] }] });
+    expect(await answer(change("a1", { owner: "alice", text: "t" }, "v2"))).toEqual({ acknowledged: ["a1"], conflicts: [] });
+    expect((await target.latest!("Note", "a1", alice))!.record).toEqual({ uuid: "a1", owner: "alice", text: "t", _version: hlc("v2") });
+  });
+
   it("judges a change without them: a rule that goes by a hidden field is asked about the stored value", async () => {
     const byRole: AccessPolicy = { write: (_model, record) => record.secret !== "locked", hide: () => ["secret"] };
     const target = new InMemorySyncTarget();

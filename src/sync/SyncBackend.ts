@@ -37,7 +37,7 @@ import type { ConflictPolicy, SyncChange, SyncCursor, SyncIgnored, SyncPullResul
 import type { SyncTarget } from "../core/SyncTarget.ts";
 import { generateUuid } from "../core/uuid.ts";
 import { notify } from "../core/notify.ts";
-import { eq, not, and, all, exists, inList, isNotNull } from "../expressions/builders.ts";
+import { eq, not, and, or, all, exists, inList, isNotNull } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
 import { applyDerived, derivedFields, withDerivedDirty, withoutDerived, type DerivedField } from "../repository/derived.ts";
 import { sameValue } from "../repository/patch.ts";
@@ -124,6 +124,8 @@ interface BaseRow {
    * the answer came. The log has it, as long as nothing else of the record is pushed.
    */
   isPart?: boolean;
+  /** The fields that queued edits had changed which were dropped for a later one that has them all (`OutboxEntry.fields`). */
+  fields?: readonly string[];
   /**
    * The record at `version` (`null`: a removal), where the server's log doesn't hold that version: a pushed
    * change it stored merged with another, while this copy was edited on. The next push sends it along
@@ -155,6 +157,14 @@ interface OutboxEntry {
   insert?: InsertMode;
   /** The fields it changed, where that is known: its record is whole. */
   fields?: readonly string[];
+}
+
+/** A change the server took, with what it left out of it, and the entries that made it. `before`: see `BaseRow.fields`. */
+interface LeftOut {
+  ignored: SyncIgnored | undefined;
+  change: SyncChange;
+  pushed: readonly OutboxEntry[];
+  before?: readonly string[];
 }
 
 /** A record made here, to be stored again past the removal of another one of its uuid (`makeAgain`). */
@@ -318,9 +328,13 @@ export interface SyncBackendOptions {
    */
   onRejected?: (rejection: SyncRejectedChange) => void;
   /**
-   * Called where an edit went through but for fields the user had changed (or set, in a new record), which the server's access
-   * policy hides from them by now: there they are as they were. A field the device just had, from before it was hidden, is
-   * dropped here without a word. Of an edit made before 3.0.0-rc.14 it isn't known which fields it changed: it may have been any.
+   * Called where an edit went through but for fields the user had changed, which the server's access policy hides from them by
+   * now: there they are as they were. A field the device just had, from before it was hidden, is dropped here without a word.
+   *
+   * A new record sets all it has, a `default` of the model too. So does a save that doesn't say what it changed (`save` of a
+   * whole record on this backend), and an edit queued before 3.0.0-rc.14. Two cases can't be told: without `fieldLevel` a field that
+   * the user has cleared isn't reported, for the edit just lacks it; and where the answer to a push was lost and the field
+   * was hidden after that, the server may have stored the change all the same.
    */
   onIgnored?: (ignored: SyncIgnoredFields) => void;
   /**
@@ -603,7 +617,7 @@ export class SyncBackend
       const queued = await this.outbox(ctx);
       // The records kept to merge from are of the old shape too.
       if (this.based) await this.readyBases(ctx);
-      const kept = this.based ? await this.readLocal(BASE_MODEL, isNotNull("record"), ctx) : [];
+      const kept = this.based ? await this.readLocal(BASE_MODEL, or(isNotNull("record"), isNotNull("fields")), ctx) : [];
       const waiting = await this.readLocal(STATE_MODEL, isNotNull("change"), ctx);
       const entriesOf = grouped(queued.filter(({ change }) => transformed.has(change.model)));
       const rows = await this.localRecords([...entriesOf.values()].map((entries) => entries[0]!.change), ctx);
@@ -622,9 +636,12 @@ export class SyncBackend
           }
         }
         for (const row of kept) {
-          const record = structuredClone(row.record) as JsonObject;
-          const reshaped = shaping.filter((op) => op.model === modelOfKey(String(row.uuid))).map((op) => reshape(op, record, undefined));
-          if (reshaped.includes("changed")) this.put(BASE_MODEL, { ...row, record }, ctx);
+          const own = shaping.filter((op) => op.model === modelOfKey(String(row.uuid)));
+          const record = structuredClone(row.record ?? undefined) as JsonObject | undefined;
+          const reshaped = own.map((op) => reshape(op, record, undefined));
+          if (row.fields && own.length) row.fields = renamed(row.fields as string[], own);
+          else if (!reshaped.includes("changed")) continue;
+          this.put(BASE_MODEL, { ...row, ...(record ? { record } : {}) }, ctx);
         }
         for (const [key, aside] of this.aside) {
           const change = structuredClone(aside.change);
@@ -1059,10 +1076,12 @@ export class SyncBackend
     const named = live && (write.unchanged ? [] : write.dirty?.filter(isData));
     const derived = this.derived.get(model) ?? [];
     const over = (fields: readonly string[]): JsonObject => withFields(live!, record, withDerivedDirty(derived, fields));
+    // What it changed on what the server may have: one from before the store was synced is new there, all of it.
+    const known = (fields: readonly string[] | undefined): { fields?: readonly string[] } => (at === undefined ? {} : { fields });
     if (!this.fieldLevel) {
       // (Field versions that a device in field-level mode has put on the record are of its state then, and not of this change.)
       const { [FIELD_VERSIONS_FIELD]: _versions, ...whole } = named ? over(named) : record;
-      return this.queueChange(stamped(model, whole, version), rows, ctx, { ...how, fields: named });
+      return this.queueChange(stamped(model, whole, version), rows, ctx, { ...how, ...known(named) });
     }
 
     // Only the fields it changed are stamped. A record that is new here, or has no field versions yet, is stamped whole; one
@@ -1081,7 +1100,7 @@ export class SyncBackend
     const fieldVersions = { ...prior, ...Object.fromEntries(stamps) };
     return this.queueChange(stamped(model, next, whole || changed.length ? version : (at ?? ""), fieldVersions), rows, ctx, {
       ...how,
-      fields: live && fields,
+      ...known(live && fields),
       dirty: whole ? undefined : [...written, VERSION_FIELD, FIELD_VERSIONS_FIELD]
     });
   }
@@ -1504,28 +1523,23 @@ export class SyncBackend
       for (const change of changes) {
         const key = keyOfChange(change);
         const entries = queued?.get(key) ?? [];
-        let sent: readonly OutboxEntry[] = [];
         // (What waited is no news of the log: an edit made here may be what waits.)
         if (!this.retrying && isOwn(entries, change.version)) {
           // Pushed from here, and the answer lost: the server has it, with those it was made from. What is done to the record
           // from here on in the log was done to it too, and pushing it again would undo that where the log forgets it. (One
           // with a lower stamp may still not have been there: another tab's, stored after the push had read what there was.)
+          // Where it lacks a field, it goes once more: the answer that got lost may have named that as hidden (`leaveOut`). It may as
+          // well be there under another name, for a migration has brought what is queued to a new shape since.
+          const own = entries.find((entry) => entry.change.version === change.version)!.change;
+          const isAll = change.fieldVersions !== undefined || !change.record || !own.record || hasNames(change.record, own.record);
           const isPushed = (entry: OutboxEntry): boolean => {
             const { version } = entry.change;
-            return version === change.version ? this.isWhole(change, entry) : version < change.version && isIn(change, entry.change);
+            return isAll && (version === change.version ? this.isWhole(change, entry) : version < change.version && isIn(change, entry.change));
           };
-          sent = entries.filter(isPushed);
-          this.dropEntries(sent, ctx);
+          this.dropEntries(entries.filter(isPushed), ctx);
           queued!.set(key, entries.filter((entry) => !isPushed(entry)));
         }
         const isTaken = this.receive(change, rows, queued, ctx);
-        // The answer named what the server left out of it, and got lost: that isn't in what comes back. (Field by field, the change
-        // goes once more.)
-        const own = sent.find((entry) => entry.change.version === change.version)?.change;
-        if (own?.record && change.record) {
-          const fields = Object.keys(own.record).filter((name) => own.record![name] != null && !hasField(change.record!, name));
-          this.leaveOut({ model: own.model, uuid: own.uuid, fields }, own, rows.get(key), sent, ctx);
-        }
         if (!this.retrying || this.putOver(change, queued!.get(key), rows, ctx) || isTaken) continue;
         this.setAside(key, null); // what is here has overtaken it
         // An edit here beats a removal that waited, and with it what the record was before: only the log has that.
@@ -1608,7 +1622,7 @@ export class SyncBackend
     await this.write(() => {
       for (const change of changes) {
         const key = keyOfChange(change);
-        if (isOwn(unsent.get(key), change.version)) this.setBase(key, { version: change.version, held: false }, ctx);
+        if (isOwn(unsent.get(key), change.version)) this.setBase(key, { version: change.version, held: false, ...fieldsOf(bases.get(key)) }, ctx);
       }
       for (const [key, incoming] of arriving) {
         if (!this.retrying) this.named?.add(key);
@@ -1618,7 +1632,8 @@ export class SyncBackend
         const base = bases.get(key);
         const aside = this.aside.get(key);
         // The server may have set more on one that was pushed from here, under its own version (`stamp`).
-        const isInPart = base?.isPart || isOwn(unsent.get(key), incoming.version);
+        // And what waits for a unique value may be of the version of the edit here that it didn't fit in place of.
+        const isInPart = base?.isPart || this.retrying || isOwn(unsent.get(key), incoming.version);
         if (this.yields(unsent.get(key), incoming)) {
           this.dropEntries(unsent.get(key)!, ctx);
           unsent.delete(key);
@@ -1973,7 +1988,7 @@ export class SyncBackend
       });
       return this.send(based, ctx, (change) => change.base === null, async (chunk, answer) => {
         for (const change of chunk) left.delete(keyOfChange(change));
-        const stale = await this.exclusive(() => this.settleBased(chunk, answer, entriesOf, ctx));
+        const stale = await this.exclusive(() => this.settleBased(chunk, answer, entriesOf, bases, ctx));
         for (const { change, rejection } of stale) {
           const key = keyOfChange(change);
           heard.push((await this.openConflict(change, rejection, entriesOf.get(key)!, bases.get(key), ctx)).hook);
@@ -2027,6 +2042,7 @@ export class SyncBackend
     chunk: readonly SyncChange[],
     answer: SyncPushResult,
     entriesOf: Unsent,
+    bases: ReadonlyMap<string, BaseRow>,
     ctx: Context
   ): Promise<Array<{ change: SyncChange; rejection: SyncRejection }>> {
     const acknowledged = new Set(answer.acknowledged);
@@ -2044,11 +2060,13 @@ export class SyncBackend
     const stale: Array<{ change: SyncChange; rejection: SyncRejection }> = [];
     // What each base moves to once the record it names is in the store (as in `takeTheirs`).
     const moves: Array<() => void> = [];
+    const without: LeftOut[] = [];
     await this.write(() => {
       for (const change of chunk) {
         const key = keyOfChange(change);
         if (settled.has(key)) continue;
         const entries = entriesOf.get(key)!;
+        const base = bases.get(key);
         const rejection = rejected.get(key);
         const merge = merged.get(key);
         const passed = this.deferred.get(key);
@@ -2058,7 +2076,7 @@ export class SyncBackend
         if (rejection?.code === "STALE_BASE" && !yields) {
           // What it missed may be this client's own, stored by a push it had given up on: then it goes again, from there.
           const current = rejection.current?.version;
-          if (current !== undefined && isOwn(entries, current)) this.setBase(key, { version: current, held: false }, ctx);
+          if (current !== undefined && isOwn(entries, current)) this.setBase(key, { version: current, held: false, ...fieldsOf(base) }, ctx);
           else stale.push({ change, rejection });
           continue;
         }
@@ -2069,6 +2087,8 @@ export class SyncBackend
         if (rejection) {
           if (yields) this.storeTheirs(rejection.current!, ctx);
           else this.adoptRejected(rejection, change, rows, ctx, rejection.code === "VERSION_AHEAD" ? entries : []);
+          // (Edited since, only that edit goes on, which has this one's.)
+          if (rejection.code === "VERSION_AHEAD" && edited) this.setBase(key, { version: null, held: false, ...base, fields: setBy(entries, base) }, ctx);
           const current = rejection.current;
           // Refused for its stamp alone, the edit is queued again, from the same base.
           if (current !== undefined && rejection.code !== "VERSION_AHEAD") {
@@ -2102,11 +2122,12 @@ export class SyncBackend
           this.setBase(key, { version: change.version, held: false }, ctx);
           if ((this.aside.get(key)?.change.version ?? "") <= change.version) this.setAside(key, null); // the server has this in its place
         }
-        if (merge || acknowledged.has(change.uuid)) this.leaveOut(ignored.get(key), change, rows.get(key), entries, ctx);
+        if (merge || acknowledged.has(change.uuid)) without.push({ ignored: ignored.get(key), change, pushed: entries, before: base?.fields });
         if (rejection?.code !== "VERSION_AHEAD") this.dropEntries(entries, ctx);
       }
     }, ctx);
     if (moves.length) await this.write(() => moves.forEach((move) => move()), ctx);
+    await this.leaveOut(without, ctx);
     return stale;
   }
 
@@ -2143,7 +2164,8 @@ export class SyncBackend
         const stored = this.write(() => {
           this.dropEntries(entries, ctx);
           this.setAside(key, null); // the application settles it from what the server has now
-          const held = { held: true, ...(rejection.current === undefined && base?.record !== undefined ? { record: base.record } : {}) };
+          const from = rejection.current === undefined && base?.record !== undefined ? { record: base.record } : {};
+          const held = { held: true, ...from, fields: setBy(entries, base) };
           this.setBase(key, { version: (rejection.current === undefined ? base?.version : theirs?.version) ?? null, ...held }, ctx);
         }, ctx);
         this.edited.delete(key);
@@ -2202,7 +2224,7 @@ export class SyncBackend
           const [pushed, rejected, ignored] = [byKey(chunk), byKey(answer.rejected), byKey(answer.ignored)];
           const isUndone = [...rejected.values()].some(({ code }) => code === "NOT_APPLIED");
           // What was done to those records while the push was under way counts, and what another tab has settled is.
-          const isAsked = rejected.size > 0 || answer.conflicts.some((change) => change.kind === "removed");
+          const isAsked = rejected.size > 0 || ignored.size > 0 || answer.conflicts.some((change) => change.kind === "removed");
           const queued = isAsked ? (await this.noticeOthers([...pushed.keys()], sending, ctx)).stored : sending;
           const isAnew = (removal: SyncChange): boolean => {
             const own = this.unknownThere(queued.get(keyOfChange(removal)), removal);
@@ -2211,6 +2233,7 @@ export class SyncBackend
           /** The records whose removal the server didn't take, though it isn't a refusal to tell of: they are removed. */
           const removed = new Set<string>();
           this.brought.clear();
+          const without: LeftOut[] = [];
           await this.write(() => {
             // The remote rejected some in favour of a newer version: adopt it locally.
             for (const conflict of answer.conflicts) {
@@ -2257,12 +2280,16 @@ export class SyncBackend
               } else {
                 this.isTheirs(change, ctx);
                 if (!first && !removed.has(key)) this.receive(change, rows, null, ctx); // its refused successor was taken back here
-                this.leaveOut(ignored.get(key), change, rows.get(key), settled, ctx);
               }
               // Pushed or superseded: either way resolved.
-              this.dropEntries(settled.filter((entry) => !this.brought.has(entry.uuid)), ctx);
+              const done = settled.filter((entry) => !this.brought.has(entry.uuid));
+              this.dropEntries(done, ctx);
+              // (What goes again is answered again. What another tab has settled, that one has told of.)
+              const isThere = ({ uuid }: OutboxEntry): boolean => !!queued.get(key)?.some((entry) => entry.uuid === uuid);
+              if (!rejection) without.push({ ignored: ignored.get(key), change, pushed: done.filter(isThere) });
             }
           }, ctx);
+          await this.leaveOut(without, ctx);
         });
       try {
         const isNew = (change: SyncChange) => sending.get(keyOfChange(change))!.some((entry) => entry.insert);
@@ -2306,35 +2333,55 @@ export class SyncBackend
   }
 
   /**
-   * The server took `change` without some fields, which its policy hides from this client. They go from the copy here too, or
-   * each later edit brought them along again, and one that was changed here would outlast what the server has of it. (Where
-   * the record was edited since, the answer to that edit names them once more.) `onIgnored` hears of those that one of the
-   * `pushed` edits changed. `local`: the record as it is here.
+   * The server took these changes without some fields, which its policy hides from this client. They go from the copies here too,
+   * or each later edit brought them along again, and one that was changed here would outlast what the server has of it. Not where
+   * the record was edited since, or something of the server's waits that has to go first, or its store doesn't take it so (a unique
+   * index may leave out the records that have the field): then the answer to the next edit names them once more. After that,
+   * `onIgnored` hears of those that the user had changed.
    */
-  private leaveOut(
-    ignored: SyncIgnored | undefined, change: SyncChange, local: JsonObject | undefined, pushed: readonly OutboxEntry[], ctx: Context
-  ): void {
-    const { model, uuid, record } = change;
-    if (!ignored || !record || change.kind === "removed") return;
-    const names = ignored.fields.filter(isData);
-    // (Another tab may have made a new edit of the record, or stored what the server has by now.)
-    const isIts = isLive(local) && !this.editedSince(change) && (this.fieldLevel || versionOf(local) === change.version);
-    const stamps = isIts ? versionsOf(local!) : {};
-    const isHere = (name: string): boolean => (hasField(local!, name) || hasField(stamps, name)) && sameField(local!, record, name);
-    const gone = isIts ? names.filter(isHere) : [];
-    if (gone.length) {
-      const next = withFields(local!, {}, gone);
-      const left = Object.entries(stamps).filter(([name]) => !gone.includes(name));
-      if (this.fieldLevel) next[FIELD_VERSIONS_FIELD] = Object.fromEntries(left);
-      const dirty = [...withDerivedDirty(this.derived.get(model) ?? [], gone), ...(this.fieldLevel ? [FIELD_VERSIONS_FIELD] : [])];
-      const stored = () => this.stored(keyOf(model, uuid), next);
-      this.queue.push({ kind: "save", model, record: this.withDerived(model, next), ctx, dirty, stored });
+  private async leaveOut(changes: readonly LeftOut[], ctx: Context): Promise<void> {
+    const ignored = changes.flatMap(({ ignored, change, pushed, before }) => {
+      const { record, fieldVersions = {} } = change;
+      const isSent = (name: string): boolean => isData(name) && (hasField(record!, name) || hasField(fieldVersions, name));
+      const names = record && Array.isArray(ignored?.fields) ? ignored.fields.filter(isSent) : [];
+      return names.length && change.kind === "saved" ? [{ change, record: record!, names, pushed, before }] : [];
+    });
+    if (!ignored.length) return;
+    try {
+      const rows = await this.localRecords(ignored.map(({ change }) => change), ctx);
+      for (const { change, record, names } of ignored) {
+        const key = keyOfChange(change);
+        const local = rows.get(key);
+        // (Another tab may have made a new edit of the record, or stored what the server has by now.)
+        const isIts = isLive(local) && !this.editedSince(change) && !this.aside.has(key) && (this.fieldLevel || versionOf(local) === change.version);
+        const stamps = isIts ? versionsOf(local!) : {};
+        const gone = isIts ? names.filter((name) => (hasField(local!, name) || hasField(stamps, name)) && sameField(local!, record, name)) : [];
+        if (gone.length) await this.dropFields(change, local!, gone, ctx);
+      }
+    } finally {
+      for (const { change: { model, uuid }, record, names, pushed, before = [] } of ignored) {
+        // (The value may be another device's by now, which has come over the one that was set here.)
+        const isSetBy = (name: string, { fields, change: own }: OutboxEntry): boolean =>
+          (!fields || fields.includes(name)) && sameField(own.record ?? {}, record, name);
+        const fields = names.filter((name) => before.includes(name) || pushed.some((entry) => isSetBy(name, entry)));
+        if (fields.length) notify(() => this.onIgnored?.({ model, uuid, fields, local: { ...record } }));
+      }
     }
-    // (The value may be another device's by now, which has come over the one that was set here.)
-    const isSetBy = (name: string, { fields, change: own }: OutboxEntry): boolean =>
-      (!fields || fields.includes(name)) && sameField(own.record ?? {}, record, name);
-    const changed = names.filter((name) => pushed.some((entry) => isSetBy(name, entry)));
-    if (changed.length) notify(() => this.onIgnored?.({ model, uuid, fields: changed, local: { ...record } }));
+  }
+
+  /** Store the record `local` without these fields, unless the store refuses that. */
+  private async dropFields({ model, uuid }: SyncChange, local: JsonObject, fields: readonly string[], ctx: Context): Promise<void> {
+    const next = withFields(local, {}, fields);
+    const stamps = Object.entries(versionsOf(local)).filter(([name]) => !fields.includes(name));
+    if (this.fieldLevel) next[FIELD_VERSIONS_FIELD] = Object.fromEntries(stamps);
+    const record = this.withDerived(model, next);
+    const dirty = [...withDerivedDirty(this.derived.get(model) ?? [], fields), ...(this.fieldLevel ? [FIELD_VERSIONS_FIELD] : [])];
+    const stored = () => this.stored(keyOf(model, uuid), next);
+    try {
+      await this.write(() => void this.queue.push({ kind: "save", model, record, ctx, dirty, stored }), ctx);
+    } catch (error) {
+      if (!(await this.isRefusal(error, ctx, [{ kind: "save", model, record, ctx }]))) throw error;
+    }
   }
 
   /**
@@ -2629,6 +2676,18 @@ function isIn({ fieldVersions: logged }: SyncChange, { fieldVersions = {}, versi
   if (!logged) return true;
   const removal = fieldOf(logged, TOMBSTONE_FIELD) ?? "";
   return Object.entries(fieldVersions).every(([field, at]) => at !== version || at <= (fieldOf(logged, field) ?? removal));
+}
+
+/** Whether `record` has a value of each of the application's fields that `of` has one of. */
+const hasNames = (record: JsonObject, of: JsonObject): boolean =>
+  Object.keys(of).every((name) => !isData(name) || of[name] == null || fieldOf(record, name) != null);
+
+const fieldsOf = (base: BaseRow | undefined): Pick<BaseRow, "fields"> => (base?.fields ? { fields: base.fields } : {});
+
+/** The fields that these edits changed, and those dropped for them before (`BaseRow.fields`). */
+function setBy(entries: readonly OutboxEntry[], base: BaseRow | undefined): string[] {
+  const own = entries.flatMap(({ fields, change }) => fields ?? Object.keys(change.record ?? {}).filter(isData));
+  return [...new Set([...(base?.fields ?? []), ...own])];
 }
 
 const latestOf = (entries: readonly OutboxEntry[]): SyncChange =>

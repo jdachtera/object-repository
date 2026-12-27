@@ -12,8 +12,10 @@ import type { Backend } from "../core/Backend.js";
 import type { SyncChange, SyncTarget } from "../core/SyncTarget.js";
 import type { MigrationBuilder } from "../migrations/types.js";
 import { SYSTEM_CONTEXT as ctx, type JsonObject } from "../core/types.js";
+import { isNull } from "../expressions/index.js";
 import { text } from "../properties/factories.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
+import { SyncBackend } from "./SyncBackend.js";
 import { MODES, breaksOff, interrupted, open, serve, withClock, type Mode, type Replica } from "./replicas.testutil.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
@@ -249,4 +251,136 @@ describe.each(MODES)("a field hidden from a device that has it, in %s mode", (mo
     expect(await again.rows()).toEqual([{ uuid: "n1", title: "t", body: "b (mine)" }]);
     expect(await admin.rows()).toEqual([{ ...NOTE, body: "b (mine)" }]);
   });
+
+  it.each(["renameField", "addField", "transform"] as const)("nothing goes that a migration (%s) has made while an answer was lost", async (kind) => {
+    const { device, remote, ignored, meanwhile, onIgnored } = await start(mode);
+    await device.edit("n1", { body: "an hour of writing" });
+    meanwhile.pushed = breaksOff;
+    await expect(device.sync()).rejects.toThrow("connection lost");
+    device.orm.dispose();
+    const backend = new SyncBackend({ local: device.local, remote, nodeId: "A", fieldLevel: mode === "field", based: mode === "based", onIgnored });
+    const orm = new RepositoryManager({ backend });
+    const notes = orm.define({ name: "Note", properties: { title: text(), body: text(), tag: text(), more: text() } });
+    const up = (m: MigrationBuilder): void => {
+      if (kind === "renameField") m.renameField("Note", "body", "more", "text");
+      else if (kind === "addField") m.addField("Note", "more", "text", { fill: "filled" });
+      else m.transform("Note", "more", ["more"]);
+    };
+    const transforms = { more: (record: JsonObject): JsonObject => ({ ...record, more: `from ${String(record.body)}` }) };
+    await orm.migrate([{ name: "0001_more", up, transforms }]);
+    const before = structuredClone(await notes.get("n1"));
+    expect(before!.more).toBeTruthy();
+    for (let i = 0; i < 3; i++) await backend.reconcile(ctx);
+    expect(structuredClone(await notes.get("n1"))).toEqual(before);
+    expect(ignored).toEqual([]);
+    orm.dispose();
+  });
+
+  it("stays where a unique index of the device leaves out the records that have it, and holds nothing up", async () => {
+    const { device, admin, remote, ignored, onIgnored, hide } = await start(mode);
+    device.orm.dispose();
+    const indexes = [{ name: "live", fields: ["title"], unique: true, where: isNull("tag") }];
+    const indexed = open(remote, "A", mode, { local: device.local, indexes, sync: { onIgnored } });
+    await indexed.notes.create({ uuid: "n2", title: "t" });
+    await indexed.edit("n1", { tag: "mine", body: "edited" });
+    hide();
+    await indexed.notes.create({ uuid: "n3", title: "other" });
+    for (let i = 0; i < 3; i++) await indexed.sync();
+    expect([indexed.heard, ignored.map(({ fields }) => fields), await indexed.outbox()]).toEqual([[], [["tag"]], []]);
+    expect(await indexed.rows()).toEqual([{ uuid: "n1", title: "t", body: "edited", tag: "mine" }, { uuid: "n2", title: "t" }, { uuid: "n3", title: "other" }]);
+    await admin.sync();
+    expect((await admin.rows())[0]).toEqual({ ...NOTE, body: "edited" });
+    // Once the other is out of the way, it goes with the next edit.
+    await indexed.edit("n2", { title: "t2" });
+    await indexed.edit("n1", { body: "more" });
+    await indexed.sync();
+    expect((await indexed.rows())[0]).toEqual({ uuid: "n1", title: "t", body: "more" });
+    expect(ignored).toHaveLength(1);
+  });
+
+  it("is told of as a whole new record's where the device had that before it synced", async () => {
+    const local = new InMemoryBackend();
+    local.save("Note", { uuid: "n9", title: "old", tag: "only here" }, ctx);
+    await local.persist(ctx);
+    const { device, ignored, hide } = await start(mode, local);
+    hide();
+    await device.edit("n9", { title: "edited" });
+    await device.sync();
+    expect(ignored).toEqual([{ uuid: "n9", fields: ["tag"], local: expect.objectContaining({ title: "edited", tag: "only here" }) }]);
+  });
+
+  it("is told of once, after the answer is stored", async () => {
+    const { device, ignored, meanwhile, hide } = await start(mode);
+    await device.edit("n1", { tag: "mine", title: "edited" });
+    hide();
+    const persist = device.local.persist.bind(device.local);
+    let isBroken = false;
+    device.local.persist = async (c) => {
+      if (!isBroken) return persist(c);
+      device.local.discardPending!(); // as a store does with a flush that failed
+      throw new Error("disk I/O error");
+    };
+    meanwhile.pushed = () => void (isBroken = true);
+    await expect(device.sync()).rejects.toThrow("disk I/O error");
+    expect(ignored).toEqual([]);
+    isBroken = false;
+    await device.sync();
+    await device.sync();
+    expect(ignored.map(({ fields }) => fields)).toEqual([["tag"]]);
+    expect(await device.rows()).toEqual([{ uuid: "n1", title: "edited", body: "b" }]);
+  });
+
+  it("an answer that doesn't say which fields, or names others than were sent, changes nothing", async () => {
+    const { device, remote, ignored, onIgnored } = await start(mode);
+    device.orm.dispose();
+    const odd: SyncTarget = {
+      pull: (cursor, c, options) => remote.pull(cursor, c, options),
+      push: async (changes, c, options) => {
+        const answer = await remote.push(changes, c, options);
+        return { ...answer, ignored: [{ model: "Note", uuid: "n1" }, { model: "Note", uuid: "n2", fields: ["uuid", "_version", "toString", "tag"] }] as never };
+      }
+    };
+    const again = open(odd, "A", mode, { local: device.local, sync: { onIgnored } });
+    await again.edit("n1", { title: "edited" });
+    await again.notes.create({ uuid: "n2", title: "new" });
+    await again.sync();
+    expect([ignored, await again.outbox()]).toEqual([[], []]);
+    expect(await again.rows()).toEqual([{ ...NOTE, title: "edited" }, { uuid: "n2", title: "new" }]);
+  });
+});
+
+it("a hidden field the user has changed is told of after a conflict that the application settled", async () => {
+  const { device, admin, ignored, hide } = await start("based");
+  await device.edit("n1", { tag: "mine", title: "edited" });
+  await admin.edit("n1", { body: "the admin's" });
+  await admin.sync();
+  hide();
+  await device.sync();
+  expect([device.heard, ignored]).toEqual([["conflict n1"], []]);
+  await device.edit("n1", { body: "the admin's" });
+  await device.sync();
+  expect(ignored).toEqual([{ uuid: "n1", fields: ["tag"], local: expect.objectContaining({ tag: "mine", title: "edited" }) }]);
+  expect(await device.rows()).toEqual([{ uuid: "n1", title: "edited", body: "the admin's" }]);
+  await admin.sync();
+  expect(await admin.rows()).toEqual([{ ...NOTE, title: "edited", body: "the admin's" }]);
+});
+
+it.each(MODES)("what a server sets on an edit that has a hidden field waits for a unique value, and comes once that is free, in %s mode", async (mode) => {
+  for (const hidden of [true, false]) {
+    const stamp = ({ record }: { record: JsonObject }): JsonObject => ({ ...record, title: String(record.title).trim() });
+    const { remote, target } = serve(mode, { target: { stamp }, adapter: { policy: { hide: () => (hidden ? ["tag"] : null) } } });
+    const admin = open(target, "admin", mode);
+    await admin.notes.create(NOTE);
+    await admin.sync();
+    const device = open(remote, "A", mode, { indexes: [{ name: "title", fields: ["title"], unique: true }] });
+    await device.sync();
+    await device.notes.create({ uuid: "n2", title: "X" });
+    await device.edit("n1", { title: " X" });
+    await device.sync();
+    await device.sync();
+    expect(device.heard).toEqual(["n1 waits for n2 (title)"]);
+    await device.edit("n2", { title: "Y" });
+    for (let i = 0; i < 2; i++) await device.sync();
+    expect((await device.rows()).map(({ title }) => title)).toEqual(["X", "Y"]);
+  }
 });

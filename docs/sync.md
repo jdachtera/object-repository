@@ -338,6 +338,13 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
   until one is taken. The device can tell. It drops its copy of the field, and calls `onIgnored` where the user had changed it,
   with the record as it was pushed (`local`):
   `onIgnored: ({ uuid, fields, local }) => tell(uuid, "You can't change " + fields.join(", ") + " any more.")`.
+  A new record counts as setting all it has, a `default` of the client's model too, so leave that out for a field its user may not
+  see. One whose hidden field the server's model requires is refused, for there is no stored value to keep. The edit counts with its
+  time even where nothing of it is left: it can bring back a record removed before it, and without `fieldLevel` its other fields
+  stand over an earlier edit the device hadn't pulled, as those of any edit do.
+  Before a field is shown to a user again who couldn't see it, have their devices pull: without `fieldLevel` a device that lacks the
+  field pushes a record without it, which the server then takes for one that has none. `reconcile()` alone brings only records that
+  changed since, so touch those on the server.
   A device that never edits the record keeps what it has pulled, until the record changes on the server: hiding a field
   takes nothing back that was sent, so change a value that has to stay secret. Clients up to 3.0.0-rc.13 are answered
   the same, but don't know of it. They keep their copy, and what their user has set the field to. With `fieldLevel` that
